@@ -105,7 +105,7 @@ final class PasteSession {
         isOpen = false
     }
 
-    fileprivate func accepts(_ generation: UInt64) -> Bool {
+    func accepts(_ generation: UInt64) -> Bool {
         isOpen && generation == queryGeneration
     }
 }
@@ -139,8 +139,31 @@ struct DerivedTextPaste: Equatable, Sendable {
     let textDigest: Data
 }
 
+/// A form owns its authorization, including the single review it may have in flight.
+final class TemplateUseAuthorization: Sendable, Equatable {
+    let id = UUID()
+    @MainActor private var used = false
+    @MainActor private var review: CommandConfirmation?
+
+    static func == (lhs: TemplateUseAuthorization, rhs: TemplateUseAuthorization) -> Bool { lhs === rhs }
+
+    @MainActor func claim(_ presented: CommandConfirmation?) -> Bool {
+        if used {
+            guard let presented, review == presented else { return false }
+            review = nil
+        } else {
+            guard presented == nil else { return false }
+            used = true
+        }
+        return true
+    }
+
+    @MainActor func awaitConfirmation(_ next: CommandConfirmation) { review = next }
+}
+
 struct TemplatePaste: Equatable, Sendable {
-    let useID: UUID
+    let authorization: TemplateUseAuthorization
+    var useID: UUID { authorization.id }
     let source: ContentRef
     let memoFingerprint: Data
     let values: [String: String]
@@ -172,7 +195,6 @@ final class PasteService {
     /// Re-reads the source memo and accepts this expansion only while its template identity and fingerprint match.
     private let validateTemplate: @Sendable (TemplatePaste) async throws -> Bool
     /// A use ID is reserved before the first suspension. Only its own terminal confirmation may consume it again.
-    private var templateUseDigests: [UUID: Data] = [:]
     private let system: DirectPasteSystem
     /// The one bundle identifier a test session may paste into: other apps read the general clipboard, not
     /// the session's.
@@ -360,19 +382,11 @@ final class PasteService {
               wanted.textDigest == ContentDigest.sha256(Data(wanted.text.utf8)) else {
             return .refused(.stale)
         }
-        let confirmsSameUse: Bool = if case .template(let useID, _, _, let digest)? = request.confirmation?.subject {
-            useID == wanted.useID && digest == wanted.textDigest
-        } else {
-            false
-        }
-        if let reservedDigest = templateUseDigests[wanted.useID] {
-            guard confirmsSameUse, reservedDigest == wanted.textDigest else { return .refused(.stale) }
-        } else {
-            guard request.confirmation == nil else { return .refused(.stale) }
-            templateUseDigests[wanted.useID] = wanted.textDigest
-        }
+        guard wanted.authorization.claim(request.confirmation) else { return .refused(.stale) }
         do {
             guard try await validateTemplate(wanted) else { return .refused(.stale) }
+        } catch StoreError.staleReference, StoreError.preconditionFailed, is PromptTemplateDiagnostics {
+            return .refused(.stale)
         } catch {
             return .refused(session.accepts(generation) ? .contentUnavailable : .stale)
         }
@@ -398,7 +412,7 @@ final class PasteService {
             }
         }
         guard session.accepts(generation) else { return .refused(.stale) }
-        return deliver(
+        let outcome = deliver(
             prepared.content, command: prepared.command,
             of: .template(
                 useID: wanted.useID, source: wanted.source,
@@ -406,6 +420,10 @@ final class PasteService {
             ),
             for: request
         )
+        if case .needsConfirmation(let review) = outcome {
+            wanted.authorization.awaitConfirmation(review.confirmation)
+        }
+        return outcome
     }
 
     /// Writes the clip and, for a paste whose checks all pass before the write and again after the panel hides,

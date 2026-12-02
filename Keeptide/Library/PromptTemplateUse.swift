@@ -2,6 +2,17 @@ import AppKit
 import Observation
 import SwiftUI
 
+enum TemplateUseScope: Equatable, Sendable {
+    case independent
+    case pasteQueue(useID: UUID)
+}
+
+enum TemplateReturnPolicy {
+    static func isDown(external: Bool?, presentation: Bool?) -> Bool {
+        external == true || presentation == true || (external == nil && presentation == nil)
+    }
+}
+
 @MainActor @Observable
 final class TemplateUseCoordinator {
     enum Phase: Equatable {
@@ -18,9 +29,13 @@ final class TemplateUseCoordinator {
     private var snapshot: PromptTemplateSnapshot?
     private var pasteSession: PasteSession?
     private var delivery: PasteDelivery = .copy
+    private var returnIsDown: (@MainActor () -> Bool?)?
     private var dismiss: (@MainActor () -> Void)?
     private var completion: (@MainActor (PasteOutcome?) -> Void)?
+    private var scope: TemplateUseScope = .independent
     private var useID = UUID()
+    private var authorization = TemplateUseAuthorization()
+    private var expectedGeneration: UInt64?
     private var requestGeneration: UInt64?
     private var isSubmitting = false
 
@@ -29,6 +44,8 @@ final class TemplateUseCoordinator {
     private(set) var values: [String: String] = [:]
     private(set) var preview = ""
     private(set) var validationMessage: String?
+    @ObservationIgnored var prepareForDelivery: (@MainActor () -> Void)?
+    @ObservationIgnored var presentationReturnIsDown: (@MainActor () -> Bool)?
     var requestedDelivery: PasteDelivery { delivery }
 
     init(library: LibraryService, paste: PasteService) {
@@ -42,18 +59,29 @@ final class TemplateUseCoordinator {
         memoFingerprint: Data? = nil,
         session: PasteSession,
         delivery: PasteDelivery,
+        scope: TemplateUseScope = .independent,
+        expectedGeneration: UInt64? = nil,
+        returnIsDown: (@MainActor () -> Bool?)? = nil,
         dismiss: (@MainActor () -> Void)? = nil,
         completion: (@MainActor (PasteOutcome?) -> Void)? = nil
     ) async {
         cancel(notifying: true)
         let useID = UUID()
         self.useID = useID
+        authorization = TemplateUseAuthorization()
         self.pasteSession = session
         self.delivery = delivery
+        self.scope = scope
+        self.expectedGeneration = expectedGeneration
+        self.returnIsDown = returnIsDown
         self.dismiss = dismiss
         self.completion = completion
         phase = .loading
         do {
+            guard expectedGeneration.map(session.accepts) ?? true else {
+                fail("This prompt template request is no longer current. Reopen it to continue.")
+                return
+            }
             guard let snapshot = try await library.readTemplate(
                 ref, expecting: identity, memoFingerprint: memoFingerprint
             ) else {
@@ -62,6 +90,10 @@ final class TemplateUseCoordinator {
                 return
             }
             guard self.useID == useID else { return }
+            guard expectedGeneration.map(session.accepts) ?? true else {
+                fail("This prompt template request is no longer current. Reopen it to continue.")
+                return
+            }
             self.snapshot = snapshot
             fields = snapshot.template.fields
             values = Dictionary(uniqueKeysWithValues: fields.map { ($0.name, "") })
@@ -90,6 +122,10 @@ final class TemplateUseCoordinator {
     func submit(delivery requestedDelivery: PasteDelivery? = nil,
                 confirmation: CommandConfirmation? = nil) async {
         guard let snapshot, let pasteSession else { return }
+        guard expectedGeneration.map(pasteSession.accepts) ?? true else {
+            fail("This prompt template request is no longer current. Reopen it to continue.")
+            return
+        }
         guard !isSubmitting else { return }
         isSubmitting = true
         let useID = useID
@@ -110,17 +146,43 @@ final class TemplateUseCoordinator {
         if confirmation != nil {
             guard let requestGeneration else { return }
             generation = requestGeneration
+        } else if let expectedGeneration {
+            generation = expectedGeneration
+            requestGeneration = generation
         } else {
             generation = pasteSession.advanceQueryGeneration()
             requestGeneration = generation
         }
         let template = TemplatePaste(
-            useID: useID, source: snapshot.ref, memoFingerprint: snapshot.memoFingerprint,
+            authorization: authorization, source: snapshot.ref, memoFingerprint: snapshot.memoFingerprint,
             values: values, text: text, textDigest: ContentDigest.sha256(Data(text.utf8))
         )
+        let dismiss = self.dismiss
+        let prepareForDelivery = self.prepareForDelivery
+        let externalReturnIsDown = self.returnIsDown
+        let presentationReturnIsDown = self.presentationReturnIsDown
+        let deliveryDismiss: (@MainActor () -> Void)? = if delivery == .paste {
+            {
+                prepareForDelivery?()
+                dismiss?()
+            }
+        } else {
+            dismiss
+        }
+        let terminalReturnIsDown: (@MainActor () -> Bool)? = if delivery == .paste,
+                                                                  pasteSession.target?.isTerminal == true {
+            {
+                TemplateReturnPolicy.isDown(
+                    external: externalReturnIsDown?(), presentation: presentationReturnIsDown?()
+                )
+            }
+        } else {
+            nil
+        }
         let outcome = await paste.execute(PasteRequest(
             ref: snapshot.ref, queryGeneration: generation, mode: .plainText, session: pasteSession,
-            delivery: delivery, dismiss: dismiss, confirmation: confirmation, template: template
+            delivery: delivery, dismiss: deliveryDismiss, returnIsDown: terminalReturnIsDown,
+            confirmation: confirmation, template: template
         ))
         guard self.useID == useID else { return }
         switch outcome {
@@ -144,6 +206,13 @@ final class TemplateUseCoordinator {
         cancel(notifying: true)
     }
 
+    @discardableResult
+    func cancel(scope: TemplateUseScope) -> Bool {
+        guard self.scope == scope else { return false }
+        cancel(notifying: true)
+        return true
+    }
+
     private func cancel(notifying: Bool) {
         pasteSession?.advanceQueryGeneration()
         let completion = notifying ? completion : nil
@@ -160,17 +229,29 @@ final class TemplateUseCoordinator {
         pasteSession = nil
         dismiss = nil
         completion = nil
+        scope = .independent
+        expectedGeneration = nil
+        returnIsDown = nil
+        prepareForDelivery = nil
+        presentationReturnIsDown = nil
         validationMessage = nil
         requestGeneration = nil
         isSubmitting = false
         useID = UUID()
+        authorization = TemplateUseAuthorization()
     }
 
     private func fail(_ message: String) {
         let completion = completion
+        let scope = scope
+        let prepareForDelivery = prepareForDelivery
+        let presentationReturnIsDown = presentationReturnIsDown
         discardSecrets()
+        self.completion = completion
+        self.scope = scope
+        self.prepareForDelivery = prepareForDelivery
+        self.presentationReturnIsDown = presentationReturnIsDown
         phase = .failed(message)
-        completion?(nil)
     }
 }
 
@@ -369,14 +450,40 @@ private struct TemplateValueEditor: NSViewRepresentable {
 @MainActor
 private final class TemplateFieldTextView: NSTextView {
     var onCommandReturn: (() -> Void)?
+    private var submitsOnReturnKeyUp = false
 
     override func keyDown(with event: NSEvent) {
         let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         if modifiers == .command, (event.keyCode == 36 || event.keyCode == 76), !hasMarkedText() {
-            onCommandReturn?()
+            submitsOnReturnKeyUp = true
             return
         }
         super.keyDown(with: event)
+    }
+
+    override func keyUp(with event: NSEvent) {
+        if submitsOnReturnKeyUp, (event.keyCode == 36 || event.keyCode == 76) {
+            submitsOnReturnKeyUp = false
+            onCommandReturn?()
+            return
+        }
+        super.keyUp(with: event)
+    }
+}
+
+@MainActor
+private final class PromptTemplatePanel: NSPanel {
+    private(set) var returnIsDown = false
+
+    override func sendEvent(_ event: NSEvent) {
+        if event.keyCode == 36 || event.keyCode == 76 {
+            switch event.type {
+            case .keyDown: returnIsDown = true
+            case .keyUp: returnIsDown = false
+            default: break
+            }
+        }
+        super.sendEvent(event)
     }
 }
 
@@ -388,9 +495,10 @@ final class PromptTemplateWindowController: NSWindowController, NSWindowDelegate
         self.coordinator?.cancel()
         self.coordinator = coordinator
         let hosting = NSHostingController(rootView: PromptTemplateForm(coordinator: coordinator))
-        let window = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 580, height: 430),
-                             styleMask: [.titled, .closable, .nonactivatingPanel],
-                             backing: .buffered, defer: false)
+        let window = PromptTemplatePanel(
+            contentRect: NSRect(x: 0, y: 0, width: 580, height: 430),
+            styleMask: [.titled, .closable, .nonactivatingPanel], backing: .buffered, defer: false
+        )
         window.contentViewController = hosting
         window.title = "Fill Prompt Template"
         window.isFloatingPanel = true
@@ -398,6 +506,8 @@ final class PromptTemplateWindowController: NSWindowController, NSWindowDelegate
         window.hidesOnDeactivate = false
         window.delegate = self
         window.center()
+        coordinator.prepareForDelivery = { [weak window] in window?.orderOut(nil) }
+        coordinator.presentationReturnIsDown = { [weak window] in window?.returnIsDown ?? true }
         self.window = window
         showWindow(nil)
         window.makeKeyAndOrderFront(nil)

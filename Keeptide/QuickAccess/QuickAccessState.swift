@@ -673,6 +673,7 @@ final class QuickAccessState {
     private(set) var commandReview: CommandReview?
     /// Called once an action has written the clipboard, whether it pasted, copied or copied instead.
     @ObservationIgnored var onCompleted: (@MainActor (QuickAccessCompletion) -> Void)?
+    @ObservationIgnored var onShowPromptTemplate: (@MainActor (TemplateUseCoordinator) -> Void)?
     /// Called when a command review appears, is replaced or is dropped. An action that completes clears the review
     /// without this call, since the panel closes.
     @ObservationIgnored var onCommandReviewChanged: (@MainActor () -> Void)?
@@ -1706,6 +1707,7 @@ final class QuickAccessState {
         copying = session
         defer { if copying === session { copying = nil } }
         failure = nil
+        if confirmation == nil, await beginTemplateUse(on: target, delivery: delivery) { return }
         let outcome = await paste.execute(PasteRequest(ref: target.ref, queryGeneration: target.generation, mode: mode,
                                                        session: session, delivery: delivery, dismiss: dismissForPaste,
                                                        returnIsDown: returnIsDown, confirmation: confirmation,
@@ -1728,24 +1730,27 @@ final class QuickAccessState {
     }
 
     /// Opens a prompt template's native fill form instead of writing its source. Returns false for every other item.
-    func beginTemplateUse(
-        on target: CopyTarget, delivery requested: PasteDelivery,
-        present: @MainActor (TemplateUseCoordinator) -> Void
-    ) async -> Bool {
-        guard target.derivedText == nil, let session, let services = services(),
-              let library = services.library else { return false }
+    private func beginTemplateUse(on target: CopyTarget, delivery: PasteDelivery) async -> Bool {
+        guard target.derivedText == nil, target.ref.facet == .memo,
+              let session, let services = services() else { return false }
+        let library = services.library ?? LibraryService(controller: services.repository.controller)
+        func isCurrent() -> Bool { isOpen && self.session === session && copyTarget == target }
         let identity: StoreIdentity
         do {
             identity = try await library.controller.identity()
             guard try await library.readTemplate(target.ref, expecting: identity) != nil else { return false }
+        } catch is PromptTemplateDiagnostics {
+            if isCurrent() { saveMessage = "Fix the template fields in the snippet editor before using this template." }
+            return true
         } catch {
-            return false
+            if isCurrent() { failure = .contentUnavailable }
+            return true
         }
-        let delivery = preferredDelivery == .paste ? requested : .copy
+        guard isCurrent() else { return true }
         let coordinator = TemplateUseCoordinator(library: library, paste: services.paste)
         await coordinator.begin(
             ref: target.ref, expecting: identity, session: session, delivery: delivery,
-            dismiss: dismissForPaste
+            expectedGeneration: target.generation, returnIsDown: returnIsDown, dismiss: dismissForPaste
         ) { [weak self] outcome in
             guard let self, let outcome, isOpen, self.session === session else { return }
             switch outcome {
@@ -1758,7 +1763,7 @@ final class QuickAccessState {
         }
         switch coordinator.phase {
         case .filling, .confirming, .failed:
-            present(coordinator)
+            if isCurrent() { onShowPromptTemplate?(coordinator) }
         default:
             break
         }

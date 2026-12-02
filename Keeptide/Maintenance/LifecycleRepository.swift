@@ -170,7 +170,7 @@ struct LifecycleRepository: Sendable {
                 }
                 return LifecycleFacetRecord(
                     identity: .memo(itemID: itemID, memoID: memoID),
-                    title: memo.title.isEmpty ? item.title : memo.title,
+                    title: Self.memoTitle(memo.title, fallback: item.title),
                     item: item,
                     itemFingerprint: try StoredRecords.fingerprint(.item(itemID), in: context),
                     memo: memo,
@@ -230,7 +230,7 @@ struct LifecycleRepository: Sendable {
                       ) else { throw StoreError.notFound }
                 return LifecycleFacetRecord(
                     identity: target,
-                    title: memo.title.isEmpty ? item.title : memo.title,
+                    title: Self.memoTitle(memo.title, fallback: item.title),
                     item: item,
                     itemFingerprint: try StoredRecords.fingerprint(.item(item.id), in: context),
                     memo: memo,
@@ -345,11 +345,17 @@ struct LifecycleRepository: Sendable {
         let memoTitle: String = try required(object, "title")
         return TrashFacetSnapshot(
             identity: .memo(itemID: item.id, memoID: memoID),
-            title: memoTitle.isEmpty ? item.title : memoTitle,
+            title: Self.memoTitle(memoTitle, fallback: item.title),
             deletedAt: window.deletedAt,
             purgeAfter: window.purgeAfter,
             canRestore: try window.canRestore(at: now)
         )
+    }
+
+    /// Display projection only: preserve the authored title verbatim, but a whitespace-only name has no visible
+    /// title and therefore uses the immutable item's title. Persistence continues to keep the original value.
+    private static func memoTitle(_ title: String, fallback: String) -> String {
+        title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? fallback : title
     }
 
     private func validateRead(expecting identity: StoreIdentity, permit: StorePermit?) throws {

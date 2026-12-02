@@ -331,6 +331,7 @@ final class PanelController: NSWindowController, NSWindowDelegate {
         strip.onVisibleRefsChanged = { [weak self] in self?.loadFramedRows($0, lastOnScreen: $1) }
         strip.onContextMenu = { [weak self] in self?.actionMenu(for: $0) }
         state.onCompleted = { [weak self] in self?.finish($0) }
+        state.onShowPromptTemplate = { [weak self] in self?.onShowPromptTemplate?($0) }
         state.onCommandReviewChanged = { [weak self] in self?.commandReviewChanged() }
         state.dismissForPaste = { [weak self] in self?.hideForPaste() }
         state.returnIsDown = { [weak self] in self?.heldReturnKeys.isEmpty == false }
@@ -897,9 +898,6 @@ final class PanelController: NSWindowController, NSWindowDelegate {
         let delivery = state.preferredDelivery
         Task {
             if delivery == .paste, !heldReturnKeys.isEmpty, await returnKeysComeUp() == nil { return }
-            if await state.beginTemplateUse(on: target, delivery: delivery, present: { [weak self] coordinator in
-                self?.onShowPromptTemplate?(coordinator)
-            }) { return }
             await state.act(on: target, mode: mode, delivery: delivery)
             if guessesReturn, isSessionOpen { forgetGuessedReturn() }
         }

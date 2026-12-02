@@ -83,6 +83,33 @@ final class DirectPasteHostUITests: XCTestCase {
         XCTAssertEqual(copiedText(host: host), "Synthetic alpha note")
     }
 
+    func testClickingAQueuedItemPastesItExactlyOnceIntoTheRecordedHost() throws {
+        if Self.directPasteAuthorized == false { throw XCTSkip(Self.notAuthorized) }
+        let (app, host, primaryAction) = openPanelOverHost()
+        guard primaryAction.hasPrefix("Paste into") else { throw XCTSkip(Self.notAuthorized) }
+
+        // Add the selected newest clip without activating Keeptide, then return focus to the receiver while the
+        // nonactivating queue panel remains visible. Its row records that host target before the click is handled.
+        typeThroughHost(XCUIKeyboardKey("k"), modifierFlags: .command)
+        let add = app.menuItems["QuickAccessAddToPasteQueue"]
+        XCTAssertTrue(add.waitForExistence(timeout: 5), app.debugDescription)
+        add.click()
+        let queue = app.descendants(matching: .any)["KeeptidePasteQueuePanel"].firstMatch
+        XCTAssertTrue(queue.waitForExistence(timeout: 8), app.debugDescription)
+        let receiver = host.textViews["DirectPasteReceiver"]
+        receiver.click()
+        XCTAssertEqual(NSWorkspace.shared.frontmostApplication?.bundleIdentifier, Self.hostBundleIdentifier)
+        let queued = queue.buttons.matching(
+            NSPredicate(format: "label BEGINSWITH %@", "Synthetic alpha note")
+        ).firstMatch
+        XCTAssertTrue(queued.waitForExistence(timeout: 5), queue.debugDescription)
+
+        queued.click()
+
+        assertOneCommandVReachedTheReceiver(app: app, host: host, closing: queue)
+        XCTAssertEqual(text(of: host.staticTexts["ReceivedPasteSequence"]), "1\t⌘\tSynthetic alpha note")
+    }
+
     // MARK: - Helpers
 
     /// Launches Keeptide on a fresh test session, then the host on the same session so that it is in front, and opens
@@ -157,6 +184,7 @@ final class DirectPasteHostUITests: XCTestCase {
     /// one. The panel closed without a word, since sending ⌘V does not prove the target pasted, and the host is still
     /// in front.
     private func assertOneCommandVReachedTheReceiver(app: XCUIApplication, host: XCUIApplication,
+                                                     closing panel: XCUIElement? = nil,
                                                      file: StaticString = #filePath, line: UInt = #line) {
         let count = host.staticTexts["ReceivedPasteCount"]
         let one = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", "1"), object: count)
@@ -164,8 +192,8 @@ final class DirectPasteHostUITests: XCTestCase {
                        "Pastes received: \(text(of: count))\n\(host.debugDescription)", file: file, line: line)
         XCTAssertEqual(text(of: host.staticTexts["ReceivedPasteText"]), "Synthetic alpha note", file: file, line: line)
         XCTAssertEqual(text(of: host.staticTexts["ReceivedPasteModifiers"]), "⌘", file: file, line: line)
-        XCTAssertTrue(app.dialogs["KeeptideQuickAccessPanel"].waitForNonExistence(timeout: 5), app.debugDescription,
-                      file: file, line: line)
+        let panel = panel ?? app.dialogs["KeeptideQuickAccessPanel"]
+        XCTAssertTrue(panel.waitForNonExistence(timeout: 5), app.debugDescription, file: file, line: line)
         // A toast would mean the clip was only copied. Such a toast may be gone by now, as after any key typed through
         // the host, but such a copy sends no ⌘V, and the count above would have stayed at zero.
         XCTAssertFalse(app.descendants(matching: .any)["CopyToastMessage"].waitForExistence(timeout: 2),

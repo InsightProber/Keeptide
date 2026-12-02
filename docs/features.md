@@ -33,6 +33,26 @@ also take a snippet out of that collection. The native
 library supports editable snippets; iCloud saving remains planned. There is no
 application release yet.
 
+### Named snippets, templates and the paste queue
+
+Choose **Save and Name Snippet…** on a clip or **Rename Snippet…** on a saved
+snippet. The title appears in the snippet list and is searchable. Changing it
+preserves the original clip and its clipboard formats. Clear the title to use
+the content preview again.
+
+Choose **Prompt Template** in the snippet editor to leave fields in a snippet.
+For example, `Summarize {{material}} in {{language}}.` asks for two values at
+use time. Repeating a field name uses the same value throughout the text. Open
+the template directly from Quick Access to fill it for the target app, or use
+**Fill and Copy…** in the library. A template added to the paste queue asks for
+its values when you use that row.
+
+Choose **Add to Paste Queue** for individual items, or turn on **Collect new
+copies** in the queue panel while copying a sequence. Choose **First added
+first** or **Last added first** to set the order. Click any row to paste it
+ahead of the others. When Keeptide can only copy, the row stays available for
+a manual paste. Ending the queue clears the session.
+
 Space opens a preview over the stationary quick-access band, with a brief zoom
 that respects Reduce Motion. Its close button, a click on the exposed band, or
 Escape dismisses the preview while preserving the current search and selection.

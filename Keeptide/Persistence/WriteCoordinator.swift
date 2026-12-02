@@ -457,7 +457,7 @@ struct WriteCoordinator: Sendable {
             }
         case .memo(let memo):
             if let kind = memo.displayKind,
-               !["plainText", "prompt", "code", "markdown"].contains(kind) {
+               !["plainText", "prompt", "promptTemplate", "code", "markdown"].contains(kind) {
                 throw StoreError.invalidTransaction
             }
             if memo.bodyMode == .inheritedCapture {

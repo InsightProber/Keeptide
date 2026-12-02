@@ -754,6 +754,29 @@ extension StoredRecords {
     }
 }
 
+struct AtomicOwnedMemoRecord: Sendable {
+    let item: ItemValue
+    let memo: MemoValue
+    let fingerprint: Data
+}
+
+extension StoredRecords {
+    /// Reads an item and its current owned memo, including its body and CAS fingerprint, on one context turn.
+    static func atomicOwnedMemo(itemID: ItemID, in context: NSManagedObjectContext) throws -> AtomicOwnedMemoRecord {
+        guard let itemObject = try object(.item(itemID), in: context) else { throw StoreError.staleReference }
+        let item = try itemValue(itemObject)
+        guard item.deletedAt == nil, let memoID = item.memoID,
+              let memoObject = try object(.memo(memoID), in: context) else {
+            throw StoreError.staleReference
+        }
+        let memo = try memoValue(memoObject, includeBody: true)
+        guard memo.itemID == item.id, memo.deletedAt == nil else { throw StoreError.staleReference }
+        return AtomicOwnedMemoRecord(
+            item: item, memo: memo, fingerprint: try fingerprint(.memo(memo.id), in: context)
+        )
+    }
+}
+
 private extension StoredRecords {
     static let itemMetadataProperties = [
         "id", "createdAt", "sourceApp", "title", "captureID", "memoID", "collectionID",

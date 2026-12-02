@@ -2,6 +2,19 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
+@MainActor
+private func promptTemplateDiagnostic(for editor: MemoEditorSession?) -> String? {
+    guard let editor, editor.kind == .promptTemplate, let body = editor.body else { return nil }
+    do {
+        _ = try PromptTemplate(source: body)
+        return nil
+    } catch let diagnostics as PromptTemplateDiagnostics {
+        return diagnostics.firstMessage ?? "Fix this prompt template before filling it."
+    } catch {
+        return "Fix this prompt template before filling it."
+    }
+}
+
 enum LibrarySidebarPreference: Equatable {
     case automatic, shown, hidden
 }
@@ -830,8 +843,10 @@ struct LibraryView: View {
                 Button { fillTemplate(ref) } label: {
                     Label("Fill and Copy…", systemImage: "text.badge.plus")
                 }
-                .help("Fill and Copy Prompt Template…")
+                .help(promptTemplateDiagnostic(for: session.libraryWorkspace?.editor)
+                      ?? "Fill and Copy Prompt Template…")
                 .accessibilityIdentifier("FillPromptTemplate")
+                .disabled(promptTemplateDiagnostic(for: session.libraryWorkspace?.editor) != nil)
             }
             Button { copySelection() } label: {
                 Label("Copy", systemImage: "doc.on.doc")
@@ -1602,7 +1617,8 @@ struct LibraryView: View {
         if entries.count == 1, workspace.editor?.kind == .promptTemplate,
            let ref = refs.first {
             Button("Fill and Copy…") { fillTemplate(ref) }
-                .disabled(workspace.editor?.ref?.itemID != ref.itemID)
+                .disabled(workspace.editor?.ref?.itemID != ref.itemID
+                          || promptTemplateDiagnostic(for: workspace.editor) != nil)
         }
         if state.savesIntoCollection {
             Button("Save as Snippet") { Task { await workspace.saveAsSnippets(refs) } }
@@ -1671,6 +1687,10 @@ struct LibraryView: View {
 
     private func fillTemplate(_ ref: ContentRef) {
         guard let library = session.libraryService, let paste = session.pasteService else { return }
+        if let message = promptTemplateDiagnostic(for: session.libraryWorkspace?.editor) {
+            commands.announce(message)
+            return
+        }
         Task { @MainActor in
             do {
                 let committedRef = try await session.libraryWorkspace?.focusLost()
@@ -1990,25 +2010,33 @@ private struct MemoEditorView: View {
                                     && resultColumn.showing == .translation) {
                     VStack(spacing: 0) {
                         if editor.kind == .promptTemplate, canEditSource {
-                            HStack {
-                                Button("Insert Field…") { showsFieldInsertion = true }
-                                    .disabled(editor.isComposing)
-                                    .popover(isPresented: $showsFieldInsertion) {
-                                        VStack(alignment: .leading, spacing: 12) {
-                                            Text("Field name").font(.headline)
-                                            TextField("For example, audience", text: $fieldName)
-                                                .frame(width: 260)
-                                            HStack {
-                                                Button("Cancel", role: .cancel) { showsFieldInsertion = false }
-                                                Spacer()
-                                                Button("Insert") { insertTemplateField() }
-                                                    .keyboardShortcut(.defaultAction)
-                                                    .disabled(!isValidTemplateFieldName)
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack {
+                                    Button("Insert Field…") { showsFieldInsertion = true }
+                                        .disabled(editor.isComposing)
+                                        .popover(isPresented: $showsFieldInsertion) {
+                                            VStack(alignment: .leading, spacing: 12) {
+                                                Text("Field name").font(.headline)
+                                                TextField("For example, audience", text: $fieldName)
+                                                    .frame(width: 260)
+                                                HStack {
+                                                    Button("Cancel", role: .cancel) { showsFieldInsertion = false }
+                                                    Spacer()
+                                                    Button("Insert") { insertTemplateField() }
+                                                        .keyboardShortcut(.defaultAction)
+                                                        .disabled(!isValidTemplateFieldName)
+                                                }
                                             }
+                                            .padding(16)
                                         }
-                                        .padding(16)
-                                    }
-                                Spacer()
+                                    Spacer()
+                                }
+                                if let message = promptTemplateDiagnostic(for: editor) {
+                                    Label(message, systemImage: "exclamationmark.triangle.fill")
+                                        .font(.callout)
+                                        .foregroundStyle(.orange)
+                                        .accessibilityIdentifier("PromptTemplateDiagnostic")
+                                }
                             }
                             .padding(.horizontal, 18)
                             .padding(.vertical, 8)
@@ -2254,11 +2282,18 @@ private struct MemoEditorView: View {
 /// The inspector's grouped form. Type, collection, favorite and note belong to the open snippet; Details describe
 /// the open item. Several selected items have no single set of details.
 private struct LibraryInspector: View {
+    private struct PendingKindChange {
+        let sessionID: UUID
+        let kind: MemoKind
+        let materializesInheritedBody: Bool
+    }
+
     @Bindable var workspace: LibraryWorkspace
     let selectionCount: Int
     let applicationNames: ApplicationNames
     let onShow: (ContentRef) -> Void
     let onNewCollection: () -> Void
+    @State private var pendingKindChange: PendingKindChange?
 
     var body: some View {
         Form {
@@ -2275,11 +2310,35 @@ private struct LibraryInspector: View {
         }
         .formStyle(.grouped)
         .accessibilityIdentifier("LibraryInspector")
+        .confirmationDialog(
+            "Convert this snippet?",
+            isPresented: Binding(
+                get: { pendingKindChange != nil },
+                set: { if !$0 { pendingKindChange = nil } }
+            )
+        ) {
+            Button("Convert") {
+                guard let pendingKindChange, let editor = workspace.editor,
+                      editor.sessionID == pendingKindChange.sessionID else {
+                    self.pendingKindChange = nil
+                    return
+                }
+                self.pendingKindChange = nil
+                editor.setKind(pendingKindChange.kind)
+            }
+            Button("Cancel", role: .cancel) { pendingKindChange = nil }
+        } message: {
+            if pendingKindChange?.materializesInheritedBody == true {
+                Text("Keeptide will make an editable text copy for this snippet. The original clipboard item and all of its formats stay unchanged.")
+            } else {
+                Text("Keeptide will keep the current source characters and convert the snippet's stored text format.")
+            }
+        }
     }
 
     private func snippetSection(_ editor: MemoEditorSession) -> some View {
         Section("Snippet") {
-            Picker("Type", selection: Binding(get: { editor.kind }, set: { editor.setKind($0) })) {
+            Picker("Type", selection: Binding(get: { editor.kind }, set: { requestKind($0, for: editor) })) {
                 Text("Text").tag(MemoKind.plainText)
                 Text("Prompt").tag(MemoKind.prompt)
                 Text("Prompt Template").tag(MemoKind.promptTemplate)
@@ -2287,6 +2346,7 @@ private struct LibraryInspector: View {
                 Text("Markdown").tag(MemoKind.markdown)
             }
             .accessibilityIdentifier("SnippetKindPicker")
+            .disabled(editor.isReadOnly || editor.body == nil || editor.isComposing)
 
             LabeledContent("Collections") {
                 VStack(alignment: .leading, spacing: 4) {
@@ -2332,6 +2392,18 @@ private struct LibraryInspector: View {
                 .frame(height: 22)
                 .accessibilityIdentifier("SnippetNoteEditor")
             }
+        }
+    }
+
+    private func requestKind(_ kind: MemoKind, for editor: MemoEditorSession) {
+        guard kind != editor.kind else { return }
+        if editor.bodyMode == .inheritedCapture || editor.bodyMode != kind.bodyMode {
+            pendingKindChange = PendingKindChange(
+                sessionID: editor.sessionID, kind: kind,
+                materializesInheritedBody: editor.bodyMode == .inheritedCapture
+            )
+        } else {
+            editor.setKind(kind)
         }
     }
 

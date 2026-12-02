@@ -210,7 +210,7 @@ struct StripFrameContent: Equatable {
             content.showSnippet(of: row, cardSize: cardSize)
         }
         // A memo whose text is gone keeps its own title, above the notice that stands in for the text.
-        if row.isTextUnavailable, row.hasExplicitMemoTitle { content.memoTitle = row.title }
+        if row.isTextUnavailable { content.memoTitle = Self.memoTitle(of: row) }
         return content
     }
 
@@ -222,7 +222,7 @@ struct StripFrameContent: Equatable {
         switch row.kind {
         case .text:
             if !showSnippet(of: row, cardSize: cardSize), let excerpt = detail.excerpt, !excerpt.isEmpty {
-                setText(AttributedString(excerpt), plain: excerpt, for: row, cardSize: cardSize)
+                setText(AttributedString(excerpt), for: row, cardSize: cardSize)
             }
         case .url:
             guard let address = detail.excerpt, !address.isEmpty else { break }
@@ -231,12 +231,12 @@ struct StripFrameContent: Equatable {
                 // gave when it was loaded, and else the address after the host.
                 // Each page title as a card shows a title: on one line, without direction controls.
                 let pageTitles = [detail.linkTitle, linkPreview?.title].compactMap(LinkPreview.shownTitle)
-                let title = Self.memoTitle(of: row, over: address) ?? pageTitles.first ?? (rest.isEmpty ? host : rest)
+                let title = Self.memoTitle(of: row) ?? pageTitles.first ?? (rest.isEmpty ? host : rest)
                 let marked = Self.highlighted(title, like: row.snippet)
                 body = linkPreview?.image.map { .linkPreview(image: $0, title: marked) } ?? .link(title: marked)
                 accessibilityTitle = title
             } else {
-                setText(AttributedString(address), plain: address, for: row, cardSize: cardSize)
+                setText(AttributedString(address), for: row, cardSize: cardSize)
             }
         case .image:
             if let thumbnail = detail.thumbnail {
@@ -286,21 +286,22 @@ struct StripFrameContent: Equatable {
     @discardableResult
     private mutating func showSnippet(of row: QuickAccessRow, cardSize: CardSize) -> Bool {
         guard row.kind == .text, let snippet = row.snippet, !snippet.text.isEmpty else { return false }
-        setText(QuickAccessRowContent.highlighted(snippet), plain: snippet.text, for: row, cardSize: cardSize)
+        setText(QuickAccessRowContent.highlighted(snippet), for: row, cardSize: cardSize)
         return true
     }
 
     /// Sets a text body at the card size's style, with the memo title above it when it has one.
-    private mutating func setText(_ text: AttributedString, plain: String, for row: QuickAccessRow,
+    private mutating func setText(_ text: AttributedString, for row: QuickAccessRow,
                                   cardSize: CardSize) {
-        memoTitle = Self.memoTitle(of: row, over: plain)
+        memoTitle = Self.memoTitle(of: row)
         body = .text(text, style: StripTypography.bodyStyle(cardSize: cardSize))
     }
 
     /// A memo's name earns a line of its own even when it repeats the body's opening words.
-    private static func memoTitle(of row: QuickAccessRow, over body: String) -> String? {
-        _ = body
-        return row.hasExplicitMemoTitle ? row.title : nil
+    private static func memoTitle(of row: QuickAccessRow) -> String? {
+        guard row.hasExplicitMemoTitle,
+              !row.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        return row.title
     }
 
     /// `text` with the words a search found set in bold: the ones its snippet marks, wherever they appear in `text`,

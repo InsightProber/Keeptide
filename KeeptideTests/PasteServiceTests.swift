@@ -239,7 +239,7 @@ final class PasteServiceTests: XCTestCase {
         let fingerprint = Data("memo-fingerprint".utf8)
         let final = "请用中文总结：A\nB"
         let template = TemplatePaste(
-            useID: UUID(), source: ref, memoFingerprint: fingerprint,
+            authorization: TemplateUseAuthorization(), source: ref, memoFingerprint: fingerprint,
             values: ["语言": "中文", "材料": "A\nB"],
             text: final, textDigest: ContentDigest.sha256(Data(final.utf8))
         )
@@ -251,8 +251,8 @@ final class PasteServiceTests: XCTestCase {
         let outcome = await paste.execute(request)
         XCTAssertEqual(outcome, .copied)
         XCTAssertEqual(board.string(forType: .string), final)
-        let usage = try await LocalUsageStore(controller: controller).summaries(for: [ref])
-        XCTAssertEqual(usage.first?.useCount, 1)
+        let usage = LocalUsageStore(controller: controller)
+        try await SearchTestSupport.waitUntil { try await usage.summaries(for: [ref]).map(\.useCount) == [1] }
 
         let repeated = await paste.execute(request)
         XCTAssertEqual(repeated, .refused(.stale))
@@ -269,7 +269,7 @@ final class PasteServiceTests: XCTestCase {
         let session = paste.beginSession()
         var request = request(ref, session, .plainText)
         request.template = TemplatePaste(
-            useID: UUID(), source: ref, memoFingerprint: Data(), values: [:],
+            authorization: TemplateUseAuthorization(), source: ref, memoFingerprint: Data(), values: [:],
             text: "forged", textDigest: validDigest
         )
         let before = board.changeCount

@@ -2,6 +2,94 @@ import XCTest
 @testable import Keeptide
 
 final class MemoDraftIntegrationTests: XCTestCase {
+    func testInheritedRTFConversionConflictCreatesOwnedTemplateAndPreservesHistoryAndWinner() async throws {
+        let harness = try SearchHarness.make(in: self)
+        let identity = try await harness.controller.identity()
+        let capture = try ContentStoreFixtures.capture([[
+            ("public.rtf", Data("{\\rtf1\\ansi rich source}".utf8)),
+        ]])
+        let item = ContentStoreFixtures.item(capture)
+        try await ContentStoreFixtures.insert(item, capture, into: harness.controller)
+        let historyRef = ContentStoreFixtures.ref(item, capture)
+        let library = LibraryService(controller: harness.controller)
+        let inherited = try await library.saveAsMemo(item.id).ref
+        let snapshot = try await library.editingSnapshot(inherited)
+        let winner = try await library.commit(MemoEdit(
+            title: "Winner", expectedMemoFingerprint: snapshot.memoFingerprint
+        ), base: inherited).ref
+        let conflictItemID = ItemID()
+        let draft = RecoverableDraft(
+            draftID: UUID(), sessionID: UUID(), itemID: item.id, conflictItemID: conflictItemID,
+            storeIdentity: identity, base: inherited, baseMemoFingerprint: snapshot.memoFingerprint,
+            title: "Template copy", body: snapshot.body, kind: .promptTemplate,
+            languageHint: nil, note: "", isComposing: false, revision: 1, savedAt: Date(),
+            bodyWasEdited: false
+        )
+
+        let converted = try await library.submitDraft(draft)
+        let convertedSnapshot = try await library.editingSnapshot(converted.ref)
+        XCTAssertEqual(converted.ref.itemID, conflictItemID)
+        XCTAssertEqual(convertedSnapshot.kind, .promptTemplate)
+        XCTAssertEqual(convertedSnapshot.bodyMode, .ownedPlainText)
+        XCTAssertEqual(convertedSnapshot.body, "rich source")
+        let winnerSnapshot = try await library.editingSnapshot(winner)
+        XCTAssertEqual(winnerSnapshot.bodyMode, .inheritedCapture)
+        XCTAssertEqual(winnerSnapshot.kind, .plainText)
+        XCTAssertEqual(winnerSnapshot.title, "Winner")
+        let history = try await ContentRepository(controller: harness.controller).read(historyRef)
+        XCTAssertEqual(history.representations, capture.representations)
+    }
+
+    func testMarkdownToTemplateWithoutBodyEditWritesOwnedPlainTextAtomically() async throws {
+        let harness = try SearchHarness.make(in: self)
+        let library = LibraryService(controller: harness.controller)
+        let identity = try await harness.controller.identity()
+        let markdown = try await library.create(MemoDraft(body: "# Heading\n\nBody", kind: .markdown))
+        let snapshot = try await library.editingSnapshot(markdown)
+        let draft = RecoverableDraft(
+            draftID: UUID(), sessionID: UUID(), itemID: markdown.itemID, conflictItemID: ItemID(),
+            storeIdentity: identity, base: markdown, baseMemoFingerprint: snapshot.memoFingerprint,
+            title: snapshot.title, body: snapshot.body, kind: .promptTemplate,
+            languageHint: nil, note: snapshot.note, isComposing: false, revision: 1, savedAt: Date(),
+            bodyWasEdited: false
+        )
+
+        let receipt = try await library.submitDraft(draft)
+        let converted = try await library.editingSnapshot(receipt.ref)
+        XCTAssertEqual(converted.kind, .promptTemplate)
+        XCTAssertEqual(converted.bodyMode, .ownedPlainText)
+        XCTAssertEqual(converted.body, "# Heading\n\nBody")
+        XCTAssertNotEqual(receipt.ref.version, markdown.version)
+    }
+
+    func testImageOnlyInheritedMemoCannotBecomePromptTemplate() async throws {
+        let harness = try SearchHarness.make(in: self)
+        let identity = try await harness.controller.identity()
+        let capture = try ContentStoreFixtures.capture([[("public.png", Data([0x89, 0x50, 0x4E, 0x47]))]])
+        let item = ContentStoreFixtures.item(capture)
+        try await ContentStoreFixtures.insert(item, capture, into: harness.controller)
+        let library = LibraryService(controller: harness.controller)
+        let inherited = try await library.saveAsMemo(item.id).ref
+        let snapshot = try await library.editingSnapshot(inherited)
+        XCTAssertNil(snapshot.body)
+        let draft = RecoverableDraft(
+            draftID: UUID(), sessionID: UUID(), itemID: item.id, conflictItemID: ItemID(),
+            storeIdentity: identity, base: inherited, baseMemoFingerprint: snapshot.memoFingerprint,
+            title: snapshot.title, body: nil, kind: .promptTemplate, languageHint: nil, note: snapshot.note,
+            isComposing: false, revision: 1, savedAt: Date(), bodyWasEdited: false
+        )
+
+        do {
+            _ = try await library.submitDraft(draft)
+            XCTFail("An image-only memo cannot become a prompt template")
+        } catch {
+            XCTAssertEqual(error as? LibraryServiceError, .contentNotEditable)
+        }
+        let unchanged = try await library.editingSnapshot(inherited)
+        XCTAssertEqual(unchanged.bodyMode, .inheritedCapture)
+        XCTAssertNotEqual(unchanged.kind, .promptTemplate)
+    }
+
     func testMetadataOnlyRecoveredDraftKeepsInheritedRepresentationsAndVersion() async throws {
         let harness = try SearchHarness.make(in: self)
         let identity = try await harness.controller.identity()

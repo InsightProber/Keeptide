@@ -4,6 +4,184 @@ import XCTest
 
 @MainActor
 final class LibraryWorkspaceTests: XCTestCase {
+    func testPromptTemplatePasteHidesItsFormImmediatelyBeforePostingCommandV() async throws {
+        let harness = try SearchHarness.make(in: self)
+        let library = LibraryService(controller: harness.controller)
+        let ref = try await library.create(MemoDraft(
+            title: "Greeting", body: "Hello {{name}}", kind: .promptTemplate
+        ))
+        let identity = try await harness.controller.identity()
+        let board = NSPasteboard.withUniqueName()
+        addTeardownBlock { board.releaseGlobally() }
+        let fake = FakeDirectPasteSystem()
+        var formWasHidden = false
+        fake.onSend = { XCTAssertTrue(formWasHidden) }
+        let paste = PasteService(
+            pasteboard: board,
+            read: { try await ContentRepository(controller: harness.controller).read($0) },
+            recordUse: { _ in }, didWrite: { _ in }, system: fake.system,
+            validateTemplate: { _ in true }
+        )
+        let coordinator = TemplateUseCoordinator(library: library, paste: paste)
+
+        await coordinator.begin(
+            ref: ref, expecting: identity, session: paste.beginSession(target: .textEdit), delivery: .paste
+        )
+        coordinator.prepareForDelivery = { formWasHidden = true }
+        coordinator.setValue("Ada", for: "name")
+        await coordinator.submit()
+
+        XCTAssertTrue(formWasHidden)
+        XCTAssertEqual(fake.sent, [9])
+        XCTAssertEqual(coordinator.phase, .finished(.dispatched(.textEdit)))
+    }
+
+    func testPromptTemplateTerminalReviewKeepsFormVisibleUntilConfirmed() async throws {
+        let harness = try SearchHarness.make(in: self)
+        let library = LibraryService(controller: harness.controller)
+        let ref = try await library.create(MemoDraft(
+            title: "Command", body: "echo {{value}}\necho done", kind: .promptTemplate
+        ))
+        let identity = try await harness.controller.identity()
+        let board = NSPasteboard.withUniqueName()
+        addTeardownBlock { board.releaseGlobally() }
+        let fake = FakeDirectPasteSystem()
+        fake.front = .terminal
+        let paste = PasteService(
+            pasteboard: board,
+            read: { try await ContentRepository(controller: harness.controller).read($0) },
+            recordUse: { _ in }, didWrite: { _ in }, system: fake.system,
+            validateTemplate: { _ in true }
+        )
+        let coordinator = TemplateUseCoordinator(library: library, paste: paste)
+        var hideCount = 0
+
+        await coordinator.begin(
+            ref: ref, expecting: identity, session: paste.beginSession(target: .terminal), delivery: .paste
+        )
+        coordinator.prepareForDelivery = { hideCount += 1 }
+        coordinator.presentationReturnIsDown = { false }
+        coordinator.setValue("one", for: "value")
+        await coordinator.submit()
+        guard case .confirming = coordinator.phase else {
+            return XCTFail("Terminal template text must remain available for confirmation")
+        }
+        XCTAssertEqual(hideCount, 0)
+
+        await coordinator.confirm()
+        XCTAssertEqual(hideCount, 1)
+        XCTAssertEqual(fake.sent, [9])
+    }
+
+    func testPromptTemplatePasteChecksReturnBeforeHidingOrSending() async throws {
+        let harness = try SearchHarness.make(in: self)
+        let library = LibraryService(controller: harness.controller)
+        let ref = try await library.create(MemoDraft(
+            title: "Command", body: "echo {{value}}", kind: .promptTemplate
+        ))
+        let identity = try await harness.controller.identity()
+        let board = NSPasteboard.withUniqueName()
+        addTeardownBlock { board.releaseGlobally() }
+        let fake = FakeDirectPasteSystem()
+        fake.front = .terminal
+        let paste = PasteService(
+            pasteboard: board,
+            read: { try await ContentRepository(controller: harness.controller).read($0) },
+            recordUse: { _ in }, didWrite: { _ in }, system: fake.system,
+            validateTemplate: { _ in true }
+        )
+        let coordinator = TemplateUseCoordinator(library: library, paste: paste)
+        var hideCount = 0
+
+        await coordinator.begin(
+            ref: ref, expecting: identity, session: paste.beginSession(target: .terminal), delivery: .paste,
+            returnIsDown: { true }
+        )
+        coordinator.prepareForDelivery = { hideCount += 1 }
+        coordinator.setValue("held", for: "value")
+        await coordinator.submit()
+
+        XCTAssertEqual(coordinator.phase, .finished(.copiedInstead(.returnHeld)))
+        XCTAssertEqual(hideCount, 0)
+        XCTAssertEqual(fake.sent, [])
+    }
+
+    func testScopedTemplateCancellationOnlyCancelsTheOwningQueueUse() async throws {
+        let harness = try SearchHarness.make(in: self)
+        let library = LibraryService(controller: harness.controller)
+        let ref = try await library.create(MemoDraft(
+            title: "Scoped", body: "Use {{secret}}", kind: .promptTemplate
+        ))
+        let identity = try await harness.controller.identity()
+        let board = NSPasteboard.withUniqueName()
+        addTeardownBlock { board.releaseGlobally() }
+        let paste = PasteService(
+            pasteboard: board,
+            read: { try await ContentRepository(controller: harness.controller).read($0) },
+            recordUse: { _ in }, didWrite: { _ in }, validateTemplate: { _ in true }
+        )
+        let coordinator = TemplateUseCoordinator(library: library, paste: paste)
+        let owner = UUID()
+        let otherOwner = UUID()
+
+        await coordinator.begin(
+            ref: ref, expecting: identity, session: paste.beginSession(), delivery: .copy,
+            scope: .pasteQueue(useID: owner)
+        )
+        coordinator.setValue("temporary", for: "secret")
+        XCTAssertFalse(coordinator.cancel(scope: .pasteQueue(useID: otherOwner)))
+        XCTAssertEqual(coordinator.values["secret"], "temporary")
+        XCTAssertTrue(coordinator.cancel(scope: .pasteQueue(useID: owner)))
+        XCTAssertEqual(coordinator.phase, .idle)
+        XCTAssertEqual(coordinator.values, [:])
+
+        await coordinator.begin(
+            ref: ref, expecting: identity, session: paste.beginSession(), delivery: .copy
+        )
+        coordinator.setValue("independent", for: "secret")
+        XCTAssertFalse(coordinator.cancel(scope: .pasteQueue(useID: owner)))
+        XCTAssertEqual(coordinator.values["secret"], "independent")
+        coordinator.cancel()
+    }
+
+    func testPromptTemplatePinnedGenerationCannotBeRevivedAfterSelectionChanges() async throws {
+        let harness = try SearchHarness.make(in: self)
+        let library = LibraryService(controller: harness.controller)
+        let ref = try await library.create(MemoDraft(
+            title: "Pinned", body: "Use {{value}}", kind: .promptTemplate
+        ))
+        let identity = try await harness.controller.identity()
+        let board = NSPasteboard.withUniqueName()
+        addTeardownBlock { board.releaseGlobally() }
+        let paste = PasteService(
+            pasteboard: board,
+            read: { try await ContentRepository(controller: harness.controller).read($0) },
+            recordUse: { _ in }, didWrite: { _ in }, validateTemplate: { _ in true }
+        )
+        let session = paste.beginSession()
+        let generation = session.advanceQueryGeneration()
+        let coordinator = TemplateUseCoordinator(library: library, paste: paste)
+        var completions: [PasteOutcome?] = []
+        await coordinator.begin(
+            ref: ref, expecting: identity, session: session, delivery: .copy,
+            expectedGeneration: generation, completion: { completions.append($0) }
+        )
+        coordinator.setValue("old selection", for: "value")
+        _ = session.advanceQueryGeneration()
+
+        await coordinator.submit()
+
+        guard case .failed(let message) = coordinator.phase else {
+            return XCTFail("A stale form must fail instead of allocating a fresh generation")
+        }
+        XCTAssertTrue(message.contains("no longer current"))
+        XCTAssertNil(board.string(forType: .string))
+        XCTAssertTrue(completions.isEmpty)
+        coordinator.cancel()
+        XCTAssertEqual(completions.count, 1)
+        XCTAssertNil(completions[0])
+    }
+
     func testPromptTemplateCoordinatorUsesARealLibraryCancelsSecretsAndConfirmsFinalTerminalTextOnce() async throws {
         let harness = try SearchHarness.make(in: self)
         let library = LibraryService(controller: harness.controller)
@@ -64,8 +242,9 @@ final class LibraryWorkspaceTests: XCTestCase {
         let writtenChangeCount = board.changeCount
         await coordinator.confirm()
         XCTAssertEqual(board.changeCount, writtenChangeCount)
-        let summaries = try await usage.summaries(for: [ref])
-        XCTAssertEqual(summaries.first?.useCount, 1)
+        try await SearchTestSupport.waitUntil {
+            try await usage.summaries(for: [ref]).first?.useCount == 1
+        }
     }
 
     func testBodyEditIntentReturnsToCleanWhenTextIsUndoneToCommittedBody() {
@@ -604,6 +783,65 @@ final class LibraryWorkspaceTests: XCTestCase {
         let removedAfterSave = try await store.load(draft.draftID)
         XCTAssertNil(removedAfterSave)
         XCTAssertTrue(workspace.recoveredDrafts.isEmpty)
+    }
+
+    func testRecoveredDraftRestoresExplicitBodyEditIntent() async throws {
+        let harness = try SearchHarness.make(in: self)
+        let service = LibraryService(controller: harness.controller)
+        let identity = try await harness.controller.identity()
+        let base = try await service.create(MemoDraft(title: "Base", body: "original"))
+        let snapshot = try await service.editingSnapshot(base)
+        let draftDirectory = harness.directory.appendingPathComponent("Drafts")
+        let store = try DraftStore(directory: draftDirectory, identity: identity)
+        let draft = RecoverableDraft(
+            draftID: UUID(), sessionID: UUID(), itemID: base.itemID, conflictItemID: ItemID(),
+            storeIdentity: identity, base: base, baseMemoFingerprint: snapshot.memoFingerprint,
+            title: "Recovered", body: "changed body", kind: .plainText,
+            languageHint: nil, note: "", isComposing: false, revision: 1, savedAt: Date(),
+            bodyWasEdited: true
+        )
+        try await store.write(draft)
+        let workspace = try await LibraryWorkspace.make(
+            controller: harness.controller, draftDirectory: draftDirectory, searchService: harness.service
+        )
+
+        await workspace.recoverDraft(draft.draftID)
+        XCTAssertEqual(workspace.editor?.bodyWasEdited, true)
+        let flushed = try await workspace.flush()
+        let recoveredRef = try XCTUnwrap(flushed)
+        let recovered = try await service.editingSnapshot(recoveredRef)
+        XCTAssertEqual(recovered.body, "changed body")
+        XCTAssertNotEqual(recovered.ref.version, snapshot.ref.version)
+    }
+
+    func testRecoveredDraftRetainsInheritedBodyModeForConversionConfirmation() async throws {
+        let harness = try SearchHarness.make(in: self)
+        let identity = try await harness.controller.identity()
+        let capture = try ContentStoreFixtures.capture([[
+            ("public.rtf", Data("{\\rtf1\\ansi inherited}".utf8)),
+        ]])
+        let item = ContentStoreFixtures.item(capture)
+        try await ContentStoreFixtures.insert(item, capture, into: harness.controller)
+        let service = LibraryService(controller: harness.controller)
+        let base = try await service.saveAsMemo(item.id).ref
+        let snapshot = try await service.editingSnapshot(base)
+        let draftDirectory = harness.directory.appendingPathComponent("Drafts")
+        let store = try DraftStore(directory: draftDirectory, identity: identity)
+        let draft = RecoverableDraft(
+            draftID: UUID(), sessionID: UUID(), itemID: base.itemID, conflictItemID: ItemID(),
+            storeIdentity: identity, base: base, baseMemoFingerprint: snapshot.memoFingerprint,
+            title: snapshot.title, body: snapshot.body, kind: snapshot.kind,
+            languageHint: nil, note: "draft", isComposing: false, revision: 1, savedAt: Date(),
+            bodyWasEdited: false
+        )
+        try await store.write(draft)
+        let workspace = try await LibraryWorkspace.make(
+            controller: harness.controller, draftDirectory: draftDirectory, searchService: harness.service
+        )
+
+        await workspace.recoverDraft(draft.draftID)
+
+        XCTAssertEqual(workspace.editor?.bodyMode, .inheritedCapture)
     }
 
     func testCorruptDraftDoesNotHideHealthyRecoveryOrBlockWorkspaceStartup() async throws {

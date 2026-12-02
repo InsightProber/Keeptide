@@ -2,8 +2,9 @@ import AppKit
 import Observation
 
 @MainActor
-final class PasteQueuePanelController: NSWindowController {
+final class PasteQueuePanelController: NSWindowController, NSWindowDelegate {
     private let coordinator: PasteQueueCoordinator
+    private let onAdd: @MainActor () -> Void
     private let contentStack = NSStackView()
     private let entriesStack = NSStackView()
     private let collectButton = NSButton(checkboxWithTitle: "Collect new copies", target: nil, action: nil)
@@ -16,10 +17,14 @@ final class PasteQueuePanelController: NSWindowController {
     private let confirmButton = NSButton()
     private let cancelButton = NSButton()
     private var reviewUseID: UUID?
+    private var presentationGeneration: UInt64 = 0
+    private var isPresented = false
+    private var hiddenForDeliveryGeneration: UInt64?
 
-    init(coordinator: PasteQueueCoordinator) {
+    init(coordinator: PasteQueueCoordinator, onAdd: @escaping @MainActor () -> Void = {}) {
         self.coordinator = coordinator
-        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 330, height: 390),
+        self.onAdd = onAdd
+        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 390, height: 440),
                             styleMask: [.titled, .nonactivatingPanel, .closable], backing: .buffered, defer: false)
         super.init(window: panel)
         panel.title = "Paste Queue"
@@ -29,6 +34,7 @@ final class PasteQueuePanelController: NSWindowController {
         panel.becomesKeyOnlyIfNeeded = true
         panel.hidesOnDeactivate = false
         panel.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
+        panel.delegate = self
         configureContent()
         coordinator.onCommandReview = { [weak self] useID, review in
             guard let self else { return }
@@ -48,12 +54,21 @@ final class PasteQueuePanelController: NSWindowController {
 
     func show() {
         guard let window else { return }
+        isPresented = true
+        presentationGeneration &+= 1
+        hiddenForDeliveryGeneration = nil
         if let screen = NSScreen.main ?? NSScreen.screens.first {
             let visible = screen.visibleFrame
             window.setFrameOrigin(NSPoint(x: visible.maxX - window.frame.width - 24,
                                           y: visible.midY - window.frame.height / 2))
         }
         window.orderFrontRegardless()
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        isPresented = false
+        presentationGeneration &+= 1
+        hiddenForDeliveryGeneration = nil
     }
 
     private func configureContent() {
@@ -84,7 +99,7 @@ final class PasteQueuePanelController: NSWindowController {
         scroll.documentView = entriesStack
         scroll.translatesAutoresizingMaskIntoConstraints = false
         scroll.heightAnchor.constraint(equalToConstant: 260).isActive = true
-        scroll.widthAnchor.constraint(equalToConstant: 302).isActive = true
+        scroll.widthAnchor.constraint(equalToConstant: 362).isActive = true
         contentStack.addArrangedSubview(scroll)
 
         statusLabel.textColor = .secondaryLabelColor
@@ -101,7 +116,7 @@ final class PasteQueuePanelController: NSWindowController {
         reviewScroll.borderType = .bezelBorder
         reviewScroll.isHidden = true
         reviewScroll.translatesAutoresizingMaskIntoConstraints = false
-        reviewScroll.widthAnchor.constraint(equalToConstant: 302).isActive = true
+        reviewScroll.widthAnchor.constraint(equalToConstant: 362).isActive = true
         reviewScroll.heightAnchor.constraint(equalToConstant: 90).isActive = true
         reviewScroll.setAccessibilityIdentifier("PasteQueueCommandReview")
         contentStack.addArrangedSubview(reviewScroll)
@@ -109,6 +124,10 @@ final class PasteQueuePanelController: NSWindowController {
         let footer = NSStackView()
         footer.orientation = .horizontal
         footer.spacing = 8
+        let addButton = button("Add…", action: #selector(addItem))
+        addButton.setAccessibilityIdentifier("PasteQueueAddItem")
+        addButton.toolTip = "Open Quick Access, choose a clip, then choose Add to Paste Queue."
+        footer.addArrangedSubview(addButton)
         footer.addArrangedSubview(button("Undo Remove", action: #selector(undoRemoval)))
         footer.addArrangedSubview(button("Clear", action: #selector(clearQueue)))
         footer.addArrangedSubview(button("End", action: #selector(endQueue)))
@@ -173,14 +192,26 @@ final class PasteQueuePanelController: NSWindowController {
             row.recordTarget = { [weak coordinator] in coordinator?.recordCurrentTarget() }
             row.activate = { [weak self] target in
                 guard let self else { return }
-                Task { await self.coordinator.take(entryID: entry.id, action: .paste, target: target) }
+                let presentation = self.presentationGeneration
+                Task { [weak self] in
+                    guard let self else { return }
+                    await self.coordinator.take(
+                        entryID: entry.id, action: .paste, target: target,
+                        dismiss: { [weak self] in self?.hideForDelivery(presentation: presentation) }
+                    )
+                }
             }
             row.reorder = { [weak self] point in self?.reorder(entryID: entry.id, releasePoint: point) }
             let controls = NSStackView()
             controls.orientation = .horizontal
             controls.spacing = 4
             controls.addArrangedSubview(row)
-            row.widthAnchor.constraint(greaterThanOrEqualToConstant: 190).isActive = true
+            row.setContentHuggingPriority(.defaultLow, for: .horizontal)
+            row.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            controls.addArrangedSubview(rowButton("Copy", label: "Copy \(entry.displayTitle)") { [weak self] in
+                guard let self else { return }
+                Task { await self.coordinator.take(entryID: entry.id, action: .copy, target: nil) }
+            })
             controls.addArrangedSubview(rowButton("↑", label: "Move \(entry.displayTitle) up") { [weak self] in
                 self?.move(entryID: entry.id, offset: -1)
             })
@@ -253,6 +284,26 @@ final class PasteQueuePanelController: NSWindowController {
         case .refused(let refusal): statusLabel.stringValue = "Not used: \(refusal)."
         }
         rebuild()
+        restoreAfterDeliveryIfNeeded()
+    }
+
+    private func hideForDelivery(presentation: UInt64) {
+        guard isPresented, presentationGeneration == presentation, window?.isVisible == true else { return }
+        hiddenForDeliveryGeneration = presentation
+        window?.orderOut(nil)
+    }
+
+    /// Restore only a panel this exact row action hid. Background shortcut outcomes, a panel the person already
+    /// closed, and the final successful item never make a window appear unexpectedly.
+    private func restoreAfterDeliveryIfNeeded() {
+        guard isPresented, hiddenForDeliveryGeneration == presentationGeneration else { return }
+        hiddenForDeliveryGeneration = nil
+        guard !coordinator.queue.entries.isEmpty else {
+            isPresented = false
+            presentationGeneration &+= 1
+            return
+        }
+        window?.orderFront(nil)
     }
 
     @objc private func toggleCollection() {
@@ -265,6 +316,10 @@ final class PasteQueuePanelController: NSWindowController {
     }
 
     @objc private func undoRemoval() { coordinator.queue.undoLastRemoval() }
+    @objc private func addItem() {
+        statusLabel.stringValue = "In Quick Access, choose a clip, then choose Add to Paste Queue from its actions."
+        onAdd()
+    }
     @objc private func clearQueue() { coordinator.queue.clear() }
     @objc private func endQueue() { coordinator.queue.stopAndClear(); close() }
     @objc private func resumeQueue() { coordinator.queue.resume() }

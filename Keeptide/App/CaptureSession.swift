@@ -266,32 +266,44 @@ final class CaptureSession {
             self.pasteService = pasteService
             let templateUseCoordinator = TemplateUseCoordinator(library: templateLibrary, paste: pasteService)
             self.templateUseCoordinator = templateUseCoordinator
-            let pasteQueueCoordinator = PasteQueueCoordinator(queue: pasteQueue, paste: pasteService) { entry in
-                guard entry.storeIdentity == storeIdentity else { return false }
-                if entry.ref.facet == .memo {
-                    guard let snapshot = try? await LibraryService(controller: store).editingSnapshot(entry.ref)
+            // A background queue shortcut has no trustworthy local Return down/up stream. Terminal delivery therefore
+            // keeps the coordinator's nil key-state provider and safely falls back to copying without removing.
+            let pasteQueueCoordinator = PasteQueueCoordinator(
+                queue: pasteQueue, paste: pasteService, validate: { entry in
+                    guard entry.storeIdentity == storeIdentity else { return false }
+                    if entry.ref.facet == .memo {
+                        guard let snapshot = try? await LibraryService(controller: store).editingSnapshot(entry.ref)
+                        else { return false }
+                        return snapshot.kind == entry.expectedMemoKind
+                            && snapshot.memoFingerprint == entry.memoFingerprint
+                    }
+                    guard let content = try? await ContentRepository(controller: store).read(entry.ref)
                     else { return false }
-                    return snapshot.kind == entry.expectedMemoKind
-                        && snapshot.memoFingerprint == entry.memoFingerprint
+                    let kind = ContentKind.classify(
+                        typeIdentifiers: content.representations.map(\.typeIdentifier),
+                        hasLocalReference: content.representations.contains { $0.storage == .localReference }
+                    )
+                    return kind == entry.expectedKind
                 }
-                guard let content = try? await ContentRepository(controller: store).read(entry.ref) else { return false }
-                let kind = ContentKind.classify(typeIdentifiers: content.representations.map(\.typeIdentifier),
-                                                hasLocalReference: content.representations.contains {
-                                                    $0.storage == .localReference
-                                                })
-                return kind == entry.expectedKind
-            }
+            )
             pasteQueueCoordinator.useTemplate = { [weak templateUseCoordinator, weak pasteQueueCoordinator]
                 entry, use, dismiss in
                 guard let templateUseCoordinator, let pasteQueueCoordinator else { return }
                 guard let session = pasteQueueCoordinator.beginTemplateSession(
                     useID: use.id, target: use.target
                 ) else { return }
+                let terminalReturnCheck: (@MainActor () -> Bool?)? = if use.target?.isTerminal == true {
+                    { pasteQueueCoordinator.returnIsDownForTerminalPaste() }
+                } else {
+                    nil
+                }
                 Task { @MainActor in
                     await templateUseCoordinator.begin(
                         ref: entry.ref, expecting: entry.storeIdentity,
                         memoFingerprint: entry.memoFingerprint, session: session,
-                        delivery: use.action == .paste ? .paste : .copy, dismiss: dismiss
+                        delivery: use.action == .paste ? .paste : .copy,
+                        scope: .pasteQueue(useID: use.id),
+                        returnIsDown: terminalReturnCheck, dismiss: dismiss
                     ) { outcome in
                         if let outcome {
                             pasteQueueCoordinator.finishTemplate(useID: use.id, outcome: outcome)
@@ -300,7 +312,7 @@ final class CaptureSession {
                         }
                     }
                     guard pasteQueueCoordinator.queue.accepts(useID: use.id) else {
-                        templateUseCoordinator.cancel()
+                        _ = templateUseCoordinator.cancel(scope: .pasteQueue(useID: use.id))
                         return
                     }
                     if case .filling = templateUseCoordinator.phase {
@@ -311,6 +323,9 @@ final class CaptureSession {
                         self.onTemplateUseRequested?(templateUseCoordinator)
                     }
                 }
+            }
+            pasteQueueCoordinator.onStopActiveUse = { [weak templateUseCoordinator] useID in
+                _ = templateUseCoordinator?.cancel(scope: .pasteQueue(useID: useID))
             }
             self.pasteQueueCoordinator = pasteQueueCoordinator
             let preview = PreviewService(
@@ -459,6 +474,13 @@ final class CaptureSession {
     }
 
     func shutdown() async {
+        // Revoke every queue-bound paste session before the first suspension point. A delayed validation, content
+        // read, or template submission must not write to the pasteboard while the rest of shutdown drains services.
+        templateUseCoordinator?.cancel()
+        pasteQueue?.stopAndClear()
+        pasteQueueCoordinator = nil
+        templateUseCoordinator = nil
+        pasteQueue = nil
         // Export owns a pinned snapshot and a security-scoped destination. Drain it before any store service closes.
         await exportCoordinator?.stopAndDrain()
         exportCoordinator = nil
@@ -477,13 +499,6 @@ final class CaptureSession {
         monitor = nil
         await historyConsumer?.stopAndDrain()
         historyConsumer = nil
-        // Revoke every queue-bound paste session while its coordinator still exists. This is synchronous so a
-        // delayed validation, content read, or template submission cannot write to the pasteboard after shutdown.
-        templateUseCoordinator?.cancel()
-        pasteQueue?.stopAndClear()
-        pasteQueueCoordinator = nil
-        templateUseCoordinator = nil
-        pasteQueue = nil
         // Stop publishing generation-bound local authorization before the store closes.
         previewService = nil
         fileAccessStore = nil

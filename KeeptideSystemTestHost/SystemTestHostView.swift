@@ -25,6 +25,7 @@ private final class SyntheticHostView: NSView {
     private let receivedPasteCountLabel = NSTextField(labelWithString: "0")
     private let receivedPasteTextLabel = NSTextField(labelWithString: "")
     private let receivedPasteModifiersLabel = NSTextField(labelWithString: "")
+    private let receivedPasteSequenceLabel = NSTextField(wrappingLabelWithString: "")
     private let hostWindowNumberLabel = NSTextField(labelWithString: "")
 
     override init(frame frameRect: NSRect) {
@@ -148,6 +149,7 @@ private final class SyntheticHostView: NSView {
         receivedPasteCountLabel.setAccessibilityIdentifier("ReceivedPasteCount")
         receivedPasteTextLabel.setAccessibilityIdentifier("ReceivedPasteText")
         receivedPasteModifiersLabel.setAccessibilityIdentifier("ReceivedPasteModifiers")
+        receivedPasteSequenceLabel.setAccessibilityIdentifier("ReceivedPasteSequence")
         hostWindowNumberLabel.setAccessibilityIdentifier("HostWindowNumber")
         let grid = NSGridView(views: [
             [caption("Pastes received"), receivedPasteCountLabel, caption("Modifiers"), receivedPasteModifiersLabel],
@@ -157,7 +159,7 @@ private final class SyntheticHostView: NSView {
         grid.columnSpacing = 8
         grid.column(at: 1).width = 220
 
-        let section = NSStackView(views: [title, scrollView, secureField, grid])
+        let section = NSStackView(views: [title, scrollView, secureField, grid, receivedPasteSequenceLabel])
         section.orientation = .vertical
         section.alignment = .leading
         section.spacing = 6
@@ -195,5 +197,8 @@ private final class SyntheticHostView: NSView {
         receivedPasteCountLabel.stringValue = String(harness.receivedPasteCount)
         receivedPasteTextLabel.stringValue = harness.receivedPasteText
         receivedPasteModifiersLabel.stringValue = harness.receivedPasteModifiers
+        receivedPasteSequenceLabel.stringValue = harness.receivedPastes.enumerated().map { index, paste in
+            "\(index + 1)\t\(paste.modifiers)\t\(paste.text)"
+        }.joined(separator: "\n")
     }
 }

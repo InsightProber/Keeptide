@@ -87,7 +87,7 @@ enum ApplicationMenuBuilder {
         // Shown only while a collection is browsed and the selection is in it; ⌫ in the list does the same.
         itemMenu.addItem(item(title: "Remove from Collection", action: #selector(LibraryWindowController.removeFromCollection(_:)), identifier: "ItemMenu-RemoveFromCollection"))
         let typeMenu = NSMenu(title: "Type")
-        for (index, title) in ["Text", "Prompt", "Prompt Template", "Code", "Markdown"].enumerated() {
+        for (index, title) in ["Text", "Prompt", "Code", "Markdown", "Prompt Template"].enumerated() {
             let kind = item(title: title, action: #selector(LibraryWindowController.setSnippetKind(_:)))
             kind.tag = index
             kind.identifier = NSUserInterfaceItemIdentifier("SnippetKind-\(title)")

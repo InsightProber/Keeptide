@@ -1,3 +1,4 @@
+import AppKit
 import XCTest
 @testable import Keeptide
 
@@ -196,6 +197,208 @@ final class PasteQueueSessionTests: XCTestCase {
         XCTAssertEqual(queue.phase, .active)
     }
 
+    func testTerminalQueuePasteKeepsEntryWhenReturnStateIsUnknownOrHeld() async throws {
+        for held in [nil, true] as [Bool?] {
+            let fixture = try PasteFixture(self)
+            let ref = try await fixture.insert([[("public.utf8-plain-text", Data("echo queued".utf8))]])
+            let identity = try await fixture.controller.identity()
+            let fake = FakeDirectPasteSystem()
+            fake.front = .terminal
+            let queue = PasteQueueSession(storeIdentity: identity)
+            let coordinator = PasteQueueCoordinator(
+                queue: queue, paste: fixture.service(system: fake.system), returnIsDown: { held }
+            )
+            let queued = PasteQueueEntry(
+                storeIdentity: identity, ref: ref, expectedKind: .text, source: .manual
+            )
+            queue.enqueue(queued)
+
+            await coordinator.take(entryID: queued.id, action: .paste, target: .terminal)
+
+            XCTAssertNotNil(fixture.board.string(forType: .string))
+            XCTAssertEqual(fake.sent, [], "Return state \(String(describing: held)) must not send Command-V")
+            XCTAssertEqual(queue.entries.map(\.id), [queued.id])
+            XCTAssertEqual(queue.phase, .paused(.copiedInstead(.returnHeld), entryID: queued.id))
+        }
+    }
+
+    func testTerminalQueuePasteDispatchesAndRemovesEntryOnlyWhenReturnIsKnownUp() async throws {
+        let fixture = try PasteFixture(self)
+        let ref = try await fixture.insert([[("public.utf8-plain-text", Data("echo safe".utf8))]])
+        let identity = try await fixture.controller.identity()
+        let fake = FakeDirectPasteSystem()
+        fake.front = .terminal
+        let queue = PasteQueueSession(storeIdentity: identity)
+        let coordinator = PasteQueueCoordinator(
+            queue: queue, paste: fixture.service(system: fake.system), returnIsDown: { false }
+        )
+        let queued = PasteQueueEntry(storeIdentity: identity, ref: ref, expectedKind: .text, source: .manual)
+        queue.enqueue(queued)
+
+        await coordinator.take(entryID: queued.id, action: .paste, target: .terminal)
+
+        XCTAssertEqual(fake.sent, [9])
+        XCTAssertTrue(queue.entries.isEmpty)
+        XCTAssertEqual(queue.phase, .inactive)
+    }
+
+    func testQueuePasteDismissesItsPanelBeforePostingCommandV() async throws {
+        let fixture = try PasteFixture(self)
+        let ref = try await fixture.insert([[("public.utf8-plain-text", Data("queued".utf8))]])
+        let identity = try await fixture.controller.identity()
+        let fake = FakeDirectPasteSystem()
+        let queue = PasteQueueSession(storeIdentity: identity)
+        let coordinator = PasteQueueCoordinator(queue: queue, paste: fixture.service(system: fake.system))
+        let queued = PasteQueueEntry(storeIdentity: identity, ref: ref, expectedKind: .text, source: .manual)
+        queue.enqueue(queued)
+        var panelWasDismissed = false
+        var dismissedBeforeSend = false
+        fake.onSend = { dismissedBeforeSend = panelWasDismissed }
+
+        await coordinator.take(
+            entryID: queued.id, action: .paste, target: .textEdit,
+            dismiss: { panelWasDismissed = true }
+        )
+
+        XCTAssertTrue(panelWasDismissed)
+        XCTAssertTrue(dismissedBeforeSend)
+        XCTAssertEqual(fake.sent, [9])
+        XCTAssertTrue(queue.entries.isEmpty)
+    }
+
+    func testQueuePanelReturnsWithoutTakingFocusWhileItemsRemainThenStaysHiddenAfterTheLast() async throws {
+        let fixture = try PasteFixture(self)
+        let firstRef = try await fixture.insert([[("public.utf8-plain-text", Data("first".utf8))]])
+        let secondRef = try await fixture.insert([[("public.utf8-plain-text", Data("second".utf8))]])
+        let identity = try await fixture.controller.identity()
+        let fake = FakeDirectPasteSystem()
+        let queue = PasteQueueSession(storeIdentity: identity)
+        let first = PasteQueueEntry(
+            storeIdentity: identity, ref: firstRef, expectedKind: .text, displayTitle: "First", source: .manual
+        )
+        let second = PasteQueueEntry(
+            storeIdentity: identity, ref: secondRef, expectedKind: .text, displayTitle: "Second", source: .manual
+        )
+        queue.enqueue(first)
+        queue.enqueue(second)
+        let coordinator = PasteQueueCoordinator(queue: queue, paste: fixture.service(system: fake.system))
+        let panel = PasteQueuePanelController(coordinator: coordinator)
+        addTeardownBlock { panel.close() }
+        panel.show()
+        XCTAssertEqual(panel.window?.isVisible, true)
+
+        try queueButton(labelPrefix: "First", in: panel).performClick(nil)
+        try await SearchTestSupport.waitUntil { fake.sent.count == 1 }
+        XCTAssertEqual(queue.entries.map(\.id), [second.id])
+        XCTAssertEqual(panel.window?.isVisible, true, "The same nonactivating queue panel should return for the rest")
+
+        try queueButton(labelPrefix: "Second", in: panel).performClick(nil)
+        try await SearchTestSupport.waitUntil { fake.sent.count == 2 }
+        XCTAssertTrue(queue.entries.isEmpty)
+        XCTAssertEqual(panel.window?.isVisible, false, "The panel may stay hidden once the final item succeeds")
+    }
+
+    func testQueuePanelDoesNotReappearAfterItWasClosedDuringDelivery() async throws {
+        let fixture = try PasteFixture(self)
+        let ref = try await fixture.insert([[("public.utf8-plain-text", Data("delayed".utf8))]])
+        let identity = try await fixture.controller.identity()
+        let repository = ContentRepository(controller: fixture.controller)
+        let gate = PasteReadGate()
+        let started = expectation(description: "queue panel read started")
+        let fake = FakeDirectPasteSystem()
+        let paste = fixture.service(system: fake.system, read: { ref in
+            started.fulfill()
+            await gate.wait()
+            return try await repository.read(ref)
+        })
+        let queue = PasteQueueSession(storeIdentity: identity)
+        let entry = PasteQueueEntry(
+            storeIdentity: identity, ref: ref, expectedKind: .text, displayTitle: "Delayed", source: .manual
+        )
+        queue.enqueue(entry)
+        let coordinator = PasteQueueCoordinator(queue: queue, paste: paste)
+        let panel = PasteQueuePanelController(coordinator: coordinator)
+        panel.show()
+
+        try queueButton(labelPrefix: "Delayed", in: panel).performClick(nil)
+        await fulfillment(of: [started], timeout: 3)
+        panel.close()
+        await gate.open()
+        try await SearchTestSupport.waitUntil { fake.sent.count == 1 }
+
+        XCTAssertEqual(panel.window?.isVisible, false)
+        XCTAssertTrue(queue.entries.isEmpty)
+    }
+
+    func testQueuePanelAddOpensThePickerWithExplicitInstructions() throws {
+        let fixture = try PasteFixture(self)
+        let queue = PasteQueueSession(storeIdentity: identity)
+        let coordinator = PasteQueueCoordinator(queue: queue, paste: fixture.service(system: .unavailable))
+        var addRequests = 0
+        let panel = PasteQueuePanelController(coordinator: coordinator) { addRequests += 1 }
+        addTeardownBlock { panel.close() }
+        panel.show()
+        let content = try XCTUnwrap(panel.window?.contentView)
+        let add = try XCTUnwrap(allViews(in: content).compactMap { $0 as? NSButton }.first {
+            $0.accessibilityIdentifier() == "PasteQueueAddItem"
+        })
+
+        add.performClick(nil)
+
+        XCTAssertEqual(addRequests, 1)
+        XCTAssertTrue(allViews(in: content).compactMap { $0 as? NSTextField }.contains {
+            $0.stringValue.contains("choose a clip") && $0.stringValue.contains("Add to Paste Queue")
+        })
+    }
+
+    func testConfirmedTerminalCommandStillChecksReturnBeforeSendingOrRemoving() async throws {
+        let fixture = try PasteFixture(self)
+        let ref = try await fixture.insert([[(
+            "public.utf8-plain-text", Data("echo one\necho two".utf8)
+        )]])
+        let identity = try await fixture.controller.identity()
+        let fake = FakeDirectPasteSystem()
+        fake.front = .terminal
+        let queue = PasteQueueSession(storeIdentity: identity)
+        let coordinator = PasteQueueCoordinator(
+            queue: queue, paste: fixture.service(system: fake.system), returnIsDown: { true }
+        )
+        let queued = PasteQueueEntry(storeIdentity: identity, ref: ref, expectedKind: .text, source: .manual)
+        queue.enqueue(queued)
+        var reviewUseID: UUID?
+        coordinator.onCommandReview = { useID, _ in reviewUseID = useID }
+
+        await coordinator.take(entryID: queued.id, action: .paste, target: .terminal)
+        let useID = try XCTUnwrap(reviewUseID)
+        await coordinator.confirmCommand(useID: useID)
+
+        XCTAssertEqual(fake.sent, [])
+        XCTAssertEqual(queue.entries.map(\.id), [queued.id])
+        XCTAssertEqual(queue.phase, .paused(.copiedInstead(.returnHeld), entryID: queued.id))
+    }
+
+    func testQueueRejectsKeeptideAsAClickPasteTarget() async throws {
+        let fixture = try PasteFixture(self)
+        let ref = try await fixture.insert([[("public.utf8-plain-text", Data("queued".utf8))]])
+        let identity = try await fixture.controller.identity()
+        let fake = FakeDirectPasteSystem()
+        let ownTarget = PasteTarget(
+            processIdentifier: ProcessInfo.processInfo.processIdentifier,
+            bundleIdentifier: Bundle.main.bundleIdentifier, name: "Keeptide", windowNumber: 99
+        )
+        fake.front = ownTarget
+        let queue = PasteQueueSession(storeIdentity: identity)
+        let coordinator = PasteQueueCoordinator(queue: queue, paste: fixture.service(system: fake.system))
+        let queued = PasteQueueEntry(storeIdentity: identity, ref: ref, expectedKind: .text, source: .manual)
+        queue.enqueue(queued)
+
+        await coordinator.take(entryID: queued.id, action: .paste, target: ownTarget)
+
+        XCTAssertEqual(fake.sent, [])
+        XCTAssertEqual(queue.entries.map(\.id), [queued.id])
+        XCTAssertEqual(queue.phase, .paused(.copiedInstead(.noTarget), entryID: queued.id))
+    }
+
     func testStoppingTemplateUseEndsItsBoundPasteSession() async throws {
         let fixture = try PasteFixture(self)
         let identity = try await fixture.controller.identity()
@@ -208,7 +411,11 @@ final class PasteQueueSessionTests: XCTestCase {
         )
         queue.enqueue(queued)
         var templateSession: PasteSession?
+        var templateUseID: UUID?
+        var stoppedUseID: UUID?
+        coordinator.onStopActiveUse = { stoppedUseID = $0 }
         coordinator.useTemplate = { _, use, _ in
+            templateUseID = use.id
             templateSession = coordinator.beginTemplateSession(useID: use.id, target: nil)
         }
 
@@ -216,6 +423,7 @@ final class PasteQueueSessionTests: XCTestCase {
         XCTAssertEqual(templateSession?.isOpen, true)
         queue.stopAndClear()
         XCTAssertEqual(templateSession?.isOpen, false)
+        XCTAssertEqual(stoppedUseID, templateUseID)
     }
 
     private func makeQueue() -> PasteQueueSession {
@@ -228,5 +436,17 @@ final class PasteQueueSessionTests: XCTestCase {
             ref: ContentRef(itemID: ItemID(), facet: .history, version: ContentVersion(), digest: Data([byte])),
             expectedKind: .text, source: .manual
         )
+    }
+
+    private func queueButton(labelPrefix: String, in controller: PasteQueuePanelController) throws -> NSButton {
+        return try XCTUnwrap(allViews(in: try XCTUnwrap(controller.window?.contentView)).compactMap {
+            $0 as? NSButton
+        }.first {
+            ($0.accessibilityLabel() ?? "").hasPrefix(labelPrefix + ",")
+        })
+    }
+
+    private func allViews(in view: NSView) -> [NSView] {
+        [view] + view.subviews.flatMap { allViews(in: $0) }
     }
 }

@@ -18,6 +18,20 @@ struct PromptTemplateDiagnostic: Equatable, Sendable {
 
 struct PromptTemplateDiagnostics: Error, Equatable, Sendable {
     let items: [PromptTemplateDiagnostic]
+
+    var firstMessage: String? {
+        guard let first = items.first else { return nil }
+        return switch first.reason {
+        case .emptyName:
+            "Give this field a name before filling the template."
+        case .invalidName:
+            "Use letters, numbers, spaces, _ or - in the field name."
+        case .nestedField:
+            "Close the current field before starting another one."
+        case .unclosedField:
+            "Close this field with }} before filling the template."
+        }
+    }
 }
 
 enum PromptTemplateRenderError: Error, Equatable, Sendable {

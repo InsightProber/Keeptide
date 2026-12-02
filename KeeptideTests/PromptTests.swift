@@ -213,6 +213,14 @@ final class PromptTemplateTests: XCTestCase {
         XCTAssertFalse(TemplateFormPolicy.showsSecondaryCopy(delivery: .copy))
     }
 
+    func testTemplateReturnPolicyFailsClosedOnlyWithoutAnyTrustedState() {
+        XCTAssertTrue(TemplateReturnPolicy.isDown(external: nil, presentation: nil))
+        XCTAssertFalse(TemplateReturnPolicy.isDown(external: nil, presentation: false))
+        XCTAssertFalse(TemplateReturnPolicy.isDown(external: false, presentation: nil))
+        XCTAssertTrue(TemplateReturnPolicy.isDown(external: true, presentation: false))
+        XCTAssertTrue(TemplateReturnPolicy.isDown(external: false, presentation: true))
+    }
+
     func testParserFindsFieldsOnceAndRendersWithoutRecursingIntoValues() throws {
         let template = try PromptTemplate(source: "请用{{ 语言 }}总结{{材料}}，再用{{语言}}复述")
 
@@ -244,6 +252,17 @@ final class PromptTemplateTests: XCTestCase {
                 XCTAssertEqual(diagnostics?.items.count, 1, source)
                 XCTAssertGreaterThan(diagnostics?.items[0].range.length ?? 0, 0, source)
             }
+        }
+    }
+
+    func testInvalidTemplateExplainsTheFirstErrorForEditorActions() {
+        XCTAssertThrowsError(try PromptTemplate(source: "Before {{unfinished")) { error in
+            let diagnostics = error as? PromptTemplateDiagnostics
+            XCTAssertEqual(diagnostics?.firstMessage, "Close this field with }} before filling the template.")
+        }
+        XCTAssertThrowsError(try PromptTemplate(source: "{{emoji😀}}")) { error in
+            let diagnostics = error as? PromptTemplateDiagnostics
+            XCTAssertEqual(diagnostics?.firstMessage, "Use letters, numbers, spaces, _ or - in the field name.")
         }
     }
 

@@ -185,13 +185,7 @@ final class ArchiveVerifierTests: XCTestCase {
     }
 
     func testSchemaThreeTemplateMarkerRequiresVersionOneOwnedPlainTextMemo() async throws {
-        let valid = try makePortableFixture()
-        valid.entry.facet = .memo
-        valid.entry.facetLabel = ArchiveFacetKind.memo.publicLabel
-        valid.entry.origin = ArchiveContentOrigin(
-            kind: .ownedPlainText, captureManifestVersion: nil, captureItemCount: nil
-        )
-        valid.entry.templateSyntaxVersion = 1
+        let valid = try makeOwnedTemplateFixture()
         try valid.rewriteEntriesAndManifest()
         _ = try await ArchiveVerifier().verify(at: valid.root)
 
@@ -201,13 +195,7 @@ final class ArchiveVerifierTests: XCTestCase {
             { $0.origin = ArchiveContentOrigin(kind: .ownedMarkdown,
                                                captureManifestVersion: nil, captureItemCount: nil) },
         ] {
-            let fixture = try makePortableFixture()
-            fixture.entry.facet = .memo
-            fixture.entry.facetLabel = ArchiveFacetKind.memo.publicLabel
-            fixture.entry.origin = ArchiveContentOrigin(
-                kind: .ownedPlainText, captureManifestVersion: nil, captureItemCount: nil
-            )
-            fixture.entry.templateSyntaxVersion = 1
+            let fixture = try makeOwnedTemplateFixture()
             mutate(&fixture.entry)
             try fixture.rewriteEntriesAndManifest()
             await assertVerificationFails(fixture.root)
@@ -523,6 +511,18 @@ private final class ArchiveFixture {
 }
 
 private extension ArchiveVerifierTests {
+    func makeOwnedTemplateFixture() throws -> ArchiveFixture {
+        let fixture = try makePortableFixture()
+        fixture.entry.facet = .memo
+        fixture.entry.facetLabel = ArchiveFacetKind.memo.publicLabel
+        fixture.entry.origin = ArchiveContentOrigin(
+            kind: .ownedPlainText, captureManifestVersion: nil, captureItemCount: nil
+        )
+        fixture.entry.templateSyntaxVersion = PromptTemplate.syntaxVersion
+        fixture.entry.contentDigestSHA256 = try XCTUnwrap(fixture.entry.representations.first?.digestSHA256)
+        return fixture
+    }
+
     func makePortableFixture(schemaVersion: Int = ArchiveManifest.currentSchemaVersion) throws -> ArchiveFixture {
         let root = try temporaryRoot()
         try FileManager.default.createDirectory(at: root.appendingPathComponent("payloads"), withIntermediateDirectories: false)

@@ -1237,15 +1237,25 @@ final class LibraryWorkspace {
             message = "Review this recovered draft, then save it as a separate copy."
             return
         }
+        var restoredBodyWasEdited = draft.bodyWasEdited ?? false
+        var committedBody = draft.body
+        var restoredBodyMode = draft.kind.bodyMode
+        if let base = draft.base, let current = try? await libraryService.editingSnapshot(base),
+           current.memoFingerprint == draft.baseMemoFingerprint {
+            committedBody = current.body
+            restoredBodyMode = current.bodyMode
+            if draft.bodyWasEdited == nil { restoredBodyWasEdited = draft.body != current.body }
+        }
         let session = MemoEditorSession(
             draftID: draft.draftID, sessionID: draft.sessionID, itemID: draft.itemID,
             ref: draft.base, isReadOnly: false, title: draft.title, body: draft.body,
-            note: draft.note, kind: draft.kind, status: .saving,
+            note: draft.note, kind: draft.kind, bodyMode: restoredBodyMode, status: .saving,
             isComposing: false, revision: draft.revision + 1,
             conflictItemID: draft.conflictItemID, storeIdentity: draft.storeIdentity,
             baseMemoFingerprint: draft.baseMemoFingerprint, languageHint: draft.languageHint,
             collectionIDs: draft.collectionIDs
         )
+        session.restoreBodyEditIntent(restoredBodyWasEdited, committedBody: committedBody)
         install(session)
         editorDidChange(session)
         selectedEntryID = draft.itemID
@@ -1426,6 +1436,7 @@ final class LibraryWorkspace {
         MemoEditorSession(
             itemID: snapshot.itemID, ref: snapshot.ref, isReadOnly: false,
             title: snapshot.title, body: snapshot.body, note: snapshot.note, kind: snapshot.kind,
+            bodyMode: snapshot.bodyMode,
             storeIdentity: storeIdentity, baseMemoFingerprint: snapshot.memoFingerprint,
             languageHint: snapshot.languageHint
         )

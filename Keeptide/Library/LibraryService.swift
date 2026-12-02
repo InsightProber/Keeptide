@@ -136,6 +136,30 @@ struct LibraryService: Sendable {
             updated.displayKind = kind.rawValue
             if bodyChanged { updated.version = ContentVersion() }
         } else if let kind = edit.kind {
+            let currentKind = self.kind(for: state.memo)
+            let needsOwnedBody = kind != currentKind
+                && (state.memo.bodyMode == .inheritedCapture || state.memo.bodyMode != kind.bodyMode)
+            if needsOwnedBody {
+                let source: String
+                switch state.memo.bodyMode {
+                case .inheritedCapture:
+                    guard let extracted = try MemoTextExtractor.editableText(from: state.content) else {
+                        throw LibraryServiceError.contentNotEditable
+                    }
+                    source = extracted.text
+                case .ownedPlainText, .ownedMarkdown:
+                    guard let body = state.memo.body, let decoded = String(data: body, encoding: .utf8) else {
+                        throw StoreError.corruptStore
+                    }
+                    source = decoded
+                }
+                let bytes = Data(source.utf8)
+                updated.bodyMode = kind.bodyMode
+                updated.body = bytes
+                updated.version = ContentVersion()
+                updated.digest = ContentDigest.sha256(bytes)
+                updated.sourceRepresentationType = nil
+            }
             updated.displayKind = kind.rawValue
         }
 
@@ -210,16 +234,9 @@ struct LibraryService: Sendable {
         let read: AtomicTemplateRead
         do {
             read = try await controller.perform { context in
-                guard let itemObject = try StoredRecords.object(.item(ref.itemID), in: context) else {
-                    throw StoreError.staleReference
-                }
-                let item = try StoredRecords.itemValue(itemObject)
-                guard item.deletedAt == nil, let memoID = item.memoID,
-                      let memoObject = try StoredRecords.object(.memo(memoID), in: context) else {
-                    throw StoreError.staleReference
-                }
-                let memo = try StoredRecords.memoValue(memoObject, includeBody: true)
-                guard memo.itemID == item.id, memo.deletedAt == nil else { throw StoreError.staleReference }
+                let record = try StoredRecords.atomicOwnedMemo(itemID: ref.itemID, in: context)
+                let item = record.item
+                let memo = record.memo
                 guard memo.displayKind == MemoKind.promptTemplate.rawValue else {
                     return AtomicTemplateRead.notTemplate
                 }
@@ -231,8 +248,7 @@ struct LibraryService: Sendable {
                 }
                 let currentRef = ContentRef(itemID: item.id, facet: .memo, version: version, digest: digest)
                 guard currentRef == ref else { throw StoreError.staleReference }
-                let fingerprint = try StoredRecords.fingerprint(.memo(memo.id), in: context)
-                return AtomicTemplateRead(source: source, fingerprint: fingerprint)
+                return AtomicTemplateRead(source: source, fingerprint: record.fingerprint)
             }
         } catch StoreError.notFound {
             throw StoreError.staleReference
@@ -337,7 +353,8 @@ struct LibraryService: Sendable {
     private func conflictCopy(
         _ edit: MemoEdit, state: CurrentMemoState, identity: StoreIdentity
     ) async throws -> CommitOutcome {
-        if edit.body == nil, state.memo.bodyMode == .inheritedCapture {
+        let changesKind = edit.kind.map { $0 != kind(for: state.memo) } == true
+        if edit.body == nil, state.memo.bodyMode == .inheritedCapture, !changesKind {
             return .conflictCopy(try await inheritedCopy(
                 itemID: edit.conflictItemID, title: edit.title,
                 displayKind: edit.kind?.rawValue ?? state.memo.displayKind,

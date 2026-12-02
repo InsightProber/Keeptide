@@ -3,6 +3,11 @@ import Foundation
 
 @MainActor
 final class SyntheticPasteboardHarness {
+    struct ReceivedPaste: Equatable {
+        let text: String
+        let modifiers: String
+    }
+
     static let pasteboardName = NSPasteboard.Name("io.github.insightprober.Keeptide.SystemTestHost.synthetic")
 
     private(set) var status = "No synthetic payload written"
@@ -11,6 +16,9 @@ final class SyntheticPasteboardHarness {
     private(set) var receivedPasteCount = 0
     private(set) var receivedPasteText = ""
     private(set) var receivedPasteModifiers = ""
+    /// Every actual Command-V the receiver handled, in arrival order. The existing last-paste fields stay available
+    /// for focused assertions while end-to-end queue tests can prove that no duplicate delivery occurred.
+    private(set) var receivedPastes: [ReceivedPaste] = []
 
     private let pasteboard: NSPasteboard
 
@@ -103,6 +111,7 @@ final class SyntheticPasteboardHarness {
             (.control, "⌃"), (.option, "⌥"), (.shift, "⇧"), (.command, "⌘"),
         ]
         receivedPasteModifiers = symbols.filter { modifiers.contains($0.0) }.map(\.1).joined()
+        receivedPastes.append(ReceivedPaste(text: text, modifiers: receivedPasteModifiers))
         return text
     }
 

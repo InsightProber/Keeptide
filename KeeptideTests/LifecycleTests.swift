@@ -151,6 +151,24 @@ final class LifecycleTests: XCTestCase {
         XCTAssertNil(restored.purgeAfter)
     }
 
+    func testWhitespaceOnlyMemoTitleFallsBackInRecentlyDeleted() async throws {
+        let fixture = try await makeFixture(
+            lastCopiedAt: now, memoMode: .inheritedCapture, memoTitle: " \n\t"
+        )
+        let memo = try XCTUnwrap(fixture.memo)
+        let identity = try await fixture.store.identity()
+        let service = LifecycleService(controller: fixture.store)
+        let removed = try await service.remove(
+            itemID: fixture.item.id, facet: .memo, at: now, expecting: identity,
+            permit: try await StoreSafetyGate(controller: fixture.store).permit(.maintenance)
+        )
+
+        let trash = try await service.trash(policy: .days(30), at: now, expecting: identity)
+
+        XCTAssertEqual(removed.target, .memo(itemID: fixture.item.id, memoID: memo.id))
+        XCTAssertEqual(trash.first?.title, fixture.item.title)
+    }
+
     func testExactSelectedMemoRefCannotDeleteANewerBodyVersion() async throws {
         let fixture = try await makeFixture(lastCopiedAt: now, memoMode: .ownedPlainText)
         var memo = try XCTUnwrap(fixture.memo)
@@ -375,16 +393,18 @@ final class LifecycleTests: XCTestCase {
         }
     }
 
-    private func makeFixture(lastCopiedAt: Date, memoMode: MemoBodyMode? = nil) async throws -> Fixture {
+    private func makeFixture(lastCopiedAt: Date, memoMode: MemoBodyMode? = nil,
+                             memoTitle: String = "") async throws -> Fixture {
         let store = try makeStore()
         let capture = try ContentStoreFixtures.capture([[("public.utf8-plain-text", Data("source".utf8))]])
         var item = ContentStoreFixtures.item(capture)
         item.lastCopiedAt = lastCopiedAt
-        let memo = memoMode.map { mode in
+        var memo = memoMode.map { mode in
             mode == .inheritedCapture
                 ? MemoValue(itemID: item.id, bodyMode: mode)
                 : ownedMemo(itemID: item.id, mode: mode, body: "memo body")
         }
+        memo?.title = memoTitle
         item.memoID = memo?.id
         var mutations: [StoreMutation] = [.insert(.capture(capture))]
         if let memo { mutations.append(.insert(.memo(memo))) }

@@ -284,19 +284,28 @@ final class PasteQueueCoordinator {
     let queue: PasteQueueSession
     private let paste: PasteService
     private let validate: @Sendable (PasteQueueEntry) async -> Bool
+    /// Nil means the physical Return state cannot be trusted, so a Terminal action only copies and keeps its item.
+    private let returnIsDown: @MainActor () -> Bool?
     private var pendingReview: PendingReview?
     private var activeSession: PasteSession?
     private var activeUseID: UUID?
     var useTemplate: TemplateHandler?
+    var onStopActiveUse: (@MainActor (UUID) -> Void)?
     var onCommandReview: (@MainActor (UUID, CommandReview) -> Void)?
     var onOutcome: (@MainActor (UUID, PasteOutcome) -> Void)?
 
     init(queue: PasteQueueSession, paste: PasteService,
+         returnIsDown: @escaping @MainActor () -> Bool? = { nil },
          validate: @escaping @Sendable (PasteQueueEntry) async -> Bool = { _ in true }) {
         self.queue = queue
         self.paste = paste
+        self.returnIsDown = returnIsDown
         self.validate = validate
-        queue.onStop = { [weak self] in self?.endActiveSession() }
+        queue.onStop = { [weak self] in
+            guard let self else { return }
+            if let activeUseID { onStopActiveUse?(activeUseID) }
+            endActiveSession()
+        }
     }
 
     func takeNext(target: PasteTarget?, dismiss: @escaping @MainActor () -> Void = {}) async {
@@ -314,7 +323,8 @@ final class PasteQueueCoordinator {
 
     func take(entryID: UUID, action: PasteQueueAction, target: PasteTarget?,
               dismiss: @escaping @MainActor () -> Void = {}) async {
-        let target = target?.isFinder == true ? nil : target
+        let target = target?.isFinder == true
+            || target?.processIdentifier == ProcessInfo.processInfo.processIdentifier ? nil : target
         guard let entry = queue.entries.first(where: { $0.id == entryID }),
               let use = queue.beginUse(entryID: entryID, action: action, target: target) else { return }
         guard await validate(entry) else {
@@ -338,8 +348,9 @@ final class PasteQueueCoordinator {
         activeUseID = use.id
         let generation = session.advanceQueryGeneration()
         let delivery: PasteDelivery = action == .paste ? .paste : .copy
-        let request = PasteRequest(ref: entry.ref, queryGeneration: generation, mode: .original,
+        var request = PasteRequest(ref: entry.ref, queryGeneration: generation, mode: .original,
                                    session: session, delivery: delivery, dismiss: dismiss)
+        guardTerminalReturn(for: use, request: &request)
         await execute(request, use: use, dismiss: dismiss)
     }
 
@@ -364,6 +375,8 @@ final class PasteQueueCoordinator {
         return session
     }
 
+    func returnIsDownForTerminalPaste() -> Bool? { returnIsDown() }
+
     func confirmCommand(useID: UUID) async {
         guard let pending = pendingReview, pending.use.id == useID else { return }
         var request = PasteRequest(ref: pending.use.ref, queryGeneration: pending.generation, mode: .original,
@@ -371,6 +384,7 @@ final class PasteQueueCoordinator {
                                    delivery: pending.use.action == .paste ? .paste : .copy,
                                    dismiss: pending.dismiss)
         request.confirmation = pending.review.confirmation
+        guardTerminalReturn(for: pending.use, request: &request)
         pendingReview = nil
         await execute(request, use: pending.use, dismiss: pending.dismiss)
     }
@@ -395,6 +409,11 @@ final class PasteQueueCoordinator {
             endActiveSession()
         }
         onOutcome?(use.id, outcome)
+    }
+
+    private func guardTerminalReturn(for use: PasteQueueUse, request: inout PasteRequest) {
+        guard use.action == .paste, use.target?.isTerminal == true else { return }
+        request.returnIsDown = { [returnIsDown] in returnIsDown() ?? true }
     }
 
     private func endActiveSession() {

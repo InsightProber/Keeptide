@@ -163,6 +163,9 @@ final class ExportTests: XCTestCase {
         let payload = try XCTUnwrap(entry.representations.first?.payloadPath)
         XCTAssertEqual(try String(contentsOf: result.destination.appendingPathComponent(payload), encoding: .utf8), body)
         XCTAssertFalse(try archiveContains(result.destination, bytes: Data("中文".utf8)))
+        let verified = try await ArchiveVerifier().verify(at: result.destination)
+        XCTAssertEqual(verified.entryCount, 1)
+        XCTAssertEqual(verified.representationCount, 1)
     }
 
     func testCancellationAndIdentityChangeLeaveNoPublishedOrStagedArchiveAndReleaseLease() async throws {

@@ -1183,7 +1183,8 @@ final class AppLaunchTests: XCTestCase {
 
         // While new copies are kept, the menu has no switch and says nothing about them.
         func items(saying line: String) -> [String] {
-            ["Open Quick Access", "Open Library", "Settings…", "Show Welcome", "—", line,
+            ["Open Quick Access", "Open Library", "Settings…", "Show Welcome", "—",
+             "Show Paste Queue (0)", "Collect New Copies", "—", line,
              "iCloud: Not available in this build", "—",
              "Global shortcut disabled for this test run — open Quick Access here", "—", "Quit Keeptide"]
         }
@@ -3048,11 +3049,12 @@ final class AppLaunchTests: XCTestCase {
         let recognizing = try actionMenu(of: controller)
         XCTAssertEqual(titles(recognizing), [
             "Copy Text", "Save Text as Snippet", "Keep Line Breaks", "Stop", "Extract Text", "", "Hide Preview",
-            "Translate", "Translate To", "", "Save as Snippet", "Save to Collection", "Add to Favorites", "",
+            "Translate", "Translate To", "", "Save as Snippet", "Save and Name Snippet…", "Add to Paste Queue",
+            "Save to Collection", "Add to Favorites", "",
             "Show in Library", "New Snippet", "", "Move to Recently Deleted",
         ])
         XCTAssertEqual(recognizing.items.map(\.keyEquivalent),
-                       ["\r", "s", "", ".", "t", "", " ", "t", "", "", "", "", "d", "", "e", "n", "", "\u{8}"])
+                       ["\r", "s", "", ".", "t", "", " ", "t", "", "", "", "", "", "", "d", "", "e", "n", "", "\u{8}"])
         XCTAssertFalse(try item("Copy Text", in: recognizing).isEnabled)
         XCTAssertFalse(try item("Save Text as Snippet", in: recognizing).isEnabled)
         XCTAssertEqual(try item("Keep Line Breaks", in: recognizing).state, .on)
@@ -3880,16 +3882,17 @@ final class AppLaunchTests: XCTestCase {
         XCTAssertEqual(commandK.point.y, selected.maxY, accuracy: 1)
         XCTAssertEqual(commandK.menu.items.map(\.title), [
             "Copy", "Copy as Plain Text", "", "Show Preview", "Extract Text", "Translate", "Translate To", "",
-            "Save as Snippet", "Save to Collection", "Add to Favorites", "", "Show in Library", "New Snippet",
+            "Save as Snippet", "Save and Name Snippet…", "Add to Paste Queue", "Save to Collection",
+            "Add to Favorites", "", "Show in Library", "New Snippet",
             "", "Move to Recently Deleted",
         ])
         // Save to Collection and Translate To have their submenus instead of a key: AppKit keeps none on such an item,
         // and ⇧⌘M and ⌥⌘T are the panel's own.
         XCTAssertEqual(commandK.menu.items.map(\.keyEquivalent),
-                       ["\r", "\r", "", " ", "t", "t", "", "", "s", "", "d", "", "e", "n", "", "\u{8}"])
+                       ["\r", "\r", "", " ", "t", "t", "", "", "s", "", "", "", "d", "", "e", "n", "", "\u{8}"])
         XCTAssertEqual(commandK.menu.items.filter { !$0.isSeparatorItem && !$0.hasSubmenu }
             .map(\.keyEquivalentModifierMask),
-                       [[], .shift, [], [.command, .shift], .command, .command, .command, .command, .command,
+                       [[], .shift, [], [.command, .shift], .command, .command, [], [], .command, .command, .command,
                         .command])
         // A clip that isn't an image has no text to extract, and the item says why.
         let extract = try XCTUnwrap(commandK.menu.items.first { $0.title == "Extract Text" })
@@ -3982,6 +3985,24 @@ final class AppLaunchTests: XCTestCase {
         guard case .item(let value) = item.value else { return XCTFail("Missing history") }
         XCTAssertNil(value.memoID, "The undo removed the snippet the panel saved")
         XCTAssertFalse(try actionMenu(of: controller).items.contains { $0.title == "Undo Save as Snippet" })
+    }
+
+    func testSaveAndNameSnippetSavesThenRoutesTheExactSelectionToItsTitle() async throws {
+        let (controller, harness) = try await makeSavingPanel(["named clip"], shown: true)
+        _ = try searchEditor(in: controller)
+        let selected = try XCTUnwrap(controller.state.copyTarget?.ref)
+        var opened: [(ContentRef, Bool)] = []
+        controller.onOpenInLibraryForNaming = { opened.append(($0, $1)) }
+
+        let menu = try actionMenu(of: controller)
+        let command = try XCTUnwrap(menu.items.firstIndex { $0.title == "Save and Name Snippet…" })
+        menu.performActionForItem(at: command)
+
+        try await SearchTestSupport.waitUntil { !opened.isEmpty }
+        XCTAssertEqual(opened.first?.0, selected)
+        XCTAssertEqual(opened.first?.1, true)
+        let summary = try await ContentRepository(controller: harness.controller).summaries(for: [selected.itemID])
+        XCTAssertNotNil(summary.first?.memo)
     }
 
     func testCommandDeleteMovesTheSelectedClipToRecentlyDeletedAndCommandZPutsItBack() async throws {
@@ -4484,6 +4505,7 @@ final class AppLaunchTests: XCTestCase {
         try await SearchTestSupport.waitUntil {
             controller.state.phase == .results && controller.state.copyTarget?.ref.facet == .memo
         }
+        XCTAssertTrue(try actionMenu(of: controller).items.contains { $0.title == "Rename Snippet…" })
         XCTAssertEqual(try actionMenu(of: controller).items.first { $0.keyEquivalent == "d" }?.title, "Add to Favorites")
         XCTAssertTrue(window.performKeyEquivalent(with: commandD))
         try await SearchTestSupport.waitUntil { controller.state.saveMessage == "Added to Favorites" }
@@ -5384,10 +5406,11 @@ final class AppLaunchTests: XCTestCase {
         let menu = try actionMenu(of: controller)
         XCTAssertEqual(menu.items.filter { !$0.isSeparatorItem }.map(\.title),
                        ["Copy Command", "Copy As-Is (Keeps Trailing Newline)", "Show Preview", "Extract Text",
-                        "Translate", "Translate To", "Save as Snippet", "Save to Collection", "Add to Favorites",
+                        "Translate", "Translate To", "Save as Snippet", "Save and Name Snippet…",
+                        "Add to Paste Queue", "Save to Collection", "Add to Favorites",
                         "Show in Library", "New Snippet", "Enable Direct Paste…", "Move to Recently Deleted"])
         XCTAssertEqual(menu.items.map(\.isSeparatorItem),
-                       [false, false, true, false, false, false, false, true, false, false, false, true, false, false,
+                       [false, false, true, false, false, false, false, true, false, false, false, false, false, true, false, false,
                         true, false, true, false])
         XCTAssertEqual(menu.items[0].keyEquivalent, "\r")
         XCTAssertEqual(menu.items[0].keyEquivalentModifierMask, [])
@@ -5411,7 +5434,8 @@ final class AppLaunchTests: XCTestCase {
         let pasteMenu = try actionMenu(of: other)
         XCTAssertEqual(pasteMenu.items.map(\.title), [
             "Paste into TextEdit", "Paste as Plain Text", "Copy", "", "Show Preview", "Extract Text", "Translate",
-            "Translate To", "", "Save as Snippet", "Save to Collection", "Add to Favorites", "", "Show in Library",
+            "Translate To", "", "Save as Snippet", "Save and Name Snippet…", "Add to Paste Queue",
+            "Save to Collection", "Add to Favorites", "", "Show in Library",
             "New Snippet", "", "Move to Recently Deleted",
         ])
         XCTAssertEqual(pasteMenu.items[1].keyEquivalentModifierMask, .shift)
@@ -5452,7 +5476,8 @@ final class AppLaunchTests: XCTestCase {
         XCTAssertEqual(menu.items.map(\.title), [
             "Paste into Terminal", "Paste as Plain Text", "Copy As-Is", "", "Show Preview", "Extract Text",
             "Translate", "Translate To", "",
-            "Save as Snippet", "Save to Collection", "Add to Favorites", "", "Show in Library", "New Snippet",
+            "Save as Snippet", "Save and Name Snippet…", "Add to Paste Queue", "Save to Collection",
+            "Add to Favorites", "", "Show in Library", "New Snippet",
             "", "Move to Recently Deleted",
         ])
         XCTAssertEqual(fake.sent, [])
@@ -6172,7 +6197,8 @@ final class AppLaunchTests: XCTestCase {
         _ = try await toolbarSaying(.action(title: "Copy", enabled: true, hint: nil), in: controller)
         XCTAssertEqual(try actionMenu(of: controller).items.map(\.title),
                        ["Copy", "Copy as Plain Text", "", "Show Preview", "Extract Text", "Translate", "Translate To",
-                        "", "Save as Snippet", "Save to Collection", "Add to Favorites", "", "Show in Library",
+                        "", "Save as Snippet", "Save and Name Snippet…", "Add to Paste Queue",
+                        "Save to Collection", "Add to Favorites", "", "Show in Library",
                         "New Snippet", "", "Move to Recently Deleted"])
 
         controller.perform(.primary)
@@ -6329,7 +6355,8 @@ final class AppLaunchTests: XCTestCase {
         XCTAssertEqual(menu.items.map(\.title), [
             "Paste Command", "Copy As-Is (Keeps Trailing Newline)", "", "Show Preview", "Extract Text",
             "Translate", "Translate To", "",
-            "Save as Snippet", "Save to Collection", "Add to Favorites", "", "Show in Library", "New Snippet",
+            "Save as Snippet", "Save and Name Snippet…", "Add to Paste Queue", "Save to Collection",
+            "Add to Favorites", "", "Show in Library", "New Snippet",
             "", "Move to Recently Deleted",
         ])
         XCTAssertFalse(menu.items[0].isEnabled)
@@ -6339,9 +6366,9 @@ final class AppLaunchTests: XCTestCase {
         XCTAssertFalse(menu.items[5].isEnabled, "Nor is it translated while it waits on the card")
         XCTAssertFalse(menu.items[6].isEnabled, "Into any language")
         XCTAssertTrue(menu.items[8].isEnabled)
-        XCTAssertTrue(menu.items[10].isEnabled)
         XCTAssertTrue(menu.items[12].isEnabled)
-        XCTAssertTrue(menu.items[13].isEnabled)
+        XCTAssertTrue(menu.items[14].isEnabled)
+        XCTAssertTrue(menu.items[15].isEnabled)
 
         // Without the card, Return's actions are offered again.
         controller.perform(.escape)

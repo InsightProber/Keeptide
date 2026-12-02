@@ -54,6 +54,7 @@ final class MemoEditorSession {
     private(set) var body: String?
     private(set) var note: String
     private(set) var kind: MemoKind
+    private(set) var bodyMode: MemoBodyMode
     private(set) var status: MemoEditorSaveStatus
     private(set) var failureMessage: String?
     private(set) var isComposing: Bool
@@ -74,7 +75,9 @@ final class MemoEditorSession {
     @ObservationIgnored private var onChange: (() -> Void)?
     @ObservationIgnored private var lastAppliedReceiptRevision: UInt64?
     @ObservationIgnored private var committedBody: String?
+    @ObservationIgnored private var committedKind: MemoKind
     @ObservationIgnored private var bodyByRevision: [UInt64: BodyAtRevision]
+    @ObservationIgnored private var kindByRevision: [UInt64: MemoKind]
 
     init(
         draftID: UUID = UUID(),
@@ -86,6 +89,7 @@ final class MemoEditorSession {
         body: String?,
         note: String,
         kind: MemoKind,
+        bodyMode: MemoBodyMode? = nil,
         status: MemoEditorSaveStatus = .clean,
         isComposing: Bool = false,
         revision: UInt64 = 0,
@@ -106,6 +110,7 @@ final class MemoEditorSession {
         self.body = body
         self.note = note
         self.kind = kind
+        self.bodyMode = bodyMode ?? kind.bodyMode
         self.status = status
         failureMessage = nil
         self.isComposing = isComposing
@@ -115,8 +120,10 @@ final class MemoEditorSession {
         self.revision = revision
         self.richSourceWarning = richSourceWarning
         committedBody = body
+        committedKind = kind
         bodyWasEdited = false
         bodyByRevision = [revision: BodyAtRevision(value: body)]
+        kindByRevision = [revision: kind]
         self.conflictItemID = conflictItemID
         self.storeIdentity = storeIdentity
         self.baseMemoFingerprint = baseMemoFingerprint
@@ -169,6 +176,13 @@ final class MemoEditorSession {
         onChange = handler
     }
 
+    /// Restores the body baseline and its persisted intent after reopening a recoverable draft.
+    func restoreBodyEditIntent(_ wasEdited: Bool, committedBody: String?) {
+        self.committedBody = committedBody
+        bodyWasEdited = wasEdited
+        bodyByRevision[revision] = BodyAtRevision(value: body)
+    }
+
     func markSaved(_ receipt: MemoCommitReceipt, revision savedRevision: UInt64) {
         if let lastAppliedReceiptRevision, savedRevision < lastAppliedReceiptRevision { return }
         ref = receipt.ref
@@ -178,7 +192,12 @@ final class MemoEditorSession {
             committedBody = savedBody.value
             bodyWasEdited = body != savedBody.value
         }
+        if let savedKind = kindByRevision[savedRevision], savedKind != committedKind {
+            bodyMode = savedKind.bodyMode
+            committedKind = savedKind
+        }
         bodyByRevision = bodyByRevision.filter { $0.key > savedRevision }
+        kindByRevision = kindByRevision.filter { $0.key > savedRevision }
         lastAppliedReceiptRevision = savedRevision
         if savedRevision == revision {
             status = .saved
@@ -201,6 +220,7 @@ final class MemoEditorSession {
         }
         revision += 1
         bodyByRevision[revision] = BodyAtRevision(value: body)
+        kindByRevision[revision] = kind
         isComposing = titleIsComposing || bodyIsComposing || noteIsComposing
         status = .saving
         failureMessage = nil

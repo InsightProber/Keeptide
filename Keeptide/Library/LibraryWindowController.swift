@@ -123,7 +123,7 @@ final class LibraryWindowController: NSWindowController {
     // MARK: Item menu
 
     /// The types Item › Type lists, in its order; a menu item's tag is its index.
-    static let snippetKinds: [MemoKind] = [.plainText, .prompt, .promptTemplate, .code, .markdown]
+    static let snippetKinds: [MemoKind] = [.plainText, .prompt, .code, .markdown, .promptTemplate]
 
     @objc func toggleFavorite(_ sender: Any?) { commands.requestFavorite() }
     @objc func showLinkedItem(_ sender: Any?) { commands.requestShowLinked() }

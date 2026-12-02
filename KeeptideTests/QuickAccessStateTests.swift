@@ -48,6 +48,28 @@ final class QuickAccessStateTests: XCTestCase {
         XCTAssertEqual(queue.entries.map(\.storeIdentity), [identity, identity])
     }
 
+    func testMalformedExplicitTemplateNeverFallsThroughToOrdinaryPasteOrCopy() async throws {
+        let fixture = try makeFixture()
+        let library = LibraryService(controller: fixture.harness.controller)
+        let ref = try await library.create(MemoDraft(title: "Broken template", body: "Hello {{ }}", kind: .promptTemplate))
+        var services = fixture.services
+        services.library = library
+        let state = QuickAccessState(services: { services })
+        state.open()
+        state.setList(.snippets)
+        try await settled(state)
+        let target = try XCTUnwrap(state.copyTarget)
+        XCTAssertEqual(target.ref, ref)
+        let before = fixture.board.changeCount
+
+        for delivery in [PasteDelivery.paste, .copy] {
+            await state.act(on: target, mode: .original, delivery: delivery)
+            XCTAssertEqual(fixture.board.changeCount, before)
+            XCTAssertNil(fixture.board.string(forType: .string))
+            XCTAssertEqual(state.saveMessage, "Fix the template fields in the snippet editor before using this template.")
+        }
+    }
+
     func testWhitespaceOnlyQueryShowsRecentClips() async throws {
         let fixture = try makeFixture()
         try await insert("alpha note", at: 1, into: fixture)
@@ -3256,6 +3278,7 @@ final class QuickAccessStateTests: XCTestCase {
         try await settled(state)
         XCTAssertNil(state.indexNotice)
         XCTAssertEqual(state.selection.rows.map(\.title), ["saved", "clip"])
+        XCTAssertEqual(state.selection.rows.map(\.hasExplicitMemoTitle), [false, false])
 
         state.setList(.snippets)
         try await settled(state)

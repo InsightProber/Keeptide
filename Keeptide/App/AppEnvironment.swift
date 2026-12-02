@@ -239,7 +239,11 @@ final class AppEnvironment {
 
     func showPasteQueue() {
         guard let coordinator = captureSession.pasteQueueCoordinator else { return }
-        if pasteQueueWindow == nil { pasteQueueWindow = PasteQueuePanelController(coordinator: coordinator) }
+        if pasteQueueWindow == nil {
+            pasteQueueWindow = PasteQueuePanelController(coordinator: coordinator) { [weak self] in
+                self?.panelController.show()
+            }
+        }
         pasteQueueWindow?.show()
     }
 
