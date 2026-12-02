@@ -2,6 +2,34 @@ import XCTest
 @testable import Keeptide
 
 final class MemoDraftIntegrationTests: XCTestCase {
+    func testMetadataOnlyRecoveredDraftKeepsInheritedRepresentationsAndVersion() async throws {
+        let harness = try SearchHarness.make(in: self)
+        let identity = try await harness.controller.identity()
+        let capture = try ContentStoreFixtures.capture([[
+            ("public.utf8-plain-text", Data("rich source".utf8)),
+            ("public.rtf", Data("{\\rtf1 rich source}".utf8)),
+        ]])
+        let item = ContentStoreFixtures.item(capture)
+        try await ContentStoreFixtures.insert(item, capture, into: harness.controller)
+        let library = LibraryService(controller: harness.controller)
+        let saved = try await library.saveAsMemo(item.id).ref
+        let snapshot = try await library.editingSnapshot(saved)
+        let draft = RecoverableDraft(
+            draftID: UUID(), sessionID: UUID(), itemID: item.id, conflictItemID: ItemID(),
+            storeIdentity: identity, base: saved, baseMemoFingerprint: snapshot.memoFingerprint,
+            title: "Named rich source", body: snapshot.body, kind: snapshot.kind, languageHint: snapshot.languageHint,
+            note: snapshot.note, isComposing: false, revision: 1, savedAt: Date(), bodyWasEdited: false
+        )
+
+        let receipt = try await library.submitDraft(draft)
+        let content = try await ContentRepository(controller: harness.controller).read(receipt.ref)
+        let renamed = try await library.editingSnapshot(receipt.ref)
+
+        XCTAssertEqual(receipt.ref.version, saved.version)
+        XCTAssertEqual(content.representations, capture.representations)
+        XCTAssertEqual(renamed.title, "Named rich source")
+    }
+
     func testTypingAfterCompletedAutosaveContinuesTheSameMemo() async throws {
         try await verifyContinuedTyping(afterConflict: false)
     }

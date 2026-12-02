@@ -4,6 +4,87 @@ import XCTest
 
 @MainActor
 final class LibraryWorkspaceTests: XCTestCase {
+    func testPromptTemplateCoordinatorUsesARealLibraryCancelsSecretsAndConfirmsFinalTerminalTextOnce() async throws {
+        let harness = try SearchHarness.make(in: self)
+        let library = LibraryService(controller: harness.controller)
+        let ref = try await library.create(MemoDraft(
+            title: "Summarize", body: "Summarize:\n{{material}}", kind: .promptTemplate
+        ))
+        let identity = try await harness.controller.identity()
+        let board = NSPasteboard.withUniqueName()
+        addTeardownBlock { board.releaseGlobally() }
+        let usage = LocalUsageStore(controller: harness.controller)
+        let paste = PasteService(
+            pasteboard: board,
+            read: { try await ContentRepository(controller: harness.controller).read($0) },
+            recordUse: { try await usage.record($0) },
+            didWrite: { _ in },
+            validateTemplate: { use in
+                guard let snapshot = try await library.readTemplate(
+                    use.source, expecting: identity, memoFingerprint: use.memoFingerprint
+                ) else { return false }
+                return try snapshot.template.render(values: use.values) == use.text
+            }
+        )
+
+        let cancelled = TemplateUseCoordinator(library: library, paste: paste)
+        var cancellation: [PasteOutcome?] = []
+        await cancelled.begin(
+            ref: ref, expecting: identity, session: paste.beginSession(), delivery: .copy,
+            completion: { cancellation.append($0) }
+        )
+        cancelled.setValue("temporary secret", for: "material")
+        cancelled.cancel()
+        XCTAssertEqual(cancelled.phase, TemplateUseCoordinator.Phase.idle)
+        XCTAssertEqual(cancelled.values, [:])
+        XCTAssertEqual(cancelled.preview, "")
+        XCTAssertEqual(cancellation.count, 1)
+        XCTAssertNil(cancellation[0])
+
+        let target = PasteTarget(processIdentifier: 42, bundleIdentifier: "com.apple.Terminal",
+                                 name: "Terminal", windowNumber: 7)
+        let coordinator = TemplateUseCoordinator(library: library, paste: paste)
+        var completions: [PasteOutcome?] = []
+        await coordinator.begin(
+            ref: ref, expecting: identity, session: paste.beginSession(target: target), delivery: .copy,
+            completion: { completions.append($0) }
+        )
+        coordinator.setValue("first\nsecond", for: "material")
+        await coordinator.submit()
+        guard case .confirming(let review) = coordinator.phase else {
+            return XCTFail("The final multiline terminal text must require confirmation")
+        }
+        XCTAssertEqual(review.command.text, "Summarize:\nfirst\nsecond")
+        XCTAssertNil(board.string(forType: .string))
+
+        await coordinator.confirm()
+        XCTAssertEqual(coordinator.phase, TemplateUseCoordinator.Phase.finished(.copied))
+        XCTAssertEqual(board.string(forType: .string), "Summarize:\nfirst\nsecond")
+        XCTAssertEqual(completions, [.copied])
+        let writtenChangeCount = board.changeCount
+        await coordinator.confirm()
+        XCTAssertEqual(board.changeCount, writtenChangeCount)
+        let summaries = try await usage.summaries(for: [ref])
+        XCTAssertEqual(summaries.first?.useCount, 1)
+    }
+
+    func testBodyEditIntentReturnsToCleanWhenTextIsUndoneToCommittedBody() {
+        let identity = StoreIdentity(storeID: UUID(), generation: UUID())
+        let itemID = ItemID()
+        let ref = ContentRef(itemID: itemID, facet: .memo, version: ContentVersion(),
+                             digest: Data(repeating: 1, count: ContentDigest.byteCount))
+        let session = MemoEditorSession(
+            itemID: itemID, ref: ref, isReadOnly: false, title: "Before", body: "source", note: "",
+            kind: .plainText, storeIdentity: identity, baseMemoFingerprint: Data(repeating: 2, count: 32)
+        )
+
+        XCTAssertFalse(session.bodyWasEdited)
+        session.setBody("changed", isComposing: false)
+        XCTAssertTrue(session.bodyWasEdited)
+        session.setBody("source", isComposing: false)
+        XCTAssertFalse(session.bodyWasEdited)
+    }
+
     func testOlderCommitReceiptAdvancesBaselineWithoutMarkingNewerTextSaved() {
         let identity = StoreIdentity(storeID: UUID(), generation: UUID())
         let itemID = ItemID()
@@ -474,6 +555,55 @@ final class LibraryWorkspaceTests: XCTestCase {
         let committed = try XCTUnwrap(committedValue)
         let snapshot = try await LibraryService(controller: harness.controller).editingSnapshot(committed)
         XCTAssertEqual(snapshot.body, "你")
+    }
+
+    func testLegacyDraftWithChangedBaselineRequiresReviewAndSavesStableRecoveredCopy() async throws {
+        let harness = try SearchHarness.make(in: self)
+        let service = LibraryService(controller: harness.controller)
+        let identity = try await harness.controller.identity()
+        let base = try await service.create(MemoDraft(title: "Winner", body: "original"))
+        let baseline = try await service.editingSnapshot(base)
+        let conflictItemID = ItemID()
+        let draftDirectory = harness.directory.appendingPathComponent("Drafts")
+        let store = try DraftStore(directory: draftDirectory, identity: identity)
+        let draft = RecoverableDraft(
+            draftID: UUID(), sessionID: UUID(), itemID: base.itemID, conflictItemID: conflictItemID,
+            storeIdentity: identity, base: base, baseMemoFingerprint: baseline.memoFingerprint,
+            title: "Recovered title", body: "recovered body", kind: .plainText,
+            languageHint: nil, note: "recovered note", isComposing: false, revision: 1, savedAt: Date(),
+            bodyWasEdited: nil
+        )
+        try await store.write(draft)
+        _ = try await service.commit(MemoEdit(
+            title: "Changed winner", body: "changed body", expectedMemoFingerprint: baseline.memoFingerprint
+        ), base: base)
+        let workspace = try await LibraryWorkspace.make(
+            controller: harness.controller, draftDirectory: draftDirectory, searchService: harness.service
+        )
+
+        XCTAssertEqual(workspace.recoveredDrafts.first?.requiresReview, true)
+        await workspace.recoverDraft(draft.draftID)
+        XCTAssertEqual(workspace.recoveryReviewDraftID, draft.draftID)
+        XCTAssertEqual(workspace.editor?.title, "Recovered title")
+        XCTAssertEqual(workspace.editor?.body, "recovered body")
+        XCTAssertEqual(workspace.editor?.isReadOnly, true)
+        let keptBeforeSave = try await store.load(draft.draftID)
+        XCTAssertNotNil(keptBeforeSave)
+
+        let savedRecoveredCopy = await workspace.saveRecoveredCopy()
+        let recovered = try XCTUnwrap(savedRecoveredCopy)
+        XCTAssertEqual(recovered.itemID, conflictItemID)
+        let recoveredSnapshot = try await service.editingSnapshot(recovered)
+        XCTAssertEqual(recoveredSnapshot.title, "Recovered title")
+        XCTAssertEqual(recoveredSnapshot.body, "recovered body")
+        let winner = try await ContentRepository(controller: harness.controller).summaries(for: [base.itemID])
+        let winnerRef = try XCTUnwrap(winner.first?.memo)
+        let winnerSnapshot = try await service.editingSnapshot(winnerRef)
+        XCTAssertEqual(winnerSnapshot.ref, winnerRef)
+        XCTAssertEqual(winnerSnapshot.title, "Changed winner")
+        let removedAfterSave = try await store.load(draft.draftID)
+        XCTAssertNil(removedAfterSave)
+        XCTAssertTrue(workspace.recoveredDrafts.isEmpty)
     }
 
     func testCorruptDraftDoesNotHideHealthyRecoveryOrBlockWorkspaceStartup() async throws {

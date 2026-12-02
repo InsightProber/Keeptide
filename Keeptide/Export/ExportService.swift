@@ -220,13 +220,21 @@ private extension ExportService {
                 : ArchiveContentOrigin(kind: .capture, captureManifestVersion: capture?.manifest.version,
                                        captureItemCount: capture?.manifest.itemCount),
             contentKind: kind, contentKindLabel: kind.publicLabel, availability: availability,
-            availabilityLabel: availability.publicLabel, title: ownedMemo ? (memo?.title ?? item.title) : item.title,
+            availabilityLabel: availability.publicLabel,
+            title: content.ref.facet == .memo ? Self.memoTitle(memo?.title, fallback: item.title) : item.title,
             note: content.ref.facet == .memo ? memo?.note.nilIfEmpty : nil,
             sourceApplicationIdentifier: item.sourceApp,
+            templateSyntaxVersion: ownedMemo && memo?.displayKind == MemoKind.promptTemplate.rawValue
+                ? PromptTemplate.syntaxVersion : nil,
             collections: collections.isEmpty ? nil : collections.map {
                 ArchiveCollection(id: $0.id.rawValue, name: $0.name, color: $0.color)
             },
             representations: archiveRepresentations)
+    }
+
+    private static func memoTitle(_ title: String?, fallback: String) -> String {
+        guard let title, !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return fallback }
+        return title
     }
 
     func classify(readable: ReadableExport?, representations: [RepresentationValue]) -> ArchiveContentKind {

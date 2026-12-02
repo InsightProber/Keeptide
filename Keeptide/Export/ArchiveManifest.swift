@@ -130,6 +130,8 @@ struct ArchiveEntry: Codable, Equatable, Sendable {
     var title: String
     var note: String?
     var sourceApplicationIdentifier: String?
+    /// Schema 3: present only for an explicit prompt template.
+    var templateSyntaxVersion: Int? = nil
     /// Schema 1 only: the one collection an item could be in. A schema 2 entry never has it.
     var collection: ArchiveCollection?
     /// Schema 2: every collection the item is in, by id; absent when it is in none.
@@ -139,9 +141,9 @@ struct ArchiveEntry: Codable, Equatable, Sendable {
 
 struct ArchiveManifest: Codable, Equatable, Sendable {
     static let currentFormat = "com.insightprober.keeptide.local-export"
-    /// 2 lists an entry's `collections`; 1 gave it at most one `collection`. The verifier reads both.
-    static let currentSchemaVersion = 2
-    static let readableSchemaVersions: ClosedRange<Int> = 1...2
+    /// 3 marks prompt templates; 2 lists an entry's `collections`; 1 gave it at most one `collection`.
+    static let currentSchemaVersion = 3
+    static let readableSchemaVersions: ClosedRange<Int> = 1...3
     static let currentVerifierSchemaVersion = 1
 
     var format: String

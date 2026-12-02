@@ -1,6 +1,10 @@
 import AppKit
 import SwiftUI
 
+extension Notification.Name {
+    static let insertPromptTemplateField = Notification.Name("Keeptide.insertPromptTemplateField")
+}
+
 /// Native text editing with document-scoped selection, undo and composition.
 struct EditorBridge: NSViewRepresentable {
     let documentID: UUID
@@ -95,7 +99,13 @@ final class EditorTextController: NSObject, NSTextViewDelegate {
         textView.setAccessibilityLabel("Snippet body")
         textView.setAccessibilityIdentifier("SnippetBodyTextView")
         textView.delegate = self
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(insertPromptTemplateField(_:)),
+            name: .insertPromptTemplateField, object: nil
+        )
     }
+
+    deinit { NotificationCenter.default.removeObserver(self) }
 
     func update(
         documentID: UUID,
@@ -157,6 +167,15 @@ final class EditorTextController: NSObject, NSTextViewDelegate {
         }
         textView.insertText("\t", replacementRange: textView.selectedRange())
         return true
+    }
+
+    @objc private func insertPromptTemplateField(_ notification: Notification) {
+        guard let documentID = notification.userInfo?["documentID"] as? UUID,
+              documentID == currentDocumentID,
+              let name = notification.userInfo?["name"] as? String,
+              textView.isEditable, !textView.hasMarkedText() else { return }
+        guard textView.window?.makeFirstResponder(textView) == true else { return }
+        textView.insertText("{{\(name)}}", replacementRange: textView.selectedRange())
     }
 
     private func replaceText(_ text: String, selection: NSRange) {

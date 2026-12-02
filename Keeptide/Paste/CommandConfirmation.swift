@@ -6,6 +6,8 @@ enum PasteSubject: Equatable, Sendable {
     case content(ContentRef)
     /// A saved result, known by its ID and the digest of its text, so a result that replaced it is another subject.
     case derivedText(id: UUID, source: ContentRef, textDigest: Data)
+    /// A one-use expansion made from a still-current prompt template.
+    case template(useID: UUID, source: ContentRef, memoFingerprint: Data, textDigest: Data)
 }
 
 /// Lets one reviewed command through `PasteService`'s confirmation gate, once. The service issues it with each

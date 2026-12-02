@@ -84,12 +84,14 @@ final class SearchDocumentBuilderTests: XCTestCase {
 
         XCTAssertEqual(documents.count, 2)
         XCTAssertTrue(history.savedAsMemo)
+        XCTAssertTrue(history.hasExplicitMemoTitle)
         XCTAssertFalse(history.merged)
         XCTAssertEqual(history.title, "部署命令")
         XCTAssertEqual(history.note, "prod")
         XCTAssertEqual(history.collectionIDs, [])
         XCTAssertEqual(history.body, "kubectl rollout restart")
         XCTAssertTrue(memo.merged)
+        XCTAssertTrue(memo.hasExplicitMemoTitle)
         XCTAssertFalse(memo.savedAsMemo)
         XCTAssertEqual(memo.ref, input.memo?.ref)
         XCTAssertEqual(memo.collectionIDs, collections)
@@ -117,11 +119,13 @@ final class SearchDocumentBuilderTests: XCTestCase {
 
         // An edited snippet still marks its clip's row as saved; only an inherited one lends its title and note.
         XCTAssertTrue(history.savedAsMemo)
+        XCTAssertFalse(history.hasExplicitMemoTitle)
         XCTAssertEqual(history.title, "Item title")
         XCTAssertEqual(history.kind, .image)
         XCTAssertFalse(memo.merged)
         XCTAssertEqual(memo.body, "edited text")
         XCTAssertEqual(memo.title, "Item title")
+        XCTAssertFalse(memo.hasExplicitMemoTitle)
         XCTAssertEqual(memo.kind, .text)
         XCTAssertEqual(memo.url, "")
     }

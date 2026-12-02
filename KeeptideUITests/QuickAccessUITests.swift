@@ -375,6 +375,27 @@ final class QuickAccessUITests: XCTestCase {
         XCTAssertEqual(filter.value as? String, "Favorites", app.debugDescription)
     }
 
+    func testAddingTheSelectedHistoryCardOpensTheQueueAndCanBeUndoneAfterRemoval() throws {
+        let app = launchKeeptide()
+        let frames = try openPanel(app)
+        XCTAssertTrue(clip("Synthetic alpha note", in: frames).waitForExistence(timeout: 8))
+        app.searchFields["Quick access query"].typeKey("k", modifierFlags: .command)
+        let add = app.menuItems["QuickAccessAddToPasteQueue"]
+        XCTAssertTrue(add.waitForExistence(timeout: 5), app.debugDescription)
+        add.click()
+
+        let panel = app.descendants(matching: .any)["KeeptidePasteQueuePanel"].firstMatch
+        XCTAssertTrue(panel.waitForExistence(timeout: 8), app.debugDescription)
+        let remove = panel.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Remove Synthetic alpha note")).firstMatch
+        XCTAssertTrue(remove.waitForExistence(timeout: 5), panel.debugDescription)
+        remove.click()
+        XCTAssertTrue(remove.waitForNonExistence(timeout: 5))
+        panel.buttons["Undo Remove"].click()
+        XCTAssertTrue(remove.waitForExistence(timeout: 5))
+        panel.buttons["End"].click()
+        XCTAssertTrue(panel.waitForNonExistence(timeout: 5))
+    }
+
     func testSaveToCollectionFromTheActionsMenuPutsTheClipThere() throws {
         let app = launchKeeptide(seedsSnippets: true)
         let frames = try openPanel(app)

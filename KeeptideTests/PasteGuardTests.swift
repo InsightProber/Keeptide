@@ -41,6 +41,30 @@ final class PasteGuardTests: XCTestCase {
         XCTAssertEqual(log.dismissals, 1)
     }
 
+    func testQueueShortcutUsesOnlyTheRevalidatedProcess() async throws {
+        let (fixture, ref) = try await makeFixture()
+        let fake = FakeDirectPasteSystem()
+        var system = fake.system
+        var destinations: [pid_t] = []
+        system.postQueueCommandV = { key, pid in
+            XCTAssertEqual(key, 9)
+            destinations.append(pid)
+            return true
+        }
+        let paste = fixture.service(system: system)
+        paste.usesQueueShortcutDelivery = true
+        let target = paste.beginSession()
+        let sent = await paste.execute(request(ref, target, dismiss: {}))
+        XCTAssertEqual(sent, .dispatched(.textEdit))
+        XCTAssertEqual(destinations, [PasteTarget.textEdit.processIdentifier])
+        XCTAssertTrue(fake.sent.isEmpty)
+
+        let changed = await paste.execute(request(ref, target, dismiss: { fake.front = .notes }))
+        XCTAssertEqual(changed, .copiedInstead(.targetChanged))
+        XCTAssertEqual(destinations.count, 1)
+        XCTAssertTrue(fake.sent.isEmpty)
+    }
+
     func testReturnDownJustBeforeThePanelHidesCopiesInstead() async throws {
         let (fixture, ref) = try await makeFixture()
         let fake = FakeDirectPasteSystem()

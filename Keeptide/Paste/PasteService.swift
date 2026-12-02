@@ -127,6 +127,8 @@ struct PasteRequest {
     var confirmation: CommandConfirmation? = nil
     /// A result saved beside the item, written in the item's place, as the result column asks.
     var derivedText: DerivedTextPaste? = nil
+    /// A validated, one-use expansion of a prompt template.
+    var template: TemplatePaste? = nil
 }
 
 /// Which saved result a request writes for its item. The service reads it again as the action runs and writes it only
@@ -134,6 +136,15 @@ struct PasteRequest {
 struct DerivedTextPaste: Equatable, Sendable {
     let id: UUID
     let operation: DerivedTextOperation
+    let textDigest: Data
+}
+
+struct TemplatePaste: Equatable, Sendable {
+    let useID: UUID
+    let source: ContentRef
+    let memoFingerprint: Data
+    let values: [String: String]
+    let text: String
     let textDigest: Data
 }
 
@@ -158,6 +169,10 @@ final class PasteService {
     private let didWrite: @MainActor (OwnWriteToken) -> Void
     /// The saved result of an operation for an item's content, while that content is current.
     private let readDerivedText: @Sendable (ContentRef, DerivedTextOperation) async throws -> DerivedText?
+    /// Re-reads the source memo and accepts this expansion only while its template identity and fingerprint match.
+    private let validateTemplate: @Sendable (TemplatePaste) async throws -> Bool
+    /// A use ID is reserved before the first suspension. Only its own terminal confirmation may consume it again.
+    private var templateUseDigests: [UUID: Data] = [:]
     private let system: DirectPasteSystem
     /// The one bundle identifier a test session may paste into: other apps read the general clipboard, not
     /// the session's.
@@ -177,12 +192,14 @@ final class PasteService {
          directPasteOnlyTo: String? = nil,
          readDerivedText: @escaping @Sendable (ContentRef, DerivedTextOperation) async throws -> DerivedText? = {
              _, _ in nil
-         }) {
+         },
+         validateTemplate: @escaping @Sendable (TemplatePaste) async throws -> Bool = { _ in false }) {
         self.pasteboard = pasteboard
         self.read = read
         self.recordUse = recordUse
         self.didWrite = didWrite
         self.readDerivedText = readDerivedText
+        self.validateTemplate = validateTemplate
         self.system = system
         self.directPasteOnlyTo = directPasteOnlyTo
     }
@@ -190,9 +207,20 @@ final class PasteService {
     /// A session whose target is the app window in front now, if any. Finder is never the target, so with it in front
     /// the session only copies: the window check cannot tell its desktop from one of its windows, and a paste into
     /// Finder copies files.
-    func beginSession() -> PasteSession {
+    func beginSession() -> PasteSession { beginSession(target: currentExternalTarget()) }
+
+    func currentExternalTarget() -> PasteTarget? {
         let front = system.frontmostTarget()
-        return beginSession(target: front?.isFinder == true ? nil : front)
+        return front?.isFinder == true ? nil : front
+    }
+
+    /// In the isolated shortcut trial, send directly to the already revalidated process so our own simulated
+    /// Command-V does not pass through the global binding.
+    var usesQueueShortcutDelivery = false
+    var queueShortcutCanSend: Bool {
+        guard system.canPostEvents(), !system.isSecureInputEnabled(),
+              let target = currentExternalTarget() else { return false }
+        return directPasteOnlyTo == nil || directPasteOnlyTo == target.bundleIdentifier
     }
 
     /// A session with a target recorded earlier, or none. The system is not asked.
@@ -242,6 +270,7 @@ final class PasteService {
         let session = request.session
         let generation = request.queryGeneration
         guard session.accepts(generation) else { return .refused(.stale) }
+        if let template = request.template { return await execute(template, for: request) }
         if let derivedText = request.derivedText { return await execute(derivedText, for: request) }
 
         let content: ResolvedContent
@@ -324,6 +353,61 @@ final class PasteService {
                        for: request)
     }
 
+    private func execute(_ wanted: TemplatePaste, for request: PasteRequest) async -> PasteOutcome {
+        let session = request.session
+        let generation = request.queryGeneration
+        guard wanted.source == request.ref,
+              wanted.textDigest == ContentDigest.sha256(Data(wanted.text.utf8)) else {
+            return .refused(.stale)
+        }
+        let confirmsSameUse: Bool = if case .template(let useID, _, _, let digest)? = request.confirmation?.subject {
+            useID == wanted.useID && digest == wanted.textDigest
+        } else {
+            false
+        }
+        if let reservedDigest = templateUseDigests[wanted.useID] {
+            guard confirmsSameUse, reservedDigest == wanted.textDigest else { return .refused(.stale) }
+        } else {
+            guard request.confirmation == nil else { return .refused(.stale) }
+            templateUseDigests[wanted.useID] = wanted.textDigest
+        }
+        do {
+            guard try await validateTemplate(wanted) else { return .refused(.stale) }
+        } catch {
+            return .refused(session.accepts(generation) ? .contentUnavailable : .stale)
+        }
+        guard session.accepts(generation) else { return .refused(.stale) }
+        let format = PasteFormat.resolve(mode: request.mode, target: session.target, kind: .text)
+        let maximumCommandByteCount = Self.maximumCommandByteCount
+        let prepared: (content: PreparedPasteboardContent, command: TerminalCommand?)
+        do {
+            prepared = try await Task.detached(priority: .userInitiated) {
+                if format == .command {
+                    return try PasteboardWriter.prepareCommand(
+                        text: wanted.text, maximumByteCount: maximumCommandByteCount
+                    )
+                }
+                return (try PasteboardWriter.preparePlainText(wanted.text), nil)
+            }.value
+        } catch {
+            guard session.accepts(generation) else { return .refused(.stale) }
+            switch error as? PasteboardWriterError {
+            case .noPlainText?: return .refused(.noPlainText)
+            case .commandTooLong?: return .refused(.commandTooLong)
+            default: return .refused(.contentUnavailable)
+            }
+        }
+        guard session.accepts(generation) else { return .refused(.stale) }
+        return deliver(
+            prepared.content, command: prepared.command,
+            of: .template(
+                useID: wanted.useID, source: wanted.source,
+                memoFingerprint: wanted.memoFingerprint, textDigest: wanted.textDigest
+            ),
+            for: request
+        )
+    }
+
     /// Writes the clip and, for a paste whose checks all pass before the write and again after the panel hides,
     /// posts one ⌘V. With Return or keypad Enter down just before the panel would hide, the clip is only copied. A
     /// command that needs a review is written only with the session's pending confirmation for exactly this content,
@@ -372,7 +456,12 @@ final class PasteService {
         didWrite(token)
         // The copy is done once the clipboard is written, whatever happens to the paste: one receipt per
         // action, stored without holding up the caller. One that cannot be stored never undoes the copy.
-        if case .content(let ref) = subject {
+        let usedRef: ContentRef? = switch subject {
+        case .content(let ref): ref
+        case .template(_, let source, _, _): source
+        case .derivedText: nil
+        }
+        if let ref = usedRef {
             let recordUse = recordUse
             let receipt = UseReceipt(ref: ref, outcome: .success)
             Task { try? await recordUse(receipt) }
@@ -392,7 +481,11 @@ final class PasteService {
             return .copiedInstead(fallback)
         case .paste(let target):
             // Resolved again here, after `dismiss`: the keyboard layout can change while the panel hides.
-            guard let keyCode = system.commandVKeyCode(), system.postCommandV(keyCode) else {
+            guard let keyCode = system.commandVKeyCode() else { return .copiedInstead(.cannotSendKeystroke) }
+            let sent = usesQueueShortcutDelivery
+                ? system.postQueueCommandV(keyCode, target.processIdentifier)
+                : system.postCommandV(keyCode)
+            guard sent else {
                 return .copiedInstead(.cannotSendKeystroke)
             }
             return .dispatched(target)

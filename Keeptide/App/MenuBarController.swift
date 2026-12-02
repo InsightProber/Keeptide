@@ -46,6 +46,9 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     private let showLibrary: () -> Void
     private let showSettings: () -> Void
     private let showWelcome: () -> Void
+    private let showPasteQueue: () -> Void
+    private let togglePasteQueueCollection: () -> Void
+    private let pasteQueueState: () -> (count: Int, collecting: Bool)?
     private let captureNotice: () -> String?
     private let canRequestQuit: () -> Bool
     private let requestQuit: () -> Void
@@ -64,6 +67,9 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         showLibrary: @escaping () -> Void,
         showSettings: @escaping () -> Void = {},
         showWelcome: @escaping () -> Void = {},
+        showPasteQueue: @escaping () -> Void = {},
+        togglePasteQueueCollection: @escaping () -> Void = {},
+        pasteQueueState: @escaping () -> (count: Int, collecting: Bool)? = { nil },
         captureNotice: @escaping () -> String? = { nil },
         canRequestQuit: @escaping () -> Bool = { true },
         requestQuit: @escaping () -> Void = { NSApplication.shared.terminate(nil) },
@@ -76,6 +82,9 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         self.showLibrary = showLibrary
         self.showSettings = showSettings
         self.showWelcome = showWelcome
+        self.showPasteQueue = showPasteQueue
+        self.togglePasteQueueCollection = togglePasteQueueCollection
+        self.pasteQueueState = pasteQueueState
         self.captureNotice = captureNotice
         self.canRequestQuit = canRequestQuit
         self.requestQuit = requestQuit
@@ -148,6 +157,13 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         menu.addItem(withTitle: "Show Welcome", action: #selector(openWelcome), keyEquivalent: "")
 
         menu.addItem(.separator())
+        let queue = menu.addItem(withTitle: "Show Paste Queue", action: #selector(openPasteQueue), keyEquivalent: "")
+        queue.identifier = NSUserInterfaceItemIdentifier("ShowPasteQueue")
+        let collect = menu.addItem(withTitle: "Collect New Copies", action: #selector(toggleQueueCollection),
+                                   keyEquivalent: "")
+        collect.identifier = NSUserInterfaceItemIdentifier("CollectNewCopies")
+
+        menu.addItem(.separator())
         let captureNoticeItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
         captureNoticeItem.identifier = NSUserInterfaceItemIdentifier("CaptureStatusMenuItem")
         captureNoticeItem.isEnabled = false
@@ -180,11 +196,23 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         }
         statusItem.menu = menu
         updateCaptureNotice()
+        updatePasteQueueItems()
         updateQuitMenuItem()
+    }
+
+    private func updatePasteQueueItems() {
+        let state = pasteQueueState()
+        let queue = statusItem.menu?.items.first { $0.identifier?.rawValue == "ShowPasteQueue" }
+        let collect = statusItem.menu?.items.first { $0.identifier?.rawValue == "CollectNewCopies" }
+        queue?.isEnabled = state != nil
+        queue?.title = state.map { "Show Paste Queue (\($0.count))" } ?? "Show Paste Queue"
+        collect?.isEnabled = state != nil
+        collect?.state = state?.collecting == true ? .on : .off
     }
 
     func menuWillOpen(_ menu: NSMenu) {
         updateCaptureNotice()
+        updatePasteQueueItems()
         updateQuitMenuItem()
     }
 
@@ -210,6 +238,15 @@ final class MenuBarController: NSObject, NSMenuDelegate {
 
     @objc private func openWelcome() {
         showWelcome()
+    }
+
+    @objc private func openPasteQueue() {
+        showPasteQueue()
+    }
+
+    @objc private func toggleQueueCollection() {
+        togglePasteQueueCollection()
+        updatePasteQueueItems()
     }
 
     @objc private func quit() {

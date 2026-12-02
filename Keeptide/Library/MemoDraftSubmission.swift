@@ -11,8 +11,25 @@ extension LibraryService {
             guard base.itemID == draft.itemID,
                   let fingerprint = draft.baseMemoFingerprint,
                   draft.conflictItemID != draft.itemID else { throw StoreError.invalidTransaction }
+            let body: String?
+            switch draft.bodyWasEdited {
+            case false:
+                body = nil
+            case true:
+                body = draft.body
+            case nil:
+                if let current = try? await editingSnapshot(base),
+                   current.memoFingerprint == draft.baseMemoFingerprint,
+                   current.body == draft.body {
+                    body = nil
+                } else {
+                    // A legacy draft has no edit-intent bit. Preserve its recoverable body when the base moved;
+                    // the existing conflict-copy path keeps both versions.
+                    body = draft.body
+                }
+            }
             ref = try await commit(MemoEdit(
-                title: draft.title, body: draft.body, kind: draft.kind,
+                title: draft.title, body: body, kind: draft.kind,
                 languageHint: draft.languageHint, note: draft.note,
                 expectedMemoFingerprint: fingerprint, conflictItemID: draft.conflictItemID
             ), base: base, expecting: draft.storeIdentity).ref

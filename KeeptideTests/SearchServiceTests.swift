@@ -95,6 +95,7 @@ final class SearchServiceTests: XCTestCase {
 
         XCTAssertEqual(all.results.map(\.ref.facet), [.history])
         XCTAssertEqual(all.results.first?.savedAsMemo, true)
+        XCTAssertEqual(all.results.first?.hasExplicitMemoTitle, true)
         XCTAssertEqual(memo.results.map(\.ref.facet), [.memo])
         XCTAssertEqual(history.results.map(\.ref.facet), [.history])
         XCTAssertEqual(Set(ownedAll.results.map(\.ref.facet)), [.history, .memo])

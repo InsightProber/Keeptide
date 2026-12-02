@@ -232,6 +232,55 @@ final class PasteServiceTests: XCTestCase {
         XCTAssertEqual(try XCTUnwrap(written.token).matches(pasteboard: board), true)
     }
 
+    func testTemplateCopyValidatesTheSnapshotWritesFinalTextAndCountsTheSourceOnce() async throws {
+        let controller = try makeStore()
+        let board = makeBoard()
+        let ref = try await insert([[("public.utf8-plain-text", text)]], into: controller)
+        let fingerprint = Data("memo-fingerprint".utf8)
+        let final = "请用中文总结：A\nB"
+        let template = TemplatePaste(
+            useID: UUID(), source: ref, memoFingerprint: fingerprint,
+            values: ["语言": "中文", "材料": "A\nB"],
+            text: final, textDigest: ContentDigest.sha256(Data(final.utf8))
+        )
+        let paste = service(controller, board, validateTemplate: { $0 == template })
+        let session = paste.beginSession()
+        var request = request(ref, session, .plainText)
+        request.template = template
+
+        let outcome = await paste.execute(request)
+        XCTAssertEqual(outcome, .copied)
+        XCTAssertEqual(board.string(forType: .string), final)
+        let usage = try await LocalUsageStore(controller: controller).summaries(for: [ref])
+        XCTAssertEqual(usage.first?.useCount, 1)
+
+        let repeated = await paste.execute(request)
+        XCTAssertEqual(repeated, .refused(.stale))
+        let usageAfterRepeat = try await LocalUsageStore(controller: controller).summaries(for: [ref])
+        XCTAssertEqual(usageAfterRepeat.first?.useCount, 1)
+    }
+
+    func testTemplateCopyRefusesAChangedSnapshotOrForgedDigestWithoutWriting() async throws {
+        let controller = try makeStore()
+        let board = makeBoard()
+        let ref = try await insert([[("public.utf8-plain-text", text)]], into: controller)
+        let validDigest = ContentDigest.sha256(Data("valid".utf8))
+        let paste = service(controller, board, validateTemplate: { _ in false })
+        let session = paste.beginSession()
+        var request = request(ref, session, .plainText)
+        request.template = TemplatePaste(
+            useID: UUID(), source: ref, memoFingerprint: Data(), values: [:],
+            text: "forged", textDigest: validDigest
+        )
+        let before = board.changeCount
+
+        let outcome = await paste.execute(request)
+        XCTAssertEqual(outcome, .refused(.stale))
+        XCTAssertEqual(board.changeCount, before)
+        let usage = try await LocalUsageStore(controller: controller).summaries(for: [ref])
+        XCTAssertEqual(usage, [])
+    }
+
     private func request(_ ref: ContentRef, _ session: PasteSession, _ mode: PasteMode) -> PasteRequest {
         PasteRequest(ref: ref, queryGeneration: session.queryGeneration, mode: mode, session: session)
     }
@@ -244,12 +293,14 @@ final class PasteServiceTests: XCTestCase {
         _ controller: PersistenceController, _ board: NSPasteboard,
         read: (@Sendable (ContentRef) async throws -> ResolvedContent)? = nil,
         recordUse: (@Sendable (UseReceipt) async throws -> Void)? = nil,
+        validateTemplate: @escaping @Sendable (TemplatePaste) async throws -> Bool = { _ in false },
         didWrite: @escaping @MainActor (OwnWriteToken) -> Void = { _ in }
     ) -> PasteService {
         let repository = ContentRepository(controller: controller)
         let usage = LocalUsageStore(controller: controller)
         return PasteService(pasteboard: board, read: read ?? { try await repository.read($0) },
-                            recordUse: recordUse ?? { try await usage.record($0) }, didWrite: didWrite)
+                            recordUse: recordUse ?? { try await usage.record($0) }, didWrite: didWrite,
+                            validateTemplate: validateTemplate)
     }
 
     private func insert(_ items: [[(String, Data)]], into controller: PersistenceController) async throws -> ContentRef {

@@ -54,6 +54,7 @@ struct DirectPasteSystem {
     var isSecureInputEnabled: () -> Bool
     var commandVKeyCode: () -> CGKeyCode?
     var postCommandV: (CGKeyCode) -> Bool
+    var postQueueCommandV: (CGKeyCode, pid_t) -> Bool = { _, _ in false }
 
     static var live: DirectPasteSystem {
         DirectPasteSystem(
@@ -88,6 +89,14 @@ struct DirectPasteSystem {
                 withExtendedLifetime(keystroke.source) {
                     keystroke.down.post(tap: .cgSessionEventTap)
                     keystroke.up.post(tap: .cgSessionEventTap)
+                }
+                return true
+            },
+            postQueueCommandV: { keyCode, pid in
+                guard let keystroke = DirectPasteKeystroke.make(keyCode: keyCode) else { return false }
+                withExtendedLifetime(keystroke.source) {
+                    keystroke.down.postToPid(pid)
+                    keystroke.up.postToPid(pid)
                 }
                 return true
             })

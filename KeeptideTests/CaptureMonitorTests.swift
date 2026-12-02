@@ -72,6 +72,23 @@ final class CaptureMonitorTests: XCTestCase {
         }
     }
 
+    func testSuccessfulCaptureCarriesTheCollectionGenerationFromObservationTime() async throws {
+        try await withMonitor { monitor, reader, _, _ in
+            var currentGeneration: UInt64? = 7
+            var received: UInt64?
+            monitor.readCollectionGeneration = { currentGeneration }
+            monitor.onCapturedObservation = { _, generation in received = generation }
+            reader.suspendedReadStarted = expectation(description: "read started")
+            reader.changeCount = 1
+            let poll = Task { await monitor.poll() }
+            await fulfillment(of: [reader.suspendedReadStarted!])
+            currentGeneration = 8
+            reader.finishSuspendedRead()
+            await poll.value
+            XCTAssertEqual(received, 7)
+        }
+    }
+
     func testADeniedClipboardSaysWhyAndANewCopyRecoversOnItsOwn() async throws {
         try await withMonitor { monitor, reader, _, controller in
             var unavailable = false

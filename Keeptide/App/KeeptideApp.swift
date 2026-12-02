@@ -76,6 +76,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             linkPreviews: Self.makeLinkPreviews(for: launchConfiguration, preferences: quickAccessPreferences)
         )
         self.environment = environment
+        #if DEBUG
+        if (launchConfiguration.shouldStartManualPasteQA || launchConfiguration.captureTestSessionID != nil),
+           processInfo.arguments.contains("--queue-shortcut-trial") {
+            environment.beginQueueShortcutTrial()
+        }
+        #endif
 
         if launchConfiguration.shouldInitializeCaptureSession {
             initializationTask = Task {
@@ -168,6 +174,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             showLibrary: { environment.showLibrary() },
             showSettings: { environment.showSettings() },
             showWelcome: { environment.showOnboarding() },
+            showPasteQueue: { environment.showPasteQueue() },
+            togglePasteQueueCollection: { environment.togglePasteQueueCollection() },
+            pasteQueueState: { environment.pasteQueueMenuState },
             captureNotice: { environment.captureSession.captureNotice },
             canRequestQuit: canRequestQuit,
             shouldRegisterHotKey: launchConfiguration.shouldRegisterGlobalHotKey,

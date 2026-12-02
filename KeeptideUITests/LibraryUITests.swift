@@ -63,6 +63,46 @@ final class LibraryUITests: XCTestCase {
         XCTAssertTrue(app.staticTexts[title].firstMatch.waitForExistence(timeout: 8), app.debugDescription)
     }
 
+    func testFillTemplateFromLibraryWithoutOpeningAQueue() {
+        continueAfterFailure = false
+        let id = UUID()
+        let host = launchSystemTestHost(sessionID: id)
+        let app = launchKeeptide(sessionID: id)
+        let library = requireLibrary(in: app)
+        app.typeKey("n", modifierFlags: .command)
+        let title = library.descendants(matching: .any)["SnippetTitleEditor"]
+        let body = library.textViews["SnippetBodyTextView"]
+        XCTAssertTrue(body.waitForExistence(timeout: 8))
+        replaceText(in: title, with: "Meeting recap")
+        replaceText(in: body, with: "{{Name}} / {{Name}}")
+
+        let picker = library.popUpButtons["SnippetKindPicker"]
+        if !picker.exists { library.buttons["ToggleInspector"].click() }
+        XCTAssertTrue(picker.waitForExistence(timeout: 5), app.debugDescription)
+        picker.click()
+        app.menuItems["Prompt Template"].click()
+        app.typeKey("s", modifierFlags: .command)
+        let fill = library.buttons["FillPromptTemplate"]
+        XCTAssertTrue(fill.waitForExistence(timeout: 8), app.debugDescription)
+        fill.click()
+        let field = app.textViews["PromptTemplateField.Name"].firstMatch
+        XCTAssertTrue(field.waitForExistence(timeout: 8), app.debugDescription)
+        field.click()
+        field.typeText("Ada")
+        let copy = app.sheets.buttons["Copy"].firstMatch
+        XCTAssertTrue(copy.waitForExistence(timeout: 5), app.debugDescription)
+        copy.click()
+
+        host.activate()
+        host.buttons["Inspect Synthetic Pasteboard"].click()
+        let result = host.descendants(matching: .any)["ReceivedSyntheticText"]
+        XCTAssertEqual(result.value as? String, "Ada / Ada")
+        app.activate()
+        fill.click()
+        XCTAssertTrue(field.waitForExistence(timeout: 8))
+        XCTAssertEqual(field.value as? String, "")
+    }
+
     func testRecentHistoryCanBeSavedAsAnEditableSnippet() {
         continueAfterFailure = false
         let app = launchKeeptide(sessionID: UUID(), seedSyntheticClips: true)

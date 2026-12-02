@@ -17,6 +17,9 @@ final class AppEnvironment {
     private var library: LibraryWindowController?
     private var settingsWindow: SettingsWindowController?
     private var onboardingWindow: OnboardingWindowController?
+    private var pasteQueueShortcut: PasteQueueShortcut?
+    private var pasteQueueWindow: PasteQueuePanelController?
+    private var promptTemplateWindow: PromptTemplateWindowController?
     /// Shows the Enable Direct Paste alert and returns the button chosen. Tests replace it, since a real alert waits.
     var runDirectPasteAlert: (NSAlert) -> NSApplication.ModalResponse = { $0.runModal() }
     /// Brings Keeptide to the front for the Enable Direct Paste alert. Tests replace it, so that they never bring the
@@ -89,10 +92,18 @@ final class AppEnvironment {
         }
         captureSession.onServicesChanged = { [weak self] in
             guard let self else { return }
+            self.pasteQueueShortcut?.reconnect()
+            self.pasteQueueWindow?.close()
+            self.pasteQueueWindow = nil
+            self.promptTemplateWindow?.close()
+            self.promptTemplateWindow = nil
             self.panel?.state.servicesDidChange()
             let lifecycle = self.captureSession.maintenance?.settings
             self.settingsModel.updateLifecycle(lifecycle)
             self.settingsWindow?.updateLifecycle(lifecycle)
+        }
+        captureSession.onTemplateUseRequested = { [weak self] coordinator in
+            self?.showPromptTemplate(coordinator)
         }
     }
 
@@ -147,12 +158,18 @@ final class AppEnvironment {
             self?.showLibrary()
             self?.libraryWindowController.open(ref, showsSnippet: showsSnippet)
         }
+        panel.onOpenInLibraryForNaming = { [weak self] ref, showsSnippet in
+            self?.showLibrary()
+            self?.libraryWindowController.open(ref, showsSnippet: showsSnippet, focusTitle: true)
+        }
         panel.onNewSnippet = { [weak self] collection in
             self?.showLibrary()
             self?.libraryWindowController.newSnippet(in: collection.map { .collection($0) } ?? .allSnippets)
         }
         panel.onOpenSettings = { [weak self] in self?.showSettings() }
         panel.onEnableDirectPaste = { [weak self] in self?.showEnableDirectPaste() }
+        panel.onShowPasteQueue = { [weak self] in self?.showPasteQueue() }
+        panel.onShowPromptTemplate = { [weak self] in self?.showPromptTemplate($0) }
         // The toolbar says why new copies are not kept, while that is so.
         panel.captureNotice = { [weak self] in self?.captureSession.captureNotice }
         return panel
@@ -214,6 +231,32 @@ final class AppEnvironment {
         settingsModel.updateLifecycle(lifecycle)
         settingsWindowController.updateLifecycle(lifecycle)
         settingsWindowController.show()
+    }
+
+    func beginQueueShortcutTrial() {
+        pasteQueueShortcut = PasteQueueShortcut(session: captureSession)
+    }
+
+    func showPasteQueue() {
+        guard let coordinator = captureSession.pasteQueueCoordinator else { return }
+        if pasteQueueWindow == nil { pasteQueueWindow = PasteQueuePanelController(coordinator: coordinator) }
+        pasteQueueWindow?.show()
+    }
+
+    private func showPromptTemplate(_ coordinator: TemplateUseCoordinator) {
+        let window = promptTemplateWindow ?? PromptTemplateWindowController()
+        promptTemplateWindow = window
+        window.show(coordinator)
+    }
+
+    func togglePasteQueueCollection() {
+        guard let queue = captureSession.pasteQueue else { return }
+        if queue.isCollecting { queue.pauseCollecting() } else { _ = queue.startCollecting() }
+        showPasteQueue()
+    }
+
+    var pasteQueueMenuState: (count: Int, collecting: Bool)? {
+        captureSession.pasteQueue.map { ($0.entries.count, $0.isCollecting) }
     }
 
     var canExportLibrary: Bool {
@@ -302,6 +345,7 @@ extension CaptureSession {
             repository: contentRepository,
             search: searchService,
             paste: pasteService,
+            pasteQueue: pasteQueue,
             preview: previewService,
             usage: usageStore,
             library: libraryService,

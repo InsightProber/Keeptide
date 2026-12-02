@@ -204,3 +204,57 @@ final class PromptTests: XCTestCase {
         }
     }
 }
+
+final class PromptTemplateTests: XCTestCase {
+    func testFormActionsFollowTheActualDelivery() {
+        XCTAssertEqual(TemplateFormPolicy.primaryTitle(delivery: .paste), "Paste")
+        XCTAssertTrue(TemplateFormPolicy.showsSecondaryCopy(delivery: .paste))
+        XCTAssertEqual(TemplateFormPolicy.primaryTitle(delivery: .copy), "Copy")
+        XCTAssertFalse(TemplateFormPolicy.showsSecondaryCopy(delivery: .copy))
+    }
+
+    func testParserFindsFieldsOnceAndRendersWithoutRecursingIntoValues() throws {
+        let template = try PromptTemplate(source: "请用{{ 语言 }}总结{{材料}}，再用{{语言}}复述")
+
+        XCTAssertEqual(template.fields.map(\.name), ["语言", "材料"])
+        XCTAssertEqual(
+            try template.render(values: ["语言": "中{{目标}}文", "材料": "A\nB"]),
+            "请用中{{目标}}文总结A\nB，再用中{{目标}}文复述"
+        )
+    }
+
+    func testCanonicalNamesShareAFieldButRemainCaseSensitive() throws {
+        let template = try PromptTemplate(source: "{{é}}/{{e\u{301}}}/{{Name}}/{{name}}")
+
+        XCTAssertEqual(template.fields.map(\.name), ["é", "Name", "name"])
+        XCTAssertEqual(try template.render(values: ["é": "E", "Name": "N", "name": "n"]), "E/E/N/n")
+    }
+
+    func testEscapedOpeningBracesAreLiteralEvenWithoutFields() throws {
+        let template = try PromptTemplate(source: #"固定\{{字面}}"#)
+
+        XCTAssertTrue(template.fields.isEmpty)
+        XCTAssertEqual(try template.render(values: [:]), "固定{{字面}}")
+    }
+
+    func testInvalidNamesAndUnclosedFieldsCarryUTF16Ranges() {
+        for source in ["{{emoji😀}}", "{{a/b}}", "{{行\n名}}", "{{   }}", "{{外{{内}}}}", "前{{未完"] {
+            XCTAssertThrowsError(try PromptTemplate(source: source)) { error in
+                let diagnostics = error as? PromptTemplateDiagnostics
+                XCTAssertEqual(diagnostics?.items.count, 1, source)
+                XCTAssertGreaterThan(diagnostics?.items[0].range.length ?? 0, 0, source)
+            }
+        }
+    }
+
+    func testValuesAreRequiredButRenderedWithTheirWhitespaceIntact() throws {
+        let template = try PromptTemplate(source: "{{材料}}")
+
+        for value in ["", " \n\t "] {
+            XCTAssertThrowsError(try template.render(values: ["材料": value])) {
+                XCTAssertEqual($0 as? PromptTemplateRenderError, .missingRequiredValue("材料"))
+            }
+        }
+        XCTAssertEqual(try template.render(values: ["材料": " \n正文\n "]), " \n正文\n ")
+    }
+}

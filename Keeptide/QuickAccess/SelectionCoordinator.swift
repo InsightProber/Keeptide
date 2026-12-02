@@ -11,6 +11,8 @@ struct QuickAccessRow: Identifiable, Equatable, Sendable {
     let sourceApp: String?
     let date: Date
     var savedAsMemo: Bool
+    /// The displayed title came from a nonblank, user-authored memo title rather than an item fallback.
+    var hasExplicitMemoTitle = false
     let isPartiallyIndexed: Bool
     let isTextUnavailable: Bool
     /// A memo's collections, in the sidebar's order as quick access last read it; empty for an unfiled memo and for

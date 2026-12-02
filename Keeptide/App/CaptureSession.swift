@@ -24,6 +24,10 @@ final class CaptureSession {
     @ObservationIgnored private var foregroundObserver: NSObjectProtocol?
     /// Every copy goes through this service; nil until the store opens.
     @ObservationIgnored private(set) var pasteService: PasteService?
+    @ObservationIgnored private(set) var pasteQueue: PasteQueueSession?
+    @ObservationIgnored private(set) var pasteQueueCoordinator: PasteQueueCoordinator?
+    private(set) var templateUseCoordinator: TemplateUseCoordinator?
+    var onTemplateUseRequested: (@MainActor (TemplateUseCoordinator) -> Void)?
     /// What the strip shows of each clip is read through this; nil until the store opens.
     @ObservationIgnored private(set) var previewService: PreviewService?
     /// Local file authorization belongs to the exact store generation opened by this session.
@@ -198,6 +202,8 @@ final class CaptureSession {
             }
             #endif
             controller = store
+            let pasteQueue = PasteQueueSession(storeIdentity: storeIdentity)
+            self.pasteQueue = pasteQueue
             // In the background, away from the main actor and alongside capture: reads see the same collections
             // before, during and after it, and the Library says it is at work until it ends.
             let backfill = CollectionMembershipBackfill(controller: store)
@@ -213,9 +219,15 @@ final class CaptureSession {
                 ? PasteboardMonitor(reader: clipboardReader ?? SnapshotReader(pasteboard: board),
                                     service: CaptureService(controller: store), preferences: preferences,
                                     sourceApp: { NSWorkspace.shared.frontmostApplication?.bundleIdentifier },
-                                    matchesOwnWrite: { $0.matches(pasteboard: board) })
+                                    matchesOwnWrite: { $0.matches(pasteboard: board) },
+                                    collectionGeneration: { [weak pasteQueue] in
+                                        pasteQueue?.captureObservationGeneration
+                                    })
                 : nil
             monitor?.onCapture = { [weak self] in await self?.captured($0) }
+            monitor?.onCapturedObservation = { [weak self] result, generation in
+                await self?.enqueueCaptured(result, observationGeneration: generation)
+            }
             // Only reopening Keeptide brings the library back. Until then, the monitor says why it stopped.
             monitor?.onUnavailable = { [weak self] in self?.isReady = false }
             monitor?.onStorageFull = { [weak self] in await self?.recoverFromDiskPressure() }
@@ -238,10 +250,69 @@ final class CaptureSession {
                 exporter: ExportService(controller: store, expecting: storeIdentity)
             )
             let derivedTextStore = DerivedTextStore(controller: store)
-            pasteService = PasteService(pasteboard: board, read: read, recordUse: { try await usage.record($0) },
+            let templateLibrary = LibraryService(controller: store)
+            let pasteService = PasteService(pasteboard: board, read: read,
+                                        recordUse: { try await usage.record($0) },
                                         didWrite: { [weak monitor] in monitor?.suppressOwnWrite($0) },
                                         system: directPaste, directPasteOnlyTo: library.directPasteOnlyTo,
-                                        readDerivedText: { try await derivedTextStore.result(for: $0, operation: $1) })
+                                        readDerivedText: { try await derivedTextStore.result(for: $0, operation: $1) },
+                                        validateTemplate: { paste in
+                                            guard let snapshot = try await templateLibrary.readTemplate(
+                                                paste.source, expecting: storeIdentity,
+                                                memoFingerprint: paste.memoFingerprint
+                                            ) else { return false }
+                                            return (try? snapshot.template.render(values: paste.values)) == paste.text
+                                        })
+            self.pasteService = pasteService
+            let templateUseCoordinator = TemplateUseCoordinator(library: templateLibrary, paste: pasteService)
+            self.templateUseCoordinator = templateUseCoordinator
+            let pasteQueueCoordinator = PasteQueueCoordinator(queue: pasteQueue, paste: pasteService) { entry in
+                guard entry.storeIdentity == storeIdentity else { return false }
+                if entry.ref.facet == .memo {
+                    guard let snapshot = try? await LibraryService(controller: store).editingSnapshot(entry.ref)
+                    else { return false }
+                    return snapshot.kind == entry.expectedMemoKind
+                        && snapshot.memoFingerprint == entry.memoFingerprint
+                }
+                guard let content = try? await ContentRepository(controller: store).read(entry.ref) else { return false }
+                let kind = ContentKind.classify(typeIdentifiers: content.representations.map(\.typeIdentifier),
+                                                hasLocalReference: content.representations.contains {
+                                                    $0.storage == .localReference
+                                                })
+                return kind == entry.expectedKind
+            }
+            pasteQueueCoordinator.useTemplate = { [weak templateUseCoordinator, weak pasteQueueCoordinator]
+                entry, use, dismiss in
+                guard let templateUseCoordinator, let pasteQueueCoordinator else { return }
+                guard let session = pasteQueueCoordinator.beginTemplateSession(
+                    useID: use.id, target: use.target
+                ) else { return }
+                Task { @MainActor in
+                    await templateUseCoordinator.begin(
+                        ref: entry.ref, expecting: entry.storeIdentity,
+                        memoFingerprint: entry.memoFingerprint, session: session,
+                        delivery: use.action == .paste ? .paste : .copy, dismiss: dismiss
+                    ) { outcome in
+                        if let outcome {
+                            pasteQueueCoordinator.finishTemplate(useID: use.id, outcome: outcome)
+                        } else {
+                            pasteQueueCoordinator.cancelTemplate(useID: use.id)
+                        }
+                    }
+                    guard pasteQueueCoordinator.queue.accepts(useID: use.id) else {
+                        templateUseCoordinator.cancel()
+                        return
+                    }
+                    if case .filling = templateUseCoordinator.phase {
+                        self.onTemplateUseRequested?(templateUseCoordinator)
+                    } else if case .confirming = templateUseCoordinator.phase {
+                        self.onTemplateUseRequested?(templateUseCoordinator)
+                    } else if case .failed = templateUseCoordinator.phase {
+                        self.onTemplateUseRequested?(templateUseCoordinator)
+                    }
+                }
+            }
+            self.pasteQueueCoordinator = pasteQueueCoordinator
             let preview = PreviewService(
                 read: read,
                 fileReferences: { ref in
@@ -351,6 +422,17 @@ final class CaptureSession {
         derivedText?.translateAutomatically(result.ref, fixed: languages.fixed, lastUsed: languages.lastUsed)
     }
 
+    private func enqueueCaptured(_ result: CaptureResult, observationGeneration: UInt64?) async {
+        guard let observationGeneration, let pasteQueue,
+              pasteQueue.acceptsCapture(observationGeneration: observationGeneration),
+              let kind = recent.first(where: { $0.history == result.ref })?.kind else { return }
+        pasteQueue.enqueue(PasteQueueEntry(storeIdentity: pasteQueue.storeIdentity, ref: result.ref,
+                                           expectedKind: kind,
+                                           displayTitle: recent.first(where: { $0.history == result.ref })?.title
+                                               ?? "New Copy",
+                                           source: .captured(observationGeneration: observationGeneration)))
+    }
+
     /// A copied link's page is loaded for its preview at once, where loading previews is on, so that its card has it
     /// when quick access opens.
     private func requestLinkPreview(of ref: ContentRef) async {
@@ -395,6 +477,13 @@ final class CaptureSession {
         monitor = nil
         await historyConsumer?.stopAndDrain()
         historyConsumer = nil
+        // Revoke every queue-bound paste session while its coordinator still exists. This is synchronous so a
+        // delayed validation, content read, or template submission cannot write to the pasteboard after shutdown.
+        templateUseCoordinator?.cancel()
+        pasteQueue?.stopAndClear()
+        pasteQueueCoordinator = nil
+        templateUseCoordinator = nil
+        pasteQueue = nil
         // Stop publishing generation-bound local authorization before the store closes.
         previewService = nil
         fileAccessStore = nil

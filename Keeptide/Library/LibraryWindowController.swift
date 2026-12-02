@@ -123,7 +123,7 @@ final class LibraryWindowController: NSWindowController {
     // MARK: Item menu
 
     /// The types Item › Type lists, in its order; a menu item's tag is its index.
-    static let snippetKinds: [MemoKind] = [.plainText, .prompt, .code, .markdown]
+    static let snippetKinds: [MemoKind] = [.plainText, .prompt, .promptTemplate, .code, .markdown]
 
     @objc func toggleFavorite(_ sender: Any?) { commands.requestFavorite() }
     @objc func showLinkedItem(_ sender: Any?) { commands.requestShowLinked() }
@@ -259,10 +259,11 @@ final class LibraryWindowController: NSWindowController {
 
     /// Shows `ref` in the list it is in, selected: a clip in Recent Clips, a snippet in its collection or All Snippets.
     /// With `showsSnippet`, a clip saved as a snippet shows as that snippet.
-    func open(_ ref: ContentRef, showsSnippet: Bool = false) {
+    func open(_ ref: ContentRef, showsSnippet: Bool = false, focusTitle: Bool = false) {
         commands.openRequest = LibraryOpenRequest(
             ref: ref,
             showsSnippet: showsSnippet,
+            focusTitle: focusTitle,
             generation: (commands.openRequest?.generation ?? 0) + 1
         )
     }
@@ -476,6 +477,13 @@ final class LibraryWindowCommands {
         newSnippetRequest &+= 1
     }
 
+    func requestTitleFocus(for ref: ContentRef) {
+        openRequest = LibraryOpenRequest(
+            ref: ref, showsSnippet: true, focusTitle: true,
+            generation: (openRequest?.generation ?? 0) + 1
+        )
+    }
+
     func requestSearch() {
         focusGeneration &+= 1
         searchRequest &+= 1
@@ -667,5 +675,6 @@ struct LibraryOpenRequest: Equatable {
     let ref: ContentRef
     /// A clip saved as a snippet shows as the snippet.
     var showsSnippet = false
+    var focusTitle = false
     let generation: Int
 }

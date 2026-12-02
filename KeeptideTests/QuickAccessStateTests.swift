@@ -27,6 +27,27 @@ final class QuickAccessStateTests: XCTestCase {
         XCTAssertFalse(state.favoritesOnly)
     }
 
+    func testSelectedClipCanBeAddedToPasteQueueMoreThanOnce() async throws {
+        let fixture = try makeFixture()
+        try await insert("queued clip", at: 1, into: fixture)
+        let identity = try await fixture.harness.controller.identity()
+        let queue = PasteQueueSession(storeIdentity: identity)
+        var services = fixture.services
+        services.pasteQueue = queue
+        let state = QuickAccessState(services: { services })
+        state.open()
+        try await settled(state)
+        let target = try XCTUnwrap(state.copyTarget)
+
+        await state.enqueueSelection(target)
+        await state.enqueueSelection(target)
+
+        XCTAssertEqual(queue.entries.count, 2)
+        XCTAssertEqual(Set(queue.entries.map(\.id)).count, 2)
+        XCTAssertEqual(queue.entries.map(\.ref), [target.ref, target.ref])
+        XCTAssertEqual(queue.entries.map(\.storeIdentity), [identity, identity])
+    }
+
     func testWhitespaceOnlyQueryShowsRecentClips() async throws {
         let fixture = try makeFixture()
         try await insert("alpha note", at: 1, into: fixture)
@@ -3218,6 +3239,11 @@ final class QuickAccessStateTests: XCTestCase {
         let saved = try await insert("saved", at: 2, into: fixture)
         let savedMemo = try await LibraryService(controller: fixture.harness.controller)
             .saveAsMemo(saved.id, collectionIDs: [prompts.value.id]).ref
+        let snapshot = try await LibraryService(controller: fixture.harness.controller).editingSnapshot(savedMemo)
+        _ = try await LibraryService(controller: fixture.harness.controller).commit(
+            MemoEdit(title: "Named fallback", body: nil, expectedMemoFingerprint: snapshot.memoFingerprint),
+            base: savedMemo
+        )
         try await fixture.harness.consumer.synchronize()
         let rebuilding = QuickAccessServices(
             repository: fixture.services.repository,
@@ -3235,6 +3261,8 @@ final class QuickAccessStateTests: XCTestCase {
         try await settled(state)
         // Memos are read from the store while the index rebuilds, and the toolbar says so.
         XCTAssertEqual(state.selection.rows.map(\.ref), [savedMemo])
+        XCTAssertEqual(state.selection.rows.map(\.title), ["Named fallback"])
+        XCTAssertEqual(state.selection.rows.map(\.hasExplicitMemoTitle), [true])
         XCTAssertEqual(state.phase, .results)
         XCTAssertEqual(state.indexNotice, .rebuilding)
 
@@ -3254,6 +3282,11 @@ final class QuickAccessStateTests: XCTestCase {
         let saved = try await insert("saved", at: 2, into: fixture)
         let savedMemo = try await LibraryService(controller: fixture.harness.controller)
             .saveAsMemo(saved.id, collectionIDs: [prompts.value.id]).ref
+        let snapshot = try await LibraryService(controller: fixture.harness.controller).editingSnapshot(savedMemo)
+        _ = try await LibraryService(controller: fixture.harness.controller).commit(
+            MemoEdit(title: "Named unavailable", body: nil, expectedMemoFingerprint: snapshot.memoFingerprint),
+            base: savedMemo
+        )
         let unavailable = QuickAccessServices(
             repository: fixture.services.repository,
             search: SearchService(index: nil, status: SearchIndexStatus(.unavailable)),
@@ -3269,6 +3302,8 @@ final class QuickAccessStateTests: XCTestCase {
         try await settled(state)
         // Memos come from the store while the index is unavailable: not a false "no snippets yet".
         XCTAssertEqual(state.selection.rows.map(\.ref), [savedMemo])
+        XCTAssertEqual(state.selection.rows.map(\.title), ["Named unavailable"])
+        XCTAssertEqual(state.selection.rows.map(\.hasExplicitMemoTitle), [true])
         XCTAssertEqual(state.phase, .results)
         XCTAssertEqual(state.indexNotice, .searchUnavailable)
 

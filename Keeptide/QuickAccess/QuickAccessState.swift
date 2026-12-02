@@ -45,6 +45,8 @@ struct QuickAccessServices {
     let repository: ContentRepository
     let search: (any QuickAccessSearch)?
     let paste: PasteService
+    /// The active library's in-memory paste queue. Closing this panel does not end it.
+    var pasteQueue: PasteQueueSession? = nil
     /// What the strip frames and the image preview show comes from here; without it they show only what a
     /// row already knows.
     var preview: PreviewService? = nil
@@ -1725,6 +1727,44 @@ final class QuickAccessState {
         }
     }
 
+    /// Opens a prompt template's native fill form instead of writing its source. Returns false for every other item.
+    func beginTemplateUse(
+        on target: CopyTarget, delivery requested: PasteDelivery,
+        present: @MainActor (TemplateUseCoordinator) -> Void
+    ) async -> Bool {
+        guard target.derivedText == nil, let session, let services = services(),
+              let library = services.library else { return false }
+        let identity: StoreIdentity
+        do {
+            identity = try await library.controller.identity()
+            guard try await library.readTemplate(target.ref, expecting: identity) != nil else { return false }
+        } catch {
+            return false
+        }
+        let delivery = preferredDelivery == .paste ? requested : .copy
+        let coordinator = TemplateUseCoordinator(library: library, paste: services.paste)
+        await coordinator.begin(
+            ref: target.ref, expecting: identity, session: session, delivery: delivery,
+            dismiss: dismissForPaste
+        ) { [weak self] outcome in
+            guard let self, let outcome, isOpen, self.session === session else { return }
+            switch outcome {
+            case .copied: complete(.copied)
+            case .copiedInstead(let fallback): complete(.copiedInstead(fallback))
+            case .dispatched: complete(.dispatched)
+            case .refused(let refusal): failure = refusal
+            case .needsConfirmation: break
+            }
+        }
+        switch coordinator.phase {
+        case .filling, .confirming, .failed:
+            present(coordinator)
+        default:
+            break
+        }
+        return true
+    }
+
     /// Sends the reviewed action again, with the review's confirmation. The paste service checks the clip, the
     /// target and the delivery again, so any change comes back as a new review.
     func confirmCommand() async {
@@ -1757,6 +1797,36 @@ final class QuickAccessState {
     func copySelection(_ mode: PasteMode) async {
         guard let target = copyTarget else { return }
         await copy(target, mode: mode)
+    }
+
+    /// Adds the row selected when the command was chosen. The store is read for the memo metadata that a search row
+    /// cannot safely authorize, and no content is copied or pasted by this operation.
+    func enqueueSelection(_ target: CopyTarget) async {
+        guard isOpen, copyTarget == target, let row = selection.rows.first(where: { $0.ref == target.ref }),
+              let services = services(), let queue = services.pasteQueue else { return }
+        do {
+            let identity = try await services.repository.controller.identity()
+            guard identity == queue.storeIdentity, isOpen, copyTarget == target else { return }
+            var memoKind: MemoKind?
+            var memoFingerprint: Data?
+            if target.ref.facet == .memo {
+                guard let snapshot = try await services.library?.editingSnapshot(target.ref) else {
+                    saveMessage = "This snippet is no longer available."
+                    return
+                }
+                memoKind = snapshot.kind
+                memoFingerprint = snapshot.memoFingerprint
+            }
+            guard isOpen, copyTarget == target, queue.storeIdentity == identity else { return }
+            queue.enqueue(PasteQueueEntry(storeIdentity: identity, ref: target.ref, expectedKind: row.kind,
+                                           expectedMemoKind: memoKind, memoFingerprint: memoFingerprint,
+                                           displayTitle: row.title,
+                                           source: .manual))
+            saveMessage = "Added to Paste Queue"
+        } catch {
+            guard isOpen, copyTarget == target else { return }
+            saveMessage = "This item could not be added to the Paste Queue."
+        }
     }
 
     /// Saves the captured selection without changing or duplicating its immutable payload.
@@ -2553,13 +2623,15 @@ final class QuickAccessState {
         guard let history = summary.history else { return nil }
         return QuickAccessRow(ref: history, title: summary.title, snippet: nil, kind: summary.kind,
                               sourceApp: summary.sourceApp, date: summary.lastCopiedAt,
-                              savedAsMemo: summary.memo != nil, isPartiallyIndexed: false, isTextUnavailable: false)
+                              savedAsMemo: summary.memo != nil, hasExplicitMemoTitle: false,
+                              isPartiallyIndexed: false, isTextUnavailable: false)
     }
 
     /// `order` is the collections' order in the sidebar, which a snippet's own collections are put in.
     private static func row(from result: SearchResult, order: [CollectionID]) -> QuickAccessRow {
         QuickAccessRow(ref: result.ref, title: result.title, snippet: result.snippet, kind: result.kind,
                        sourceApp: result.sourceApp, date: result.lastCopiedAt, savedAsMemo: result.savedAsMemo,
+                       hasExplicitMemoTitle: result.hasExplicitMemoTitle,
                        isPartiallyIndexed: result.isPartiallyIndexed, isTextUnavailable: result.isTextUnavailable,
                        collectionIDs: CollectionBadge.ordered(result.collectionIDs, by: order),
                        isFavorite: result.isFavorite,
@@ -2571,9 +2643,21 @@ final class QuickAccessState {
     /// known there.
     private static func memoRow(from summary: ItemSummary) -> QuickAccessRow? {
         guard let memo = summary.memo else { return nil }
-        return QuickAccessRow(ref: memo, title: summary.title, snippet: nil, kind: summary.kind,
+        return QuickAccessRow(ref: memo, title: displayTitle(summary), snippet: nil, kind: summary.kind,
                               sourceApp: summary.sourceApp, date: summary.lastCopiedAt,
-                              savedAsMemo: false, isPartiallyIndexed: false, isTextUnavailable: false)
+                              savedAsMemo: false, hasExplicitMemoTitle: hasExplicitMemoTitle(summary),
+                              isPartiallyIndexed: false, isTextUnavailable: false)
+    }
+
+    private static func displayTitle(_ summary: ItemSummary) -> String {
+        guard let title = summary.memoTitle,
+              !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return summary.title }
+        return title
+    }
+
+    private static func hasExplicitMemoTitle(_ summary: ItemSummary) -> Bool {
+        guard let title = summary.memoTitle else { return false }
+        return !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 }
 

@@ -17,12 +17,13 @@ enum CaptureMonitorState: Equatable {
 @MainActor @Observable
 final class PasteboardMonitor {
     private(set) var state: CaptureMonitorState = .watching
-    private struct CopyObservation { let count: Int; let source: String? }
+    private struct CopyObservation { let count: Int; let source: String?; let collectionGeneration: UInt64? }
     @ObservationIgnored private let reader: any SnapshotReading
     @ObservationIgnored private let service: CaptureService
     @ObservationIgnored private let preferences: CapturePreferences
     @ObservationIgnored private let sourceApp: () -> String?
     @ObservationIgnored private let matchesOwnWrite: (OwnWriteToken) -> Bool
+    @ObservationIgnored var readCollectionGeneration: () -> UInt64?
     @ObservationIgnored private var observedCount: Int
     @ObservationIgnored private var processedCount: Int
     @ObservationIgnored private var observedSource: String?
@@ -35,15 +36,19 @@ final class PasteboardMonitor {
     @ObservationIgnored private var ownWrite: OwnWriteToken?
     /// A copy was kept, as a new clip or as the one it matches.
     @ObservationIgnored var onCapture: ((CaptureResult) async -> Void)?
+    /// The collection generation observed with the pasteboard change, before its asynchronous read started.
+    @ObservationIgnored var onCapturedObservation: ((CaptureResult, UInt64?) async -> Void)?
     @ObservationIgnored var onUnavailable: (() -> Void)?
     @ObservationIgnored var onStorageFull: (() async -> Void)?
     @ObservationIgnored private var retryAfter: ContinuousClock.Instant?
 
     /// What the clipboard already holds is never kept: only the copies made after this.
     init(reader: any SnapshotReading, service: CaptureService, preferences: CapturePreferences,
-         sourceApp: @escaping () -> String?, matchesOwnWrite: @escaping (OwnWriteToken) -> Bool) {
+         sourceApp: @escaping () -> String?, matchesOwnWrite: @escaping (OwnWriteToken) -> Bool,
+         collectionGeneration: @escaping () -> UInt64? = { nil }) {
         self.reader = reader; self.service = service; self.preferences = preferences
         self.sourceApp = sourceApp; self.matchesOwnWrite = matchesOwnWrite
+        readCollectionGeneration = collectionGeneration
         observedCount = reader.changeCount; processedCount = observedCount
         observedSource = sourceApp()
         preferences.onChange = { [weak self] in self?.preferencesChanged() }
@@ -95,7 +100,7 @@ final class PasteboardMonitor {
     private func observe(count: Int, source: String?) {
         guard count != observedCount else { return }
         observedCount = count
-        pending = CopyObservation(count: count, source: source)
+        pending = CopyObservation(count: count, source: source, collectionGeneration: readCollectionGeneration())
         if let active, active.count != count { permit?.revoke(); captureTask?.cancel() }
     }
 
@@ -150,6 +155,7 @@ final class PasteboardMonitor {
             })
             if !stopping, state != .watching { state = .watching }
             await onCapture?(result)
+            await onCapturedObservation?(result, observation.collectionGeneration)
         } catch {
             // A stop and a replacement own the final state, including when a provider reports a late error after its
             // permission was revoked.

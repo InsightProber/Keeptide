@@ -67,6 +67,7 @@ struct SearchResult: Equatable, Sendable {
     let sourceApp: String?
     let lastCopiedAt: Date
     let savedAsMemo: Bool
+    let hasExplicitMemoTitle: Bool
     let isFavorite: Bool
     /// The memo's collections, sorted; empty for an unfiled memo and for every history row.
     let collectionIDs: [CollectionID]
@@ -503,7 +504,8 @@ struct SearchService: Sendable {
         // length differences from folding are covered by the 200-character margin.
         let start = "max(1, instr(d.n_body, \(longest)) - 200)"
         let rows = try reader.rows("""
-            SELECT d.id, d.item_id, d.facet, d.version, d.digest, d.saved_as_memo, d.kind, d.source_app,
+            SELECT d.id, d.item_id, d.facet, d.version, d.digest, d.saved_as_memo, d.has_explicit_memo_title,
+                   d.kind, d.source_app,
                    d.last_copied_at, d.title, d.body_partial, d.is_favorite, \(hits.joined(separator: ", ")),
                    \(start), substr(d.body, \(start), 600), length(d.body), d.text_unavailable,
                    \(SQLiteSearchIndex.membershipColumn(document: "d")),
@@ -513,20 +515,20 @@ struct SearchService: Sendable {
         var byID: [Int64: SearchResult] = [:]
         let tiers = Dictionary(keys.map { ($0.id, $0.tier) }, uniquingKeysWith: { first, _ in first })
         for row in rows {
-            guard row.count == 23, case .integer(let id) = row[0], let itemID = row[1].uuid,
+            guard row.count == 24, case .integer(let id) = row[0], let itemID = row[1].uuid,
                   case .text(let facetText) = row[2], let facet = ContentFacet(rawValue: facetText),
                   let version = row[3].uuid, case .blob(let digest) = row[4],
-                  case .integer(let savedAsMemo) = row[5], case .text(let kindText) = row[6],
-                  let kind = ContentKind(rawValue: kindText), case .real(let copiedAt) = row[8],
-                  case .text(let title) = row[9], case .integer(let partial) = row[10],
-                  case .integer(let favorite) = row[11],
-                  case .integer(let windowStart) = row[16], case .text(let window) = row[17],
-                  case .integer(let bodyLength) = row[18], case .integer(let unavailable) = row[19],
-                  case .text(let note) = row[21] else {
+                  case .integer(let savedAsMemo) = row[5], case .integer(let explicitMemoTitle) = row[6],
+                  case .text(let kindText) = row[7], let kind = ContentKind(rawValue: kindText),
+                  case .real(let copiedAt) = row[9], case .text(let title) = row[10],
+                  case .integer(let partial) = row[11], case .integer(let favorite) = row[12],
+                  case .integer(let windowStart) = row[17], case .text(let window) = row[18],
+                  case .integer(let bodyLength) = row[19], case .integer(let unavailable) = row[20],
+                  case .text(let note) = row[22] else {
                 throw SearchIndexError.corrupt
             }
             let fields: [SearchMatchField] = [.title, .body, .url, .note]
-            let matched = Set(zip(fields, row[12...15]).compactMap { field, value in
+            let matched = Set(zip(fields, row[13...16]).compactMap { field, value in
                 value == .integer(1) ? field : nil
             })
             byID[id] = SearchResult(
@@ -537,14 +539,15 @@ struct SearchService: Sendable {
                                       terms: query.terms),
                 matchedFields: matched,
                 relevance: SearchRelevance(rawValue: Int(tiers[id] ?? 4)) ?? .allTermsAnywhere,
-                kind: kind, sourceApp: row[7].text,
+                kind: kind, sourceApp: row[8].text,
                 lastCopiedAt: Date(timeIntervalSinceReferenceDate: copiedAt),
-                savedAsMemo: savedAsMemo != 0, isFavorite: favorite != 0,
-                collectionIDs: try SQLiteSearchIndex.collectionIDs(from: row[20]),
+                savedAsMemo: savedAsMemo != 0, hasExplicitMemoTitle: explicitMemoTitle != 0,
+                isFavorite: favorite != 0,
+                collectionIDs: try SQLiteSearchIndex.collectionIDs(from: row[21]),
                 isPartiallyIndexed: partial != 0,
                 isTextUnavailable: unavailable != 0,
                 note: note,
-                lastUsedAt: row[22].number.map(Date.init(timeIntervalSinceReferenceDate:))
+                lastUsedAt: row[23].number.map(Date.init(timeIntervalSinceReferenceDate:))
             )
         }
         return keys.compactMap { byID[$0.id] }

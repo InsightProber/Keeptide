@@ -340,6 +340,13 @@ private extension ArchiveVerifier {
         guard hasLocalReference == (entry.availability == .requiresFileRelocation) else {
             throw ArchiveVerificationError.malformedArchive
         }
+        if let syntax = entry.templateSyntaxVersion {
+            guard syntax == PromptTemplate.syntaxVersion,
+                  entry.facet == .memo,
+                  entry.origin.kind == .ownedPlainText else {
+                throw ArchiveVerificationError.malformedArchive
+            }
+        }
     }
 
     static func validateContentDigest(_ entry: ArchiveEntry) throws {
@@ -665,9 +672,13 @@ private enum StrictJSON {
         "ordinal", "itemID", "facet", "facetLabel", "contentVersion", "contentDigestSHA256",
         "origin", "contentKind", "contentKindLabel", "availability", "availabilityLabel", "title", "representations",
     ]
-    /// Schema 1 gives an entry at most one `collection`; schema 2 lists `collections`.
+    /// Schema 1 gives an entry at most one `collection`; schema 2 and 3 list `collections`.
     static func entryOptionalKeys(schemaVersion: Int) -> Set<String> {
-        ["note", "sourceApplicationIdentifier", schemaVersion == 1 ? "collection" : "collections"]
+        var keys: Set<String> = [
+            "note", "sourceApplicationIdentifier", schemaVersion == 1 ? "collection" : "collections",
+        ]
+        if schemaVersion == 3 { keys.insert("templateSyntaxVersion") }
+        return keys
     }
     static let representationRequiredKeys: Set<String> = [
         "id", "itemIndex", "representationIndex", "typeIdentifier", "storage", "byteCount",

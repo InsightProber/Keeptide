@@ -42,6 +42,9 @@ struct LibraryItemDetails: Equatable, Sendable {
 
 @MainActor @Observable
 final class MemoEditorSession {
+    private struct BodyAtRevision {
+        let value: String?
+    }
     let draftID: UUID
     let sessionID: UUID
     private(set) var itemID: ItemID
@@ -60,6 +63,7 @@ final class MemoEditorSession {
     private(set) var revision: UInt64
     private(set) var richSourceWarning: Bool
     private(set) var details: LibraryItemDetails?
+    private(set) var bodyWasEdited: Bool
 
     @ObservationIgnored private(set) var conflictItemID: ItemID
     @ObservationIgnored private(set) var storeIdentity: StoreIdentity
@@ -69,6 +73,8 @@ final class MemoEditorSession {
     private(set) var collectionIDs: [CollectionID]
     @ObservationIgnored private var onChange: (() -> Void)?
     @ObservationIgnored private var lastAppliedReceiptRevision: UInt64?
+    @ObservationIgnored private var committedBody: String?
+    @ObservationIgnored private var bodyByRevision: [UInt64: BodyAtRevision]
 
     init(
         draftID: UUID = UUID(),
@@ -108,6 +114,9 @@ final class MemoEditorSession {
         noteIsComposing = false
         self.revision = revision
         self.richSourceWarning = richSourceWarning
+        committedBody = body
+        bodyWasEdited = false
+        bodyByRevision = [revision: BodyAtRevision(value: body)]
         self.conflictItemID = conflictItemID
         self.storeIdentity = storeIdentity
         self.baseMemoFingerprint = baseMemoFingerprint
@@ -127,6 +136,7 @@ final class MemoEditorSession {
     func setBody(_ value: String, isComposing: Bool) {
         guard !isReadOnly, body != value || bodyIsComposing != isComposing else { return }
         body = value
+        bodyWasEdited = value != committedBody
         bodyIsComposing = isComposing
         didEdit()
     }
@@ -164,6 +174,11 @@ final class MemoEditorSession {
         ref = receipt.ref
         itemID = receipt.ref.itemID
         baseMemoFingerprint = receipt.memoFingerprint
+        if let savedBody = bodyByRevision[savedRevision] {
+            committedBody = savedBody.value
+            bodyWasEdited = body != savedBody.value
+        }
+        bodyByRevision = bodyByRevision.filter { $0.key > savedRevision }
         lastAppliedReceiptRevision = savedRevision
         if savedRevision == revision {
             status = .saved
@@ -185,6 +200,7 @@ final class MemoEditorSession {
             return
         }
         revision += 1
+        bodyByRevision[revision] = BodyAtRevision(value: body)
         isComposing = titleIsComposing || bodyIsComposing || noteIsComposing
         status = .saving
         failureMessage = nil

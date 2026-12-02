@@ -106,11 +106,14 @@ final class PanelController: NSWindowController, NSWindowDelegate {
     /// Show in Library: the selected clip's exact content identity, and whether the library shows the snippet it was
     /// saved as rather than the clip, as it does for a snippet's card and a clip saved as one.
     var onOpenInLibrary: ((ContentRef, Bool) -> Void)?
+    var onOpenInLibraryForNaming: ((ContentRef, Bool) -> Void)?
     /// New Snippet: the collection the panel lists, where the new snippet goes; nil for Unfiled.
     var onNewSnippet: ((CollectionID?) -> Void)?
     /// The actions menu's Enable Direct Paste…, once the panel has closed. The app explains it and asks for access,
     /// which takes Keeptide to the front: the panel never does that itself.
     var onEnableDirectPaste: (() -> Void)?
+    var onShowPasteQueue: (() -> Void)?
+    var onShowPromptTemplate: ((TemplateUseCoordinator) -> Void)?
     /// Why new copies are not kept, which the toolbar says after the filters, or nil while they are. The app reads it
     /// from the capture session. `update()` reads it, so the panel follows the session as it changes, and VoiceOver
     /// hears it as it appears or changes while the panel is open.
@@ -894,6 +897,9 @@ final class PanelController: NSWindowController, NSWindowDelegate {
         let delivery = state.preferredDelivery
         Task {
             if delivery == .paste, !heldReturnKeys.isEmpty, await returnKeysComeUp() == nil { return }
+            if await state.beginTemplateUse(on: target, delivery: delivery, present: { [weak self] coordinator in
+                self?.onShowPromptTemplate?(coordinator)
+            }) { return }
             await state.act(on: target, mode: mode, delivery: delivery)
             if guessesReturn, isSessionOpen { forgetGuessedReturn() }
         }
@@ -1173,6 +1179,14 @@ final class PanelController: NSWindowController, NSWindowDelegate {
             case .copyOnly: copyOnly()
             case .togglePreview: togglePreview()
             case .saveSnippet: saveSelectedClipAsSnippet()
+            case .nameSnippet: nameSelectedSnippet()
+            case .addToPasteQueue:
+                if let target = state.copyTarget {
+                    Task { [weak self] in
+                        await self?.state.enqueueSelection(target)
+                        self?.onShowPasteQueue?()
+                    }
+                }
             case .saveToCollection(let collection): saveSelected(into: collection)
             case .undoSave: undoSave()
             case .toggleFavorite: toggleFavoriteOfSelected()
@@ -1318,6 +1332,22 @@ final class PanelController: NSWindowController, NSWindowDelegate {
         Task {
             await state.saveSelection(target)
             announceSaveMessage()
+        }
+    }
+
+    private func nameSelectedSnippet() {
+        guard let target = state.copyTarget else { return }
+        let alreadySaved = state.selection.selectedRow?.facet == .memo
+            || state.selection.selectedRow?.savedAsMemo == true
+        Task { [weak self] in
+            guard let self else { return }
+            if !alreadySaved { await state.saveSelection(target) }
+            guard isSessionOpen else { return }
+            let saved = alreadySaved || state.selection.rows.first { $0.ref == target.ref }?.savedAsMemo == true
+            guard saved else { announceSaveMessage(); return }
+            handOverWhenChoosingReturnIsUp { [weak self] in
+                self?.onOpenInLibraryForNaming?(target.ref, true)
+            }
         }
     }
 

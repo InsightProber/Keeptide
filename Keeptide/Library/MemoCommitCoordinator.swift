@@ -139,6 +139,18 @@ actor MemoCommitCoordinator {
         cancelTimers(draftID)
     }
 
+    /// Removes a recovered draft only after its explicitly reviewed replacement has been saved.
+    func discardRecoveredDraft(_ draftID: UUID) async throws -> Bool {
+        guard let draft = drafts[draftID], inFlightCommits[draftID] == nil,
+              pendingWrites[draftID] == nil else { return false }
+        cancelTimers(draftID)
+        guard try await store.remove(draftID, ifStorageRevision: draft.storageRevision),
+              drafts[draftID]?.generation == draft.generation else { return false }
+        drafts.removeValue(forKey: draftID)
+        failures.removeValue(forKey: draftID)
+        return true
+    }
+
     func restore() async throws -> [RecoverableDraft] {
         register(try await store.loadAll())
     }
@@ -326,6 +338,7 @@ actor MemoCommitCoordinator {
         }
         current.base = receipt.ref
         current.baseMemoFingerprint = receipt.memoFingerprint
+        current.bodyWasEdited = current.body != committedDraft.body
         if receipt.ref.itemID != committedDraft.itemID {
             current.itemID = receipt.ref.itemID
             current.conflictItemID = ItemID()

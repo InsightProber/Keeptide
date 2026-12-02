@@ -3,6 +3,7 @@ import Foundation
 enum MemoKind: String, Codable, Equatable, Sendable {
     case plainText
     case prompt
+    case promptTemplate
     case code
     case markdown
 

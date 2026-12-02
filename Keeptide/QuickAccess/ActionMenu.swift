@@ -2,7 +2,7 @@ import AppKit
 
 enum ActionMenuCommand: Equatable {
     case primary, plainText, copyOnly, togglePreview
-    case saveSnippet, undoSave, toggleFavorite, showInLibrary, newSnippet, enableDirectPaste
+    case saveSnippet, nameSnippet, addToPasteQueue, undoSave, toggleFavorite, showInLibrary, newSnippet, enableDirectPaste
     /// Save to Collection or Add to Collection: the collection chosen. On a snippet's card, choosing one it is in takes
     /// it out.
     case saveToCollection(CollectionID)
@@ -149,6 +149,16 @@ enum ActionMenu {
         // A snippet is in Snippets already: the item stays, disabled.
         save.isEnabled = canAct && !isSnippet
         menu.addItem(save)
+        let namingTitle = isSnippet || row?.savedAsMemo == true ? "Rename Snippet…" : "Save and Name Snippet…"
+        let name = ActionMenuItem(namingTitle, key: "", modifiers: []) { perform(.nameSnippet) }
+        name.isEnabled = canAct
+        menu.addItem(name)
+        let enqueue = ActionMenuItem("Add to Paste Queue", key: "", modifiers: []) {
+            perform(.addToPasteQueue)
+        }
+        enqueue.identifier = NSUserInterfaceItemIdentifier("QuickAccessAddToPasteQueue")
+        enqueue.isEnabled = canAct
+        menu.addItem(enqueue)
         let place = NSMenuItem(title: isSnippet ? "Add to Collection" : "Save to Collection", action: nil,
                                keyEquivalent: "")
         let choices = NSMenu(title: place.title)

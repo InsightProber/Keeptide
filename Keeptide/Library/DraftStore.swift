@@ -27,6 +27,8 @@ struct RecoverableDraft: Codable, Equatable, Sendable {
     var storageRevision: UInt64 = 1
     var revision: UInt64
     var savedAt: Date
+    /// Nil for drafts written before edit intent was recorded.
+    var bodyWasEdited: Bool? = nil
     /// The first collection a new snippet is created in, under the key a draft had when a snippet could be in one;
     /// nil means unfiled. Read and write `collectionIDs`.
     var collectionID: CollectionID? = nil

@@ -852,11 +852,13 @@ private extension StoredRecords {
             memo: item.memoID.flatMap { projection.memos[$0] },
             projection: projection
         )
+        let memoTitle = memo.flatMap { _ in item.memoID.flatMap { projection.memos[$0]?["title"] as? String } }
         guard history != nil || memo != nil else { return nil }
         let manifest = item.captureID.flatMap { manifests[$0] }
         return ItemSummary(
             itemID: item.id,
             title: item.title,
+            memoTitle: memoTitle,
             lastCopiedAt: item.lastCopiedAt,
             history: history,
             memo: memo,

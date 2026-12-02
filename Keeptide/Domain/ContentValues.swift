@@ -291,6 +291,8 @@ struct ResolvedContent: Codable, Equatable, Sendable {
 struct ItemSummary: Codable, Equatable, Sendable {
     var itemID: ItemID
     var title: String
+    /// The saved snippet's authored name, distinct from the capture's title.
+    var memoTitle: String? = nil
     var lastCopiedAt: Date
     var history: ContentRef?
     var memo: ContentRef?
@@ -298,10 +300,12 @@ struct ItemSummary: Codable, Equatable, Sendable {
     var kind: ContentKind
     var sourceApp: String?
 
-    init(itemID: ItemID, title: String, lastCopiedAt: Date, history: ContentRef? = nil, memo: ContentRef? = nil,
+    init(itemID: ItemID, title: String, memoTitle: String? = nil, lastCopiedAt: Date,
+         history: ContentRef? = nil, memo: ContentRef? = nil,
          kind: ContentKind = .other, sourceApp: String? = nil) {
         self.itemID = itemID
         self.title = title
+        self.memoTitle = memoTitle
         self.lastCopiedAt = lastCopiedAt
         self.history = history
         self.memo = memo

@@ -18,6 +18,7 @@ final class SearchProjectionTests: XCTestCase {
             let summary = try XCTUnwrap(recentByItem[input.itemID.rawValue])
             XCTAssertEqual(input.history, summary.history)
             XCTAssertEqual(input.memo?.ref, summary.memo)
+            XCTAssertEqual(input.memo?.title, summary.memoTitle)
         }
         let byItem = Dictionary(uniqueKeysWithValues: inputs.map { ($0.itemID.rawValue, $0) })
         XCTAssertEqual(byItem[fixtures.inherited.rawValue]?.memo?.isInherited, true)

@@ -63,6 +63,95 @@ final class CaptureSessionTests: XCTestCase {
         XCTAssertEqual(changes.count, 2)
     }
 
+    func testQueueRefusesAMemoWhoseKindAndFingerprintChangedWithoutWritingClipboard() async throws {
+        let configuration = try makeIsolatedSession()
+        let session = CaptureSession()
+        await session.initialize(testSessionID: configuration.id)
+        let library = try XCTUnwrap(session.libraryService)
+        let queue = try XCTUnwrap(session.pasteQueue)
+        let coordinator = try XCTUnwrap(session.pasteQueueCoordinator)
+        let board = NSPasteboard(name: .init(configuration.pasteboardName))
+        board.clearContents()
+
+        let ref = try await library.create(MemoDraft(
+            title: "Queued template", body: "Summarize {{material}}", kind: .promptTemplate
+        ))
+        let snapshot = try await library.editingSnapshot(ref)
+        let entry = PasteQueueEntry(
+            storeIdentity: queue.storeIdentity, ref: ref,
+            expectedKind: .text, expectedMemoKind: snapshot.kind,
+            memoFingerprint: snapshot.memoFingerprint, source: .manual
+        )
+        queue.enqueue(entry)
+        _ = try await library.commit(MemoEdit(
+            title: snapshot.title, kind: .plainText, languageHint: snapshot.languageHint,
+            note: snapshot.note, expectedMemoFingerprint: snapshot.memoFingerprint
+        ), base: ref)
+        let changed = try await library.editingSnapshot(ref)
+        XCTAssertEqual(changed.kind, .plainText)
+        XCTAssertNotEqual(changed.memoFingerprint, snapshot.memoFingerprint)
+        let changeCount = board.changeCount
+
+        await coordinator.take(entryID: entry.id, action: .copy, target: nil)
+
+        XCTAssertEqual(board.changeCount, changeCount)
+        XCTAssertNil(board.string(forType: .string))
+        XCTAssertEqual(queue.entries.map(\.id), [entry.id])
+        XCTAssertEqual(queue.phase, .paused(.refused(.stale), entryID: entry.id))
+        await session.shutdown()
+    }
+
+    func testReopeningCaptureSessionMakesOldQueueAndTemplateUseHarmless() async throws {
+        let configuration = try makeIsolatedSession()
+        let session = CaptureSession()
+        await session.initialize(testSessionID: configuration.id)
+        let library = try XCTUnwrap(session.libraryService)
+        let oldQueue = try XCTUnwrap(session.pasteQueue)
+        let oldCoordinator = try XCTUnwrap(session.pasteQueueCoordinator)
+        let oldTemplate = try XCTUnwrap(session.templateUseCoordinator)
+        let board = NSPasteboard(name: .init(configuration.pasteboardName))
+        board.clearContents()
+
+        let ref = try await library.create(MemoDraft(
+            title: "Queued template", body: "Hello {{name}}", kind: .promptTemplate
+        ))
+        let snapshot = try await library.editingSnapshot(ref)
+        let entry = PasteQueueEntry(
+            storeIdentity: oldQueue.storeIdentity, ref: ref,
+            expectedKind: .text, expectedMemoKind: snapshot.kind,
+            memoFingerprint: snapshot.memoFingerprint, source: .manual
+        )
+        oldQueue.enqueue(entry)
+        await oldCoordinator.take(entryID: entry.id, action: .copy, target: nil)
+        try await SearchTestSupport.waitUntil {
+            if case .filling = oldTemplate.phase { return true }
+            return false
+        }
+        oldTemplate.setValue("private value", for: "name")
+
+        await session.shutdown()
+        XCTAssertEqual(oldQueue.phase, .inactive)
+        XCTAssertTrue(oldQueue.entries.isEmpty)
+        XCTAssertEqual(oldTemplate.phase, .idle)
+        let changeCount = board.changeCount
+
+        await session.initialize(testSessionID: configuration.id)
+        let reopenedQueue = try XCTUnwrap(session.pasteQueue)
+        XCTAssertFalse(reopenedQueue === oldQueue)
+        XCTAssertTrue(reopenedQueue.entries.isEmpty)
+
+        // References retained by a closing window or delayed callback cannot revive either old workflow.
+        await oldCoordinator.take(entryID: entry.id, action: .copy, target: nil)
+        oldTemplate.setValue("late value", for: "name")
+        await oldTemplate.submit()
+
+        XCTAssertEqual(board.changeCount, changeCount)
+        XCTAssertNil(board.string(forType: .string))
+        XCTAssertTrue(oldQueue.entries.isEmpty)
+        XCTAssertTrue(reopenedQueue.entries.isEmpty)
+        await session.shutdown()
+    }
+
     func testTextIsRecognizedInAnImageTheSessionKept() async throws {
         let configuration = try makeIsolatedSession()
         let clipboard = SessionClipboard()

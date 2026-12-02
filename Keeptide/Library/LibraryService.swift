@@ -201,6 +201,52 @@ struct LibraryService: Sendable {
         return try editingSnapshot(state)
     }
 
+    /// Reads one explicit prompt template as a consistent memo snapshot. A normal snippet is not a template.
+    func readTemplate(
+        _ ref: ContentRef, expecting identity: StoreIdentity, memoFingerprint: Data? = nil
+    ) async throws -> PromptTemplateSnapshot? {
+        guard ref.facet == .memo else { throw StoreError.staleReference }
+        _ = try await operationIdentity(identity)
+        let read: AtomicTemplateRead
+        do {
+            read = try await controller.perform { context in
+                guard let itemObject = try StoredRecords.object(.item(ref.itemID), in: context) else {
+                    throw StoreError.staleReference
+                }
+                let item = try StoredRecords.itemValue(itemObject)
+                guard item.deletedAt == nil, let memoID = item.memoID,
+                      let memoObject = try StoredRecords.object(.memo(memoID), in: context) else {
+                    throw StoreError.staleReference
+                }
+                let memo = try StoredRecords.memoValue(memoObject, includeBody: true)
+                guard memo.itemID == item.id, memo.deletedAt == nil else { throw StoreError.staleReference }
+                guard memo.displayKind == MemoKind.promptTemplate.rawValue else {
+                    return AtomicTemplateRead.notTemplate
+                }
+                guard memo.bodyMode == .ownedPlainText, let bytes = memo.body,
+                      let version = memo.version, let digest = memo.digest,
+                      digest == ContentDigest.sha256(bytes),
+                      let source = String(data: bytes, encoding: .utf8) else {
+                    throw StoreError.corruptStore
+                }
+                let currentRef = ContentRef(itemID: item.id, facet: .memo, version: version, digest: digest)
+                guard currentRef == ref else { throw StoreError.staleReference }
+                let fingerprint = try StoredRecords.fingerprint(.memo(memo.id), in: context)
+                return AtomicTemplateRead(source: source, fingerprint: fingerprint)
+            }
+        } catch StoreError.notFound {
+            throw StoreError.staleReference
+        }
+        try await validateIdentity(identity)
+        guard let source = read.source, let fingerprint = read.fingerprint else { return nil }
+        if let memoFingerprint, memoFingerprint != fingerprint { throw StoreError.staleReference }
+        let template = try PromptTemplate(source: source)
+        return PromptTemplateSnapshot(
+            ref: ref, storeIdentity: identity, memoFingerprint: fingerprint,
+            source: source, template: template, syntaxVersion: PromptTemplate.syntaxVersion
+        )
+    }
+
     private var writer: WriteCoordinator { WriteCoordinator(controller: controller) }
 
     private func currentHistoryRef(item: ItemValue, repository: ContentRepository) async throws -> ContentRef {
@@ -486,6 +532,12 @@ struct LibraryService: Sendable {
     private func isBlank(_ value: String) -> Bool {
         value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
+}
+
+private struct AtomicTemplateRead: Sendable {
+    static let notTemplate = AtomicTemplateRead(source: nil, fingerprint: nil)
+    let source: String?
+    let fingerprint: Data?
 }
 
 private struct CurrentMemoState: Sendable {

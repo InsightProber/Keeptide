@@ -177,7 +177,7 @@ final class StripFrameContentTests: XCTestCase {
         XCTAssertEqual(recent.body, .placeholder(symbol: "doc.text", title: "Recent"))
     }
 
-    func testMemoTitleShowsOnlyWhenItIsNotTheStartOfTheBody() {
+    func testMemoTitleShowsIndependentlyOfTheBodyOpening() {
         let memo = makeRow(title: "Release checklist", savedAsMemo: true)
 
         // The body does not begin with the title, so the title takes the first line. The body keeps the card size's
@@ -192,11 +192,11 @@ final class StripFrameContentTests: XCTestCase {
         XCTAssertEqual(small.memoTitle, "Release checklist")
         XCTAssertEqual(small.body, .text(AttributedString(longBody), style: StripTextStyle(size: 14, lineHeight: 19)))
 
-        // The body begins with the title: it would only repeat the first line.
+        // An authored name remains explicit even when the body starts with the same words.
         let repeated = StripFrameContent.make(
             row: memo, detail: ClipDetail(excerpt: "Release checklist\n1. Tag the build", characterCount: 34),
             cardSize: .medium)
-        XCTAssertNil(repeated.memoTitle)
+        XCTAssertEqual(repeated.memoTitle, "Release checklist")
         XCTAssertEqual(repeated.body, .text(AttributedString("Release checklist\n1. Tag the build"),
                                             style: StripTextStyle(size: 14, lineHeight: 19)))
 
@@ -211,6 +211,18 @@ final class StripFrameContentTests: XCTestCase {
             detail: ClipDetail(excerpt: "Tag", characterCount: 3), cardSize: .medium)
         XCTAssertNil(untitled.memoTitle)
 
+        // Saved status and memo facet do not prove that the displayed fallback was authored as a snippet name.
+        let anonymousMemo = makeRow(
+            facet: .memo, title: "Capture fallback", savedAsMemo: false, hasExplicitMemoTitle: false)
+        let anonymous = StripFrameContent.make(
+            row: anonymousMemo, detail: ClipDetail(excerpt: "Body", characterCount: 4), cardSize: .medium)
+        XCTAssertNil(anonymous.memoTitle)
+        let detachedHistory = makeRow(
+            title: "Detached history", savedAsMemo: true, hasExplicitMemoTitle: false)
+        let detached = StripFrameContent.make(
+            row: detachedHistory, detail: ClipDetail(excerpt: "Body", characterCount: 4), cardSize: .medium)
+        XCTAssertNil(detached.memoTitle)
+
         // A search snippet can start in the middle of the body, so it is compared as it is shown.
         let searched = StripFrameContent.make(
             row: makeRow(title: "Release checklist", snippet: SearchSnippet(text: "…notarize and ship", highlights: []),
@@ -219,7 +231,7 @@ final class StripFrameContentTests: XCTestCase {
             cardSize: .medium)
         XCTAssertEqual(searched.memoTitle, "Release checklist")
 
-        // A saved link's own title names it, ahead of the page's title; one titled with its address has none.
+        // A saved link's authored title names it ahead of the page title, even when that name is its address.
         let address = "https://developer.apple.com/documentation"
         let link = StripFrameContent.make(
             row: makeRow(kind: .url, title: "Apple docs", savedAsMemo: true),
@@ -231,7 +243,7 @@ final class StripFrameContentTests: XCTestCase {
             row: makeRow(kind: .url, title: address, savedAsMemo: true),
             detail: ClipDetail(excerpt: address, characterCount: 41), cardSize: .medium)
         XCTAssertNil(addressTitled.memoTitle)
-        XCTAssertEqual(addressTitled.body, .link(title: AttributedString("/documentation")))
+        XCTAssertEqual(addressTitled.body, .link(title: AttributedString(address)))
     }
 
     func testALinkUsesItsPageTitleWhenTheClipCarriesOne() {
@@ -556,13 +568,15 @@ private func makeRow(
     kind: ContentKind = .text, facet: ContentFacet = .history, title: String = "Synthetic title",
     snippet: SearchSnippet? = nil, sourceApp: String? = nil, date: Date = Date(timeIntervalSince1970: 1_000),
     savedAsMemo: Bool = false, isPartiallyIndexed: Bool = false, isTextUnavailable: Bool = false,
+    hasExplicitMemoTitle: Bool? = nil,
     collectionID: CollectionID? = nil, collectionIDs: [CollectionID] = [], isFavorite: Bool = false,
     foundInImageText: Bool = false
 ) -> QuickAccessRow {
     QuickAccessRow(
         ref: ContentRef(itemID: ItemID(), facet: facet, version: ContentVersion(), digest: Data(repeating: 3, count: 32)),
         title: title, snippet: snippet, kind: kind, sourceApp: sourceApp, date: date,
-        savedAsMemo: savedAsMemo, isPartiallyIndexed: isPartiallyIndexed, isTextUnavailable: isTextUnavailable,
+        savedAsMemo: savedAsMemo, hasExplicitMemoTitle: hasExplicitMemoTitle ?? savedAsMemo,
+        isPartiallyIndexed: isPartiallyIndexed, isTextUnavailable: isTextUnavailable,
         collectionIDs: (collectionID.map { [$0] } ?? []) + collectionIDs, isFavorite: isFavorite,
         foundInImageText: foundInImageText
     )

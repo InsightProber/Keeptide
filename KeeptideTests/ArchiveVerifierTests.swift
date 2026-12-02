@@ -136,7 +136,7 @@ final class ArchiveVerifierTests: XCTestCase {
     func testSchemaAndPublicLabelsAreStrict() async throws {
         for mutation: (inout ArchiveManifest) -> Void in [
             { $0.schemaVersion = 0 },
-            { $0.schemaVersion = 3 },
+            { $0.schemaVersion = 4 },
             { $0.verifierSchemaVersion = 2 },
             { $0.format = "example.invalid" },
             { $0.source.label = "Local Backup" },
@@ -161,7 +161,7 @@ final class ArchiveVerifierTests: XCTestCase {
         XCTAssertEqual(schemaOne.entry.collection, shell)
         _ = try await ArchiveVerifier().verify(at: schemaOne.root)
 
-        let several = try makePortableFixture()
+        let several = try makePortableFixture(schemaVersion: 2)
         several.entry.collections = [shell, prompts]
         try several.rewriteEntriesAndManifest()
         _ = try await ArchiveVerifier().verify(at: several.root)
@@ -182,6 +182,36 @@ final class ArchiveVerifierTests: XCTestCase {
         schemaOneWithList.entry.collections = [shell]
         try schemaOneWithList.rewriteEntriesAndManifest()
         await assertVerificationFails(schemaOneWithList.root)
+    }
+
+    func testSchemaThreeTemplateMarkerRequiresVersionOneOwnedPlainTextMemo() async throws {
+        let valid = try makePortableFixture()
+        valid.entry.facet = .memo
+        valid.entry.facetLabel = ArchiveFacetKind.memo.publicLabel
+        valid.entry.origin = ArchiveContentOrigin(
+            kind: .ownedPlainText, captureManifestVersion: nil, captureItemCount: nil
+        )
+        valid.entry.templateSyntaxVersion = 1
+        try valid.rewriteEntriesAndManifest()
+        _ = try await ArchiveVerifier().verify(at: valid.root)
+
+        for mutate: (inout ArchiveEntry) -> Void in [
+            { $0.templateSyntaxVersion = 2 },
+            { $0.facet = .clipboardHistory; $0.facetLabel = ArchiveFacetKind.clipboardHistory.publicLabel },
+            { $0.origin = ArchiveContentOrigin(kind: .ownedMarkdown,
+                                               captureManifestVersion: nil, captureItemCount: nil) },
+        ] {
+            let fixture = try makePortableFixture()
+            fixture.entry.facet = .memo
+            fixture.entry.facetLabel = ArchiveFacetKind.memo.publicLabel
+            fixture.entry.origin = ArchiveContentOrigin(
+                kind: .ownedPlainText, captureManifestVersion: nil, captureItemCount: nil
+            )
+            fixture.entry.templateSyntaxVersion = 1
+            mutate(&fixture.entry)
+            try fixture.rewriteEntriesAndManifest()
+            await assertVerificationFails(fixture.root)
+        }
     }
 
     func testMalformedJSONIsReportedAsMalformedArchive() async throws {
@@ -520,6 +550,7 @@ private extension ArchiveVerifierTests {
             title: "Command",
             note: nil,
             sourceApplicationIdentifier: "com.example.Terminal",
+            templateSyntaxVersion: nil,
             representations: [
                 ArchiveRepresentation(
                     id: UUID(uuidString: "44444444-4444-4444-4444-444444444444")!,

@@ -68,6 +68,8 @@ struct SearchDocument: Equatable, Sendable {
     let merged: Bool
     /// A history row whose item also has a memo; an inherited memo lends it its title and note.
     let savedAsMemo: Bool
+    /// The projected title came from a nonblank memo title instead of the item's fallback title.
+    let hasExplicitMemoTitle: Bool
     let kind: ContentKind
     let sourceApp: String?
     /// Sorted; a history row is never in a collection.
@@ -87,8 +89,8 @@ struct SearchDocument: Equatable, Sendable {
 }
 
 enum SearchDocumentBuilder {
-    /// 3: an image's body ends with the text recognized in it.
-    static let extractorVersion = 3
+    /// 4: whitespace-only snippet titles use the original item's title.
+    static let extractorVersion = 4
     static let bodyByteLimit = 1_048_576
 
     static func documents(for input: SearchProjectionInput) -> [SearchDocument] {
@@ -103,6 +105,7 @@ enum SearchDocumentBuilder {
                 ref: history, input: input, captureID: input.captureID, memoID: memo?.memoID,
                 merged: false, savedAsMemo: input.memo != nil, kind: captureKind, collectionIDs: [],
                 isFavorite: false,
+                hasExplicitMemoTitle: memo.map(hasExplicitTitle) ?? false,
                 title: memo.map { title(of: $0, input: input) } ?? input.title,
                 // A clip and the snippet that inherits it are the same image: each takes the text recognized in
                 // either, its own first, as the clip stands for both in All.
@@ -117,6 +120,7 @@ enum SearchDocumentBuilder {
                 memoID: memo.memoID, merged: merged, savedAsMemo: false,
                 kind: memo.isInherited ? captureKind : .text, collectionIDs: input.collectionIDs,
                 isFavorite: input.isFavorite,
+                hasExplicitMemoTitle: hasExplicitTitle(memo),
                 title: title(of: memo, input: input),
                 text: memo.isInherited
                     ? (captureKind == .image
@@ -138,10 +142,11 @@ enum SearchDocumentBuilder {
     private static func document(
         ref: ContentRef, input: SearchProjectionInput, captureID: UUID?, memoID: UUID?,
         merged: Bool, savedAsMemo: Bool, kind: ContentKind, collectionIDs: [CollectionID], isFavorite: Bool,
-        title: String, text: ExtractedText, note: String
+        hasExplicitMemoTitle: Bool, title: String, text: ExtractedText, note: String
     ) -> SearchDocument {
         SearchDocument(
             ref: ref, captureID: captureID, memoID: memoID, merged: merged, savedAsMemo: savedAsMemo,
+            hasExplicitMemoTitle: hasExplicitMemoTitle,
             kind: kind, sourceApp: input.sourceApp, collectionIDs: collectionIDs, isFavorite: isFavorite,
             lastCopiedAt: input.lastCopiedAt, title: title, body: text.body, url: text.url, note: note,
             bodyPartial: text.partial, textUnavailable: text.unavailable,
@@ -153,7 +158,11 @@ enum SearchDocumentBuilder {
     }
 
     private static func title(of memo: MemoProjection, input: SearchProjectionInput) -> String {
-        memo.title.isEmpty ? input.title : memo.title
+        memo.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? input.title : memo.title
+    }
+
+    private static func hasExplicitTitle(_ memo: MemoProjection) -> Bool {
+        !memo.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     private static func captureText(_ representations: [TextRepresentation]) -> ExtractedText {

@@ -43,6 +43,8 @@ final class ExportTests: XCTestCase {
 
         let sharedEntries = archive.entries.filter { $0.itemID == library.sharedItem.id.rawValue }
         XCTAssertEqual(sharedEntries.count, 2)
+        XCTAssertEqual(sharedEntries.first { $0.facet == .memo }?.title, "Inherited snippet title")
+        XCTAssertEqual(sharedEntries.first { $0.facet == .clipboardHistory }?.title, library.sharedItem.title)
         XCTAssertEqual(sharedEntries[0].representations.first?.payloadPath,
                        sharedEntries[1].representations.first?.payloadPath)
 
@@ -125,11 +127,42 @@ final class ExportTests: XCTestCase {
         )
 
         let archive = try readArchive(at: result.destination)
-        XCTAssertEqual(archive.manifest.schemaVersion, 2)
+        XCTAssertEqual(archive.manifest.schemaVersion, 3)
         let entry = try XCTUnwrap(archive.entries.first)
         XCTAssertNil(entry.collection)
         XCTAssertEqual(entry.collections?.map(\.id), CollectionID.sorted([prompts.id, shell.id]).map(\.rawValue))
         XCTAssertEqual(Set(entry.collections?.map(\.name) ?? []), ["Prompts", "Shell"])
+    }
+
+    func testPromptTemplateExportCarriesSyntaxMarkerAndOnlyTheSourceText() async throws {
+        let fixture = try makeStoreAndDestination()
+        let body = "请用{{语言}}总结{{材料}}"
+        let data = Data(body.utf8)
+        let memo = MemoValue(
+            itemID: ItemID(), bodyMode: .ownedPlainText, body: data,
+            version: ContentVersion(), digest: ContentDigest.sha256(data),
+            displayKind: MemoKind.promptTemplate.rawValue
+        )
+        let item = ItemValue(id: memo.itemID, title: "Template", memoID: memo.id)
+        _ = try await WriteCoordinator(controller: fixture.controller).commit(StoreTransaction(
+            identity: try await fixture.controller.identity(),
+            mutations: [.insert(.memo(memo)), .insert(.item(item))]
+        ))
+        let ref = ContentRef(
+            itemID: item.id, facet: .memo,
+            version: try XCTUnwrap(memo.version), digest: try XCTUnwrap(memo.digest)
+        )
+
+        let result = try await ExportService(controller: fixture.controller).export(
+            ExportRequest(scope: .selected([ref]), destinationParent: fixture.destinationParent)
+        )
+        let archive = try readArchive(at: result.destination)
+        let entry = try XCTUnwrap(archive.entries.first)
+
+        XCTAssertEqual(entry.templateSyntaxVersion, 1)
+        let payload = try XCTUnwrap(entry.representations.first?.payloadPath)
+        XCTAssertEqual(try String(contentsOf: result.destination.appendingPathComponent(payload), encoding: .utf8), body)
+        XCTAssertFalse(try archiveContains(result.destination, bytes: Data("中文".utf8)))
     }
 
     func testCancellationAndIdentityChangeLeaveNoPublishedOrStagedArchiveAndReleaseLease() async throws {
@@ -518,7 +551,8 @@ private extension ExportTests {
             [("public.utf8-plain-text", Data("shared history and memo".utf8))],
         ])
         var sharedItem = ContentStoreFixtures.item(sharedCapture)
-        let inheritedMemo = MemoValue(itemID: sharedItem.id, bodyMode: .inheritedCapture)
+        var inheritedMemo = MemoValue(itemID: sharedItem.id, bodyMode: .inheritedCapture)
+        inheritedMemo.title = "Inherited snippet title"
         sharedItem.memoID = inheritedMemo.id
 
         let markdownBody = Data("# Saved prompt\ncp /Users/alice/input /tmp/output\n".utf8)

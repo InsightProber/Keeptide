@@ -186,6 +186,7 @@ struct RecoveredDraftSummary: Identifiable, Equatable, Sendable {
     let title: String
     let bodyPreview: String?
     let savedAt: Date
+    let requiresReview: Bool
 }
 
 enum LibraryWorkspaceError: Error, Equatable {
@@ -230,6 +231,8 @@ final class LibraryWorkspace {
     private(set) var unavailableItemID: ItemID?
     private(set) var editor: MemoEditorSession?
     private(set) var recoveredDrafts: [RecoveredDraftSummary] = []
+    /// A legacy draft whose baseline moved is shown read-only until the person explicitly saves a separate copy.
+    private(set) var recoveryReviewDraftID: UUID?
     private(set) var isLoading = false
     private(set) var message: String?
     /// True while collections move to where this version keeps them, after an upgrade
@@ -293,6 +296,7 @@ final class LibraryWorkspace {
         storeIdentity: StoreIdentity,
         coordinator: MemoCommitCoordinator,
         recovered: [RecoverableDraft],
+        reviewDraftIDs: Set<UUID>,
         recoveryFailedIDs: [UUID]
     ) {
         self.controller = controller
@@ -307,7 +311,9 @@ final class LibraryWorkspace {
         self.storeIdentity = storeIdentity
         self.coordinator = coordinator
         recoveredByID = Dictionary(uniqueKeysWithValues: recovered.map { ($0.draftID, $0) })
-        recoveredDrafts = recovered.map(Self.recoveredSummary).sorted { $0.savedAt > $1.savedAt }
+        recoveredDrafts = recovered.map {
+            Self.recoveredSummary($0, requiresReview: reviewDraftIDs.contains($0.draftID))
+        }.sorted { $0.savedAt > $1.savedAt }
         if !recoveryFailedIDs.isEmpty {
             recoveryNotice = "Some drafts could not be recovered. Their files were kept for repair."
         }
@@ -331,6 +337,12 @@ final class LibraryWorkspace {
             commit: { try await service.submitDraft($0) }
         )
         let recovery = try await coordinator.restoreBestEffort()
+        var reviewDraftIDs = Set<UUID>()
+        for draft in recovery.drafts {
+            if await Self.requiresRecoveryReview(draft, service: service) {
+                reviewDraftIDs.insert(draft.draftID)
+            }
+        }
         let workspace = LibraryWorkspace(
             controller: controller,
             searchService: searchService,
@@ -339,6 +351,7 @@ final class LibraryWorkspace {
             storeIdentity: identity,
             coordinator: coordinator,
             recovered: recovery.drafts,
+            reviewDraftIDs: reviewDraftIDs,
             recoveryFailedIDs: recovery.failedIDs
         )
         workspace.eventTask = Task { [weak workspace] in
@@ -1208,6 +1221,22 @@ final class LibraryWorkspace {
             message = "This recovered draft cannot be edited safely."
             return
         }
+        if recoveredDrafts.first(where: { $0.id == draftID })?.requiresReview == true {
+            let session = MemoEditorSession(
+                draftID: draft.draftID, sessionID: draft.sessionID, itemID: draft.conflictItemID,
+                ref: nil, isReadOnly: true, title: draft.title, body: draft.body,
+                note: draft.note, kind: draft.kind, status: .saved,
+                isComposing: false, revision: draft.revision,
+                conflictItemID: draft.conflictItemID, storeIdentity: draft.storeIdentity,
+                baseMemoFingerprint: nil, languageHint: draft.languageHint,
+                collectionIDs: draft.collectionIDs
+            )
+            editor = session
+            recoveryReviewDraftID = draftID
+            selectedEntryID = nil
+            message = "Review this recovered draft, then save it as a separate copy."
+            return
+        }
         let session = MemoEditorSession(
             draftID: draft.draftID, sessionID: draft.sessionID, itemID: draft.itemID,
             ref: draft.base, isReadOnly: false, title: draft.title, body: draft.body,
@@ -1220,6 +1249,30 @@ final class LibraryWorkspace {
         install(session)
         editorDidChange(session)
         selectedEntryID = draft.itemID
+    }
+
+    /// Saves a reviewed legacy draft without changing the memo that replaced its baseline.
+    func saveRecoveredCopy() async -> ContentRef? {
+        guard let draftID = recoveryReviewDraftID, let draft = recoveredByID[draftID],
+              let body = draft.body else { return nil }
+        do {
+            let ref = try await libraryService.create(MemoDraft(
+                itemID: draft.conflictItemID, title: draft.title, body: body, kind: draft.kind,
+                languageHint: draft.languageHint, note: draft.note, collectionIDs: draft.collectionIDs
+            ), expecting: draft.storeIdentity)
+            guard try await coordinator.discardRecoveredDraft(draftID) else {
+                message = "The recovered copy was saved, but its recovery file could not be removed."
+                return ref
+            }
+            removeRecovered(draftID)
+            recoveryReviewDraftID = nil
+            message = "Recovered copy saved."
+            await open(ref)
+            return ref
+        } catch {
+            message = "The recovered copy could not be saved. The recovery file was kept."
+            return nil
+        }
     }
 
     func prepareToClose() async -> Bool {
@@ -1270,6 +1323,7 @@ final class LibraryWorkspace {
     }
 
     private func install(_ session: MemoEditorSession, preservingUndo: Bool = false) {
+        recoveryReviewDraftID = nil
         if !preservingUndo {
             undoSave = nil
             canUndoNewSave = false
@@ -1293,7 +1347,8 @@ final class LibraryWorkspace {
             base: session.ref, baseMemoFingerprint: session.baseMemoFingerprint,
             title: session.title, body: session.body, kind: session.kind,
             languageHint: session.languageHint, note: session.note,
-            isComposing: session.isComposing, revision: session.revision, savedAt: Date()
+            isComposing: session.isComposing, revision: session.revision, savedAt: Date(),
+            bodyWasEdited: session.bodyWasEdited
         )
         draft.collectionIDs = session.collectionIDs
         return draft
@@ -1422,8 +1477,9 @@ final class LibraryWorkspace {
         let all = recent.compactMap { summary -> LibraryEntry? in
             let ref = scope == .recentClips ? summary.history : summary.memo
             guard let ref else { return nil }
+            let title = scope == .allSnippets ? Self.memoTitle(summary) : summary.title
             return LibraryEntry(
-                id: summary.itemID, ref: ref, title: summary.title, snippet: nil,
+                id: summary.itemID, ref: ref, title: title, snippet: nil,
                 lastCopiedAt: summary.lastCopiedAt, kind: summary.kind, isMemo: summary.memo != nil,
                 sourceApp: summary.sourceApp
             )
@@ -1502,10 +1558,29 @@ final class LibraryWorkspace {
         )
     }
 
-    nonisolated private static func recoveredSummary(_ draft: RecoverableDraft) -> RecoveredDraftSummary {
+    nonisolated private static func memoTitle(_ summary: ItemSummary) -> String {
+        guard let title = summary.memoTitle,
+              !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return summary.title }
+        return title
+    }
+
+    nonisolated private static func recoveredSummary(
+        _ draft: RecoverableDraft, requiresReview: Bool
+    ) -> RecoveredDraftSummary {
         RecoveredDraftSummary(
             id: draft.draftID, title: draft.title,
-            bodyPreview: draft.body.map { String($0.prefix(160)) }, savedAt: draft.savedAt
+            bodyPreview: draft.body.map { String($0.prefix(160)) }, savedAt: draft.savedAt,
+            requiresReview: requiresReview
         )
+    }
+
+    nonisolated private static func requiresRecoveryReview(
+        _ draft: RecoverableDraft, service: LibraryService
+    ) async -> Bool {
+        guard draft.bodyWasEdited == nil, let base = draft.base, let fingerprint = draft.baseMemoFingerprint else {
+            return false
+        }
+        guard let current = try? await service.editingSnapshot(base) else { return true }
+        return current.memoFingerprint != fingerprint
     }
 }

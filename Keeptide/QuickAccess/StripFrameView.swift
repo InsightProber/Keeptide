@@ -210,7 +210,7 @@ struct StripFrameContent: Equatable {
             content.showSnippet(of: row, cardSize: cardSize)
         }
         // A memo whose text is gone keeps its own title, above the notice that stands in for the text.
-        if row.isTextUnavailable, row.savedAsMemo, !row.title.isEmpty { content.memoTitle = row.title }
+        if row.isTextUnavailable, row.hasExplicitMemoTitle { content.memoTitle = row.title }
         return content
     }
 
@@ -297,9 +297,10 @@ struct StripFrameContent: Equatable {
         body = .text(text, style: StripTypography.bodyStyle(cardSize: cardSize))
     }
 
-    /// A memo's title earns a line of its own only when the body does not begin with it.
+    /// A memo's name earns a line of its own even when it repeats the body's opening words.
     private static func memoTitle(of row: QuickAccessRow, over body: String) -> String? {
-        row.savedAsMemo && !row.title.isEmpty && !body.hasPrefix(row.title) ? row.title : nil
+        _ = body
+        return row.hasExplicitMemoTitle ? row.title : nil
     }
 
     /// `text` with the words a search found set in bold: the ones its snippet marks, wherever they appear in `text`,

@@ -64,6 +64,7 @@ struct LibraryView: View {
     @State private var resultColumn: LibraryResultColumn
     /// What the rows say of what was made of their items.
     @State private var resultMarks: LibraryResultMarks
+    @State private var templateUse: TemplateUseCoordinator?
 
     /// `preferences` are quick access's, which Settings edits: recognized text is laid out as they say.
     init(session: CaptureSession, commands: LibraryWindowCommands = LibraryWindowCommands(),
@@ -150,6 +151,19 @@ struct LibraryView: View {
                 case .edit(let snapshot):
                     return await workspace.editCollection(snapshot, name: name, color: color)
                 }
+            }
+        }
+        .sheet(isPresented: Binding(
+            get: { templateUse != nil },
+            set: {
+                if !$0 {
+                    templateUse?.cancel()
+                    templateUse = nil
+                }
+            }
+        )) {
+            if let templateUse {
+                PromptTemplateForm(coordinator: templateUse)
             }
         }
         .confirmationDialog(
@@ -643,6 +657,8 @@ struct LibraryView: View {
                 fileAccessStore: session.fileAccessStore,
                 fileAccessIdentity: session.fileAccessIdentity,
                 applicationNames: applicationNames,
+                titleFocusRequest: commands.openRequest?.focusTitle == true
+                    ? commands.openRequest?.generation ?? 0 : 0,
                 bodyFocusRequest: focusRequest,
                 shouldFocusBody: {
                     bodyFocus.isCurrent(
@@ -809,6 +825,14 @@ struct LibraryView: View {
     @ToolbarContentBuilder
     private func itemToolbar(_ state: LibrarySelectionState) -> some ToolbarContent {
         ToolbarItemGroup {
+            if session.libraryWorkspace?.editor?.kind == .promptTemplate,
+               let ref = session.libraryWorkspace?.editor?.ref {
+                Button { fillTemplate(ref) } label: {
+                    Label("Fill and Copy…", systemImage: "text.badge.plus")
+                }
+                .help("Fill and Copy Prompt Template…")
+                .accessibilityIdentifier("FillPromptTemplate")
+            }
             Button { copySelection() } label: {
                 Label("Copy", systemImage: "doc.on.doc")
             }
@@ -1575,9 +1599,17 @@ struct LibraryView: View {
             Task { _ = await workspace.copy(ref) }
         }
         .disabled(!state.canCopy)
+        if entries.count == 1, workspace.editor?.kind == .promptTemplate,
+           let ref = refs.first {
+            Button("Fill and Copy…") { fillTemplate(ref) }
+                .disabled(workspace.editor?.ref?.itemID != ref.itemID)
+        }
         if state.savesIntoCollection {
             Button("Save as Snippet") { Task { await workspace.saveAsSnippets(refs) } }
                 .disabled(!state.canSave)
+        }
+        if entries.count == 1, let entry = entries.first, entry.ref.facet == .memo {
+            Button("Rename Snippet…") { commands.requestTitleFocus(for: entry.ref) }
         }
         Menu(state.collectionTitle) {
             ForEach(CollectionMenu.make(collections: workspace.collections.map(\.value),
@@ -1635,6 +1667,30 @@ struct LibraryView: View {
             moveToRecentlyDeleted(entries, workspace: workspace)
         }
         .disabled(!state.canDelete)
+    }
+
+    private func fillTemplate(_ ref: ContentRef) {
+        guard let library = session.libraryService, let paste = session.pasteService else { return }
+        Task { @MainActor in
+            do {
+                let committedRef = try await session.libraryWorkspace?.focusLost()
+                if let committedRef, committedRef.itemID != ref.itemID { throw StoreError.staleReference }
+                let stableRef = committedRef ?? ref
+                let identity = try await library.controller.identity()
+                let coordinator = TemplateUseCoordinator(library: library, paste: paste)
+                templateUse = coordinator
+                await coordinator.begin(
+                    ref: stableRef, expecting: identity,
+                    session: paste.beginSession(target: nil), delivery: .copy,
+                    completion: { _ in
+                        if templateUse === coordinator { templateUse = nil }
+                    }
+                )
+                if case .finished = coordinator.phase { templateUse = nil }
+            } catch {
+                commands.announce("This prompt template could not be opened.")
+            }
+        }
     }
 
     private func moveToRecentlyDeleted(_ entries: [LibraryEntry], workspace: LibraryWorkspace) {
@@ -1873,6 +1929,7 @@ private struct MemoEditorView: View {
     let fileAccessStore: FileAccessStore?
     let fileAccessIdentity: StoreIdentity?
     let applicationNames: ApplicationNames
+    let titleFocusRequest: Int
     let bodyFocusRequest: Int
     let shouldFocusBody: @MainActor () -> Bool
     let onBodyFocusAccepted: @MainActor (UUID, UUID, Int) -> Void
@@ -1881,11 +1938,28 @@ private struct MemoEditorView: View {
     /// Show Snippet and Show in Recent Clips.
     let onShow: (ContentRef) -> Void
     @State private var markdownMode = MarkdownReadingMode.source
+    @State private var showsFieldInsertion = false
+    @State private var fieldName = ""
 
     var body: some View {
         VStack(spacing: 0) {
             header
             Divider()
+            if workspace.recoveryReviewDraftID == editor.draftID {
+                HStack(spacing: 12) {
+                    Label("The original snippet changed. Review this draft before saving a separate copy.",
+                          systemImage: "exclamationmark.triangle")
+                    Spacer()
+                    Button("Save Recovered Copy") {
+                        Task { _ = await workspace.saveRecoveredCopy() }
+                    }
+                    .keyboardShortcut(.defaultAction)
+                    .accessibilityIdentifier("SaveRecoveredCopy")
+                }
+                .padding(12)
+                .background(.regularMaterial)
+                Divider()
+            }
             if let integrity = editor.details?.integrity, integrity != .complete {
                 LibraryItemText.unavailableContent(integrity)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -1914,6 +1988,32 @@ private struct MemoEditorView: View {
                 // The editor keeps its place as a translation opens beside it.
                 LibraryResultSplit(showsColumn: resultColumn.ref == editor.ref
                                     && resultColumn.showing == .translation) {
+                    VStack(spacing: 0) {
+                        if editor.kind == .promptTemplate, canEditSource {
+                            HStack {
+                                Button("Insert Field…") { showsFieldInsertion = true }
+                                    .disabled(editor.isComposing)
+                                    .popover(isPresented: $showsFieldInsertion) {
+                                        VStack(alignment: .leading, spacing: 12) {
+                                            Text("Field name").font(.headline)
+                                            TextField("For example, audience", text: $fieldName)
+                                                .frame(width: 260)
+                                            HStack {
+                                                Button("Cancel", role: .cancel) { showsFieldInsertion = false }
+                                                Spacer()
+                                                Button("Insert") { insertTemplateField() }
+                                                    .keyboardShortcut(.defaultAction)
+                                                    .disabled(!isValidTemplateFieldName)
+                                            }
+                                        }
+                                        .padding(16)
+                                    }
+                                Spacer()
+                            }
+                            .padding(.horizontal, 18)
+                            .padding(.vertical, 8)
+                            Divider()
+                        }
                     ZStack {
                         EditorBridge(
                             documentID: editor.draftID,
@@ -1943,6 +2043,7 @@ private struct MemoEditorView: View {
                                 .background(Color(nsColor: .textBackgroundColor))
                         }
                     }
+                    }
                 } column: {
                     LibraryResultColumnView(resultColumn: resultColumn, returnFocusToList: returnFocusToList,
                                             openLanguageMenu: openLanguageMenu)
@@ -1962,6 +2063,20 @@ private struct MemoEditorView: View {
         }
     }
 
+    private var isValidTemplateFieldName: Bool {
+        (try? PromptTemplate(source: "{{\(fieldName)}}"))?.fields.count == 1
+    }
+
+    private func insertTemplateField() {
+        guard isValidTemplateFieldName else { return }
+        NotificationCenter.default.post(
+            name: .insertPromptTemplateField, object: nil,
+            userInfo: ["documentID": editor.draftID, "name": fieldName]
+        )
+        fieldName = ""
+        showsFieldInsertion = false
+    }
+
     /// The title, and one line about the item under it. Actions are in the toolbar and the menus, not here.
     private var header: some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -1970,6 +2085,7 @@ private struct MemoEditorView: View {
                 placeholder: editor.ref?.facet == .history ? "Clipboard Item" : "Untitled Snippet",
                 isEditable: !editor.isReadOnly,
                 font: .systemFont(ofSize: NSFont.preferredFont(forTextStyle: .title2).pointSize, weight: .semibold),
+                focusRequest: titleFocusRequest,
                 onChange: editor.setTitle
             )
             .frame(height: 30)
@@ -2166,6 +2282,7 @@ private struct LibraryInspector: View {
             Picker("Type", selection: Binding(get: { editor.kind }, set: { editor.setKind($0) })) {
                 Text("Text").tag(MemoKind.plainText)
                 Text("Prompt").tag(MemoKind.prompt)
+                Text("Prompt Template").tag(MemoKind.promptTemplate)
                 Text("Code").tag(MemoKind.code)
                 Text("Markdown").tag(MemoKind.markdown)
             }
@@ -2311,6 +2428,7 @@ enum LibraryItemText {
         switch kind {
         case .plainText: "Text snippet"
         case .prompt: "Prompt snippet"
+        case .promptTemplate: "Prompt template"
         case .code: "Code snippet"
         case .markdown: "Markdown snippet"
         }
@@ -2455,6 +2573,7 @@ private struct ComposingTextField: NSViewRepresentable {
     let font: NSFont
     /// A bordered field, as the inspector's rows have; the header's title is plain text that can be edited.
     var isBezeled = false
+    var focusRequest = 0
     let onChange: @MainActor (String, Bool) -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator(onChange: onChange) }
@@ -2483,6 +2602,13 @@ private struct ComposingTextField: NSViewRepresentable {
         field.isEditable = isEditable
         field.isSelectable = true
         field.font = font
+        if isEditable, focusRequest > context.coordinator.acceptedFocusRequest {
+            context.coordinator.acceptedFocusRequest = focusRequest
+            DispatchQueue.main.async {
+                guard field.window?.makeFirstResponder(field) == true else { return }
+                field.currentEditor()?.selectAll(nil)
+            }
+        }
         guard (field.currentEditor() as? NSTextView)?.hasMarkedText() != true,
               field.stringValue != text else { return }
         field.stringValue = text
@@ -2491,6 +2617,7 @@ private struct ComposingTextField: NSViewRepresentable {
     @MainActor
     final class Coordinator: NSObject, NSTextFieldDelegate {
         let onChange: @MainActor (String, Bool) -> Void
+        var acceptedFocusRequest = 0
 
         init(onChange: @escaping @MainActor (String, Bool) -> Void) {
             self.onChange = onChange

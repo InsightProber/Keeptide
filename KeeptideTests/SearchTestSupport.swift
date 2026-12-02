@@ -24,6 +24,7 @@ enum SearchTestSupport {
         memoID: UUID? = nil,
         merged: Bool = false,
         savedAsMemo: Bool = false,
+        hasExplicitMemoTitle: Bool = false,
         kind: ContentKind = .text,
         sourceApp: String? = "test.source",
         collectionID: CollectionID? = nil,
@@ -34,7 +35,8 @@ enum SearchTestSupport {
     ) -> SearchDocument {
         SearchDocument(
             ref: ContentRef(itemID: itemID, facet: facet, version: version, digest: Data(repeating: 7, count: 32)),
-            captureID: captureID, memoID: memoID, merged: merged, savedAsMemo: savedAsMemo, kind: kind,
+            captureID: captureID, memoID: memoID, merged: merged, savedAsMemo: savedAsMemo,
+            hasExplicitMemoTitle: hasExplicitMemoTitle, kind: kind,
             sourceApp: sourceApp, collectionIDs: CollectionID.sorted((collectionID.map { [$0] } ?? []) + collectionIDs),
             lastCopiedAt: lastCopiedAt,
             title: title, body: body, url: url, note: note, bodyPartial: bodyPartial, textUnavailable: textUnavailable,
