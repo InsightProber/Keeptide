@@ -326,14 +326,17 @@ struct PromptTemplateForm: View {
                     Button(TemplateFormPolicy.primaryTitle(delivery: coordinator.requestedDelivery)) {
                         Task { await coordinator.confirm() }
                     }
+                    .accessibilityIdentifier("PromptTemplatePrimaryAction")
                     .keyboardShortcut(.return, modifiers: .command)
                 } else {
                     if TemplateFormPolicy.showsSecondaryCopy(delivery: coordinator.requestedDelivery) {
                         Button("Copy") { Task { await coordinator.submit(delivery: .copy) } }
+                            .accessibilityIdentifier("PromptTemplateCopyAction")
                     }
                     Button(TemplateFormPolicy.primaryTitle(delivery: coordinator.requestedDelivery)) {
                         Task { await coordinator.submit() }
                     }
+                    .accessibilityIdentifier("PromptTemplatePrimaryAction")
                 }
             }
         }

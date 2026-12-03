@@ -351,6 +351,64 @@ final class PasteQueueSessionTests: XCTestCase {
         })
     }
 
+    func testQueuePanelLaysOutLongRowsAndActionsInsideAScrollingViewportWithoutShowingTheWindow() throws {
+        let fixture = try PasteFixture(self)
+        let queue = PasteQueueSession(storeIdentity: identity)
+        let longTitle = String(repeating: "A long queue title that must not squeeze actions ", count: 5)
+        for index in 0..<12 {
+            queue.enqueue(PasteQueueEntry(
+                storeIdentity: identity,
+                ref: ContentRef(
+                    itemID: ItemID(), facet: .history, version: ContentVersion(), digest: Data([UInt8(index)])
+                ),
+                expectedKind: .text,
+                displayTitle: index == 0 ? longTitle : "Queue item \(index + 1)",
+                source: .manual
+            ))
+        }
+        let coordinator = PasteQueueCoordinator(queue: queue, paste: fixture.service(system: .unavailable))
+        let panel = PasteQueuePanelController(coordinator: coordinator)
+        addTeardownBlock { panel.close() }
+        let window = try XCTUnwrap(panel.window)
+        let content = try XCTUnwrap(window.contentView)
+
+        content.layoutSubtreeIfNeeded()
+        let scroll = try XCTUnwrap(allViews(in: content).compactMap { $0 as? NSScrollView }.first {
+            $0.documentView is NSStackView
+        })
+        scroll.layoutSubtreeIfNeeded()
+        content.layoutSubtreeIfNeeded()
+        let document = try XCTUnwrap(scroll.documentView as? NSStackView)
+        let firstRow = try XCTUnwrap(document.arrangedSubviews.first)
+        let visibleRect = scroll.documentVisibleRect
+        let rowRect = firstRow.convert(firstRow.bounds, to: document)
+
+        XCTAssertFalse(window.isVisible, "Layout must not require presenting or focusing the queue panel")
+        XCTAssertGreaterThan(scroll.contentView.bounds.width, 300)
+        XCTAssertEqual(document.frame.width, scroll.contentView.bounds.width, accuracy: 1)
+        XCTAssertGreaterThan(document.frame.height, scroll.contentView.bounds.height, "Many rows must scroll vertically")
+        XCTAssertTrue(visibleRect.intersects(rowRect), "The first queue row must start inside the visible viewport")
+
+        let buttons = allViews(in: firstRow).compactMap { $0 as? NSButton }
+        let paste = try XCTUnwrap(buttons.first { ($0.accessibilityLabel() ?? "").hasPrefix(longTitle + ",") })
+        let copy = try XCTUnwrap(buttons.first { $0.accessibilityLabel() == "Copy \(longTitle)" })
+        let moveUp = try XCTUnwrap(buttons.first { $0.accessibilityLabel() == "Move \(longTitle) up" })
+        let moveDown = try XCTUnwrap(buttons.first { $0.accessibilityLabel() == "Move \(longTitle) down" })
+        let remove = try XCTUnwrap(buttons.first { $0.accessibilityLabel() == "Remove \(longTitle)" })
+
+        XCTAssertGreaterThanOrEqual(paste.frame.width, 80)
+        XCTAssertGreaterThanOrEqual(copy.frame.width, 50)
+        for button in [paste, copy, moveUp, moveDown, remove] {
+            XCTAssertGreaterThanOrEqual(button.frame.height, 24)
+            let frameInDocument = button.convert(button.bounds, to: document)
+            XCTAssertGreaterThanOrEqual(frameInDocument.minX, visibleRect.minX - 1)
+            XCTAssertLessThanOrEqual(frameInDocument.maxX, visibleRect.maxX + 1)
+        }
+        for button in [moveUp, moveDown, remove] {
+            XCTAssertGreaterThanOrEqual(button.frame.width, 28)
+        }
+    }
+
     func testConfirmedTerminalCommandStillChecksReturnBeforeSendingOrRemoving() async throws {
         let fixture = try PasteFixture(self)
         let ref = try await fixture.insert([[(

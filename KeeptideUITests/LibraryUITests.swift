@@ -80,17 +80,22 @@ final class LibraryUITests: XCTestCase {
         if !picker.exists { library.buttons["ToggleInspector"].click() }
         XCTAssertTrue(picker.waitForExistence(timeout: 5), app.debugDescription)
         picker.click()
-        app.menuItems["Prompt Template"].click()
+        let templateKind = picker.menuItems["Prompt Template"]
+        XCTAssertTrue(templateKind.waitForExistence(timeout: 5), app.debugDescription)
+        templateKind.click()
         app.typeKey("s", modifierFlags: .command)
         let fill = library.buttons["FillPromptTemplate"]
         XCTAssertTrue(fill.waitForExistence(timeout: 8), app.debugDescription)
         fill.click()
-        let field = app.textViews["PromptTemplateField.Name"].firstMatch
+        let form = library.sheets.firstMatch
+        XCTAssertTrue(form.waitForExistence(timeout: 8), app.debugDescription)
+        let field = form.textViews["PromptTemplateField.Name"].firstMatch
         XCTAssertTrue(field.waitForExistence(timeout: 8), app.debugDescription)
         field.click()
         field.typeText("Ada")
-        let copy = app.sheets.buttons["Copy"].firstMatch
+        let copy = form.buttons["PromptTemplatePrimaryAction"]
         XCTAssertTrue(copy.waitForExistence(timeout: 5), app.debugDescription)
+        XCTAssertEqual(copy.label, "Copy")
         copy.click()
 
         host.activate()
@@ -99,8 +104,11 @@ final class LibraryUITests: XCTestCase {
         XCTAssertEqual(result.value as? String, "Ada / Ada")
         app.activate()
         fill.click()
-        XCTAssertTrue(field.waitForExistence(timeout: 8))
-        XCTAssertEqual(field.value as? String, "")
+        let reopenedForm = library.sheets.firstMatch
+        XCTAssertTrue(reopenedForm.waitForExistence(timeout: 8), app.debugDescription)
+        let reopenedField = reopenedForm.textViews["PromptTemplateField.Name"].firstMatch
+        XCTAssertTrue(reopenedField.waitForExistence(timeout: 8), app.debugDescription)
+        XCTAssertEqual(reopenedField.value as? String, "")
     }
 
     func testRecentHistoryCanBeSavedAsAnEditableSnippet() {

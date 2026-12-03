@@ -378,8 +378,9 @@ final class QuickAccessUITests: XCTestCase {
     func testAddingTheSelectedHistoryCardOpensTheQueueAndCanBeUndoneAfterRemoval() throws {
         let app = launchKeeptide()
         let frames = try openPanel(app)
-        XCTAssertTrue(clip("Synthetic alpha note", in: frames).waitForExistence(timeout: 8))
-        app.searchFields["Quick access query"].typeKey("k", modifierFlags: .command)
+        let selected = clip("Synthetic alpha note", in: frames)
+        XCTAssertTrue(selected.waitForExistence(timeout: 8))
+        selected.rightClick()
         let add = app.menuItems["QuickAccessAddToPasteQueue"]
         XCTAssertTrue(add.waitForExistence(timeout: 5), app.debugDescription)
         add.click()
@@ -401,8 +402,9 @@ final class QuickAccessUITests: XCTestCase {
     func testQueueCanExplicitlyCopyAnItem() throws {
         let (app, host) = launchKeeptideWithHost()
         let frames = try openPanel(app)
-        XCTAssertTrue(clip("Synthetic alpha note", in: frames).waitForExistence(timeout: 8))
-        app.searchFields["Quick access query"].typeKey("k", modifierFlags: .command)
+        let selected = clip("Synthetic alpha note", in: frames)
+        XCTAssertTrue(selected.waitForExistence(timeout: 8))
+        selected.rightClick()
         let add = app.menuItems["QuickAccessAddToPasteQueue"]
         XCTAssertTrue(add.waitForExistence(timeout: 5), app.debugDescription)
         add.click()

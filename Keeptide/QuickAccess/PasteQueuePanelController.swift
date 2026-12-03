@@ -7,6 +7,7 @@ final class PasteQueuePanelController: NSWindowController, NSWindowDelegate {
     private let onAdd: @MainActor () -> Void
     private let contentStack = NSStackView()
     private let entriesStack = NSStackView()
+    private let entriesScroll = NSScrollView()
     private let collectButton = NSButton(checkboxWithTitle: "Collect new copies", target: nil, action: nil)
     private let orderButton = NSPopUpButton()
     private let statusLabel = NSTextField(labelWithString: "")
@@ -39,7 +40,7 @@ final class PasteQueuePanelController: NSWindowController, NSWindowDelegate {
         coordinator.onCommandReview = { [weak self] useID, review in
             guard let self else { return }
             self.reviewUseID = useID
-            self.statusLabel.stringValue = "Review the complete command before pasting to Terminal."
+            self.updateStatus("Review the complete command before pasting to Terminal.")
             self.reviewText.string = review.command.visibleText
             self.reviewScroll.isHidden = false
             self.confirmButton.isHidden = false
@@ -94,16 +95,32 @@ final class PasteQueuePanelController: NSWindowController, NSWindowDelegate {
         entriesStack.orientation = .vertical
         entriesStack.alignment = .width
         entriesStack.spacing = 6
-        let scroll = NSScrollView()
-        scroll.hasVerticalScroller = true
-        scroll.documentView = entriesStack
-        scroll.translatesAutoresizingMaskIntoConstraints = false
-        scroll.heightAnchor.constraint(equalToConstant: 260).isActive = true
-        scroll.widthAnchor.constraint(equalToConstant: 362).isActive = true
-        contentStack.addArrangedSubview(scroll)
+        entriesStack.translatesAutoresizingMaskIntoConstraints = false
+        entriesStack.setContentHuggingPriority(.required, for: .vertical)
+        entriesStack.setContentCompressionResistancePriority(.required, for: .vertical)
+        entriesScroll.hasVerticalScroller = true
+        entriesScroll.autohidesScrollers = true
+        entriesScroll.drawsBackground = false
+        entriesScroll.documentView = entriesStack
+        entriesScroll.translatesAutoresizingMaskIntoConstraints = false
+        contentStack.addArrangedSubview(entriesScroll)
+        let clipView = entriesScroll.contentView
+        NSLayoutConstraint.activate([
+            entriesScroll.heightAnchor.constraint(equalToConstant: 260),
+            entriesScroll.widthAnchor.constraint(equalToConstant: 362),
+            entriesStack.leadingAnchor.constraint(equalTo: clipView.leadingAnchor),
+            entriesStack.topAnchor.constraint(equalTo: clipView.topAnchor),
+            entriesStack.widthAnchor.constraint(equalTo: clipView.widthAnchor),
+            entriesStack.heightAnchor.constraint(greaterThanOrEqualTo: clipView.heightAnchor),
+        ])
 
         statusLabel.textColor = .secondaryLabelColor
         statusLabel.maximumNumberOfLines = 2
+        statusLabel.lineBreakMode = .byWordWrapping
+        statusLabel.cell?.wraps = true
+        statusLabel.translatesAutoresizingMaskIntoConstraints = false
+        statusLabel.widthAnchor.constraint(equalToConstant: 362).isActive = true
+        statusLabel.setAccessibilityIdentifier("PasteQueueStatus")
         contentStack.addArrangedSubview(statusLabel)
 
         reviewText.isEditable = false
@@ -204,23 +221,31 @@ final class PasteQueuePanelController: NSWindowController, NSWindowDelegate {
             row.reorder = { [weak self] point in self?.reorder(entryID: entry.id, releasePoint: point) }
             let controls = NSStackView()
             controls.orientation = .horizontal
+            controls.alignment = .centerY
             controls.spacing = 4
             controls.addArrangedSubview(row)
             row.setContentHuggingPriority(.defaultLow, for: .horizontal)
             row.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-            controls.addArrangedSubview(rowButton("Copy", label: "Copy \(entry.displayTitle)") { [weak self] in
+            row.lineBreakMode = .byTruncatingTail
+            row.cell?.wraps = false
+            row.widthAnchor.constraint(greaterThanOrEqualToConstant: 80).isActive = true
+            row.heightAnchor.constraint(greaterThanOrEqualToConstant: 28).isActive = true
+            let copy = rowButton("Copy", label: "Copy \(entry.displayTitle)") { [weak self] in
                 guard let self else { return }
                 Task { await self.coordinator.take(entryID: entry.id, action: .copy, target: nil) }
-            })
-            controls.addArrangedSubview(rowButton("↑", label: "Move \(entry.displayTitle) up") { [weak self] in
+            }
+            let up = rowButton("↑", label: "Move \(entry.displayTitle) up") { [weak self] in
                 self?.move(entryID: entry.id, offset: -1)
-            })
-            controls.addArrangedSubview(rowButton("↓", label: "Move \(entry.displayTitle) down") { [weak self] in
+            }
+            let down = rowButton("↓", label: "Move \(entry.displayTitle) down") { [weak self] in
                 self?.move(entryID: entry.id, offset: 1)
-            })
-            controls.addArrangedSubview(rowButton("−", label: "Remove \(entry.displayTitle)") { [weak self] in
+            }
+            let remove = rowButton("−", label: "Remove \(entry.displayTitle)") { [weak self] in
                 _ = self?.coordinator.queue.remove(entryID: entry.id)
-            })
+            }
+            configureRowAction(copy, minimumWidth: 50)
+            [up, down, remove].forEach { configureRowAction($0, minimumWidth: 28) }
+            [copy, up, down, remove].forEach(controls.addArrangedSubview)
             entriesStack.addArrangedSubview(controls)
         }
         manualPasteButton.isHidden = true
@@ -232,20 +257,20 @@ final class PasteQueuePanelController: NSWindowController, NSWindowDelegate {
             cancelButton.isHidden = true
             switch queue.phase {
             case .paused(.copiedInstead(let fallback), let entryID):
-                statusLabel.stringValue = "Copied instead (\(fallback)). Paste manually, then confirm or resume."
+                updateStatus("Copied instead (\(fallback)). Paste manually, then confirm or resume.")
                 manualPasteButton.identifier = NSUserInterfaceItemIdentifier(entryID.uuidString)
                 manualPasteButton.isHidden = false
                 resumeButton.isHidden = false
             case .paused(.refused(let refusal), _):
-                statusLabel.stringValue = "Queue paused: \(refusal). Remove this item and add it again if needed."
+                updateStatus("Queue paused: \(refusal). Remove this item and add it again if needed.")
                 resumeButton.isHidden = false
             case .inactive where !queue.entries.isEmpty:
-                statusLabel.stringValue = "Queue is not intercepting paste. Resume when ready."
+                updateStatus("Queue is not intercepting paste. Resume when ready.")
                 resumeButton.isHidden = false
             default:
-                statusLabel.stringValue = queue.entries.isEmpty
+                updateStatus(queue.entries.isEmpty
                     ? "Add clips or turn on collection to build a queue."
-                    : "Next: \(queue.nextEntry?.displayTitle ?? "Item") · Click any row to paste it."
+                    : "Next: \(queue.nextEntry?.displayTitle ?? "Item") · Click any row to paste it.")
             }
         }
     }
@@ -254,6 +279,20 @@ final class PasteQueuePanelController: NSWindowController, NSWindowDelegate {
         let button = ClosureButton(title: title, action: action)
         button.setAccessibilityLabel(label)
         return button
+    }
+
+    private func configureRowAction(_ button: NSButton, minimumWidth: CGFloat) {
+        button.setContentHuggingPriority(.required, for: .horizontal)
+        button.setContentCompressionResistancePriority(.required, for: .horizontal)
+        NSLayoutConstraint.activate([
+            button.widthAnchor.constraint(greaterThanOrEqualToConstant: minimumWidth),
+            button.heightAnchor.constraint(greaterThanOrEqualToConstant: 28),
+        ])
+    }
+
+    private func updateStatus(_ value: String) {
+        statusLabel.stringValue = value
+        statusLabel.setAccessibilityValue(value)
     }
 
     private func move(entryID: UUID, offset: Int) {
@@ -277,11 +316,11 @@ final class PasteQueuePanelController: NSWindowController, NSWindowDelegate {
     private func show(_ outcome: PasteOutcome) {
         reviewUseID = nil
         switch outcome {
-        case .copied: statusLabel.stringValue = "Copied and removed from the queue."
-        case .dispatched(let target): statusLabel.stringValue = "Sent to \(target.name)."
+        case .copied: updateStatus("Copied and removed from the queue.")
+        case .dispatched(let target): updateStatus("Sent to \(target.name).")
         case .copiedInstead: break
         case .needsConfirmation: return
-        case .refused(let refusal): statusLabel.stringValue = "Not used: \(refusal)."
+        case .refused(let refusal): updateStatus("Not used: \(refusal).")
         }
         rebuild()
         restoreAfterDeliveryIfNeeded()
@@ -317,7 +356,7 @@ final class PasteQueuePanelController: NSWindowController, NSWindowDelegate {
 
     @objc private func undoRemoval() { coordinator.queue.undoLastRemoval() }
     @objc private func addItem() {
-        statusLabel.stringValue = "In Quick Access, choose a clip, then choose Add to Paste Queue from its actions."
+        updateStatus("In Quick Access, choose a clip, then choose Add to Paste Queue from its actions.")
         onAdd()
     }
     @objc private func clearQueue() { coordinator.queue.clear() }
