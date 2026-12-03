@@ -197,6 +197,114 @@ final class QuickAccessSnapshotTests: XCTestCase {
         print("Quick queue action snapshots written to \(output.directory.path)")
     }
 
+    /// The hierarchy of a named snippet card: its title must remain distinct from its kind, collections and body.
+    /// The untitled card beside it proves the content fallback still has a useful first line.
+    func testRenderNamedSnippetCards() async throws {
+        guard let path = ProcessInfo.processInfo.environment["KEEPTIDE_SNAPSHOT_DIR"], !path.isEmpty else {
+            throw XCTSkip("Set TEST_RUNNER_KEEPTIDE_SNAPSHOT_DIR to render named snippet cards")
+        }
+        let output = SnapshotFolder(requested: URL(fileURLWithPath: path, isDirectory: true))
+        let harness = try SearchHarness.make(in: self)
+        let library = LibraryService(controller: harness.controller)
+        let collections = CollectionService(controller: harness.controller)
+        let project = try await collections.create(CollectionDraft(name: "项目", color: "blue")).value.id
+        let prompts = try await collections.create(CollectionDraft(name: "prompts", color: "pink")).value.id
+
+        // A snippet saved from Notes keeps the real source icon that a daily-use card commonly carries.
+        let notesBody = "把需要拍板的事项逐条列出，并给每项补上背景、负责人和下一步行动。"
+        let notesCapture = try ContentStoreFixtures.capture([
+            [("public.utf8-plain-text", Data(notesBody.utf8))],
+        ])
+        let notesItem = ItemValue(
+            sourceApp: App.notes,
+            title: "拍板事项与后续行动",
+            captureID: notesCapture.id,
+            historyEligible: true,
+            lastCopiedAt: Date().addingTimeInterval(-8 * 60),
+            copyCount: 1
+        )
+        try await ContentStoreFixtures.insert(notesItem, notesCapture, into: harness.controller)
+        _ = try await library.saveAsMemo(notesItem.id, collectionIDs: [project])
+
+        // Create the selected template last so the normal newest-first snippet order puts it near the band's left edge.
+        let snippets = [
+            MemoDraft(body: "gcloud auth login", kind: .code, collectionIDs: [project]),
+            MemoDraft(
+                title: "发布前检查清单",
+                body: "核对版本号、签名、数据迁移、回滚路径和安装包校验值。",
+                kind: .prompt,
+                collectionIDs: [project]
+            ),
+            MemoDraft(
+                title: "整理本周产品反馈并生成下一轮执行清单",
+                body: "把重复出现的问题合并，标出影响范围、优先级和可以立即验证的下一步。",
+                kind: .plainText,
+                collectionIDs: [project]
+            ),
+            MemoDraft(
+                title: "处理 Linear ticket",
+                body: "查看 {{ticket number}}，分析根因并给出带验证步骤的解决方案。",
+                kind: .promptTemplate,
+                collectionIDs: [prompts]
+            ),
+        ]
+        for snippet in snippets { _ = try await library.create(snippet) }
+        try await harness.consumer.synchronize()
+
+        let repository = ContentRepository(controller: harness.controller)
+        let board = NSPasteboard.withUniqueName()
+        addTeardownBlock { board.releaseGlobally() }
+        let paste = PasteService(
+            pasteboard: board,
+            read: { try await repository.read($0) },
+            recordUse: { _ in },
+            didWrite: { _ in }
+        )
+        let services = QuickAccessServices(
+            repository: repository,
+            search: harness.service,
+            paste: paste,
+            preview: PreviewService(read: { try await repository.read($0) }),
+            library: library,
+            collections: collections,
+            collectionChanges: collections
+        )
+        let suite = "NamedSnippetCardSnapshots." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        addTeardownBlock { defaults.removePersistentDomain(forName: suite) }
+        let preferences = QuickAccessPreferences(defaults: defaults)
+        preferences.showsFrequentClips = false
+
+        for size in [CardSize.large, .medium, .small] {
+            preferences.cardSize = size
+            let controller = PanelController(
+                state: QuickAccessState(services: { services }),
+                preferences: preferences,
+                visibleFrame: NSRect(x: 0, y: 0, width: 1440, height: 875)
+            )
+            addTeardownBlock { controller.state.close() }
+            controller.state.open()
+            controller.state.setList(.snippets)
+            try await SearchTestSupport.waitUntil(timeout: .seconds(20)) {
+                let state = controller.state
+                return state.selection.rows.count == snippets.count + 1
+                    && state.selection.rows.allSatisfy { state.details[$0.ref] != nil }
+            }
+            let selected = try XCTUnwrap(controller.state.selection.rows.first {
+                $0.title == "处理 Linear ticket"
+            })
+            controller.state.select(selected.id)
+            try await write(
+                try XCTUnwrap(controller.window),
+                as: "04-named-snippet-hierarchy",
+                cardSize: size,
+                into: output
+            )
+            controller.state.close()
+        }
+        print("Named snippet card snapshots written to \(output.directory.path)")
+    }
+
     func testRenderPanel() async throws {
         guard let folder = ProcessInfo.processInfo.environment["KEEPTIDE_SNAPSHOT_DIR"], !folder.isEmpty else {
             throw XCTSkip("Set TEST_RUNNER_KEEPTIDE_SNAPSHOT_DIR to render the panel")

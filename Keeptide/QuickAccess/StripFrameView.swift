@@ -129,15 +129,6 @@ struct StripFrameContent: Equatable {
     /// Whether a memo is a favorite.
     var isFavorite = false
 
-    /// The header's first line: the kind of a clip, or a snippet and its first collection. A snippet's title and
-    /// summary already occupy the body, so its header carries stable classification instead of repeating recency.
-    var bandName: String {
-        guard facet == .memo else { return kind.accessibilityName }
-        let snippet = WorkflowText.value("Snippet", "片段")
-        guard let collection else { return snippet }
-        let name = moreCollections > 0 ? "\(collection.name) +\(moreCollections)" : collection.name
-        return "\(snippet) · \(name)"
-    }
     /// How long ago the clip was copied, as the header says it.
     var time: String
     /// A frequent clip's "Used N times", shown in the header in place of its time; nil otherwise.
@@ -148,8 +139,7 @@ struct StripFrameContent: Equatable {
     /// What VoiceOver names the clip by, after the band and the footer: the title a link's card shows, and the clip's
     /// own title for everything else.
     var accessibilityTitle: String
-    /// A saved memo's own title, shown above its body when the body does not already begin with it, and above the
-    /// notice that stands in for a body whose text is gone.
+    /// A saved memo's explicit title, shown above its text or its text-unavailable notice.
     var memoTitle: String?
     var body: Body
     /// The line in the card's footer: a text's length, a picture's size, a link's host, or what a file clip holds; for
@@ -171,14 +161,10 @@ struct StripFrameContent: Equatable {
     /// Whether text is being made of the clip, recognized in its image or translated: a line moves under the header.
     var isMakingText: Bool { textMark == .recognizing || translationMark?.isTranslating == true }
 
-    /// The header's second line, left to right: the time, or how often a frequent clip was used, then a memo's
-    /// collection, then the marks, and how many more items there are.
+    /// A snippet leads with its collection. The same metadata row follows the kind on a history card.
     var headerLine: [StripHeaderItem] {
-        if facet == .memo {
-            return markers.map(StripHeaderItem.marker)
-                + (extraItems > 0 ? [.extraItems(extraItems)] : [])
-        }
-        return [uses.map(StripHeaderItem.uses) ?? .time(time)]
+        let recency: [StripHeaderItem] = facet == .memo ? [] : [uses.map(StripHeaderItem.uses) ?? .time(time)]
+        return recency
             + (collection.map {
                 [.collection(name: moreCollections > 0 ? "\($0.name) +\(moreCollections)" : $0.name, color: $0.color)]
             } ?? [])
@@ -446,10 +432,15 @@ struct StripFrameView: View {
     private var scale: CGFloat { StripTypography.scale(for: metrics.cardSize) }
     private var shape: RoundedRectangle { RoundedRectangle(cornerRadius: metrics.cornerRadius, style: .continuous) }
 
+    private var isSnippet: Bool { content.facet == .memo }
+    private var sourceIconSize: CGFloat { isSnippet ? (18 * scale).rounded() : metrics.iconSize }
+    private var headerHeight: CGFloat { isSnippet ? (36 * scale).rounded() : metrics.headerHeight }
+    private var middleHeight: CGFloat { metrics.frameSize.height - headerHeight - metrics.footerHeight }
+
     var body: some View {
         VStack(spacing: 0) {
             header
-                .frame(height: metrics.headerHeight)
+                .frame(height: headerHeight)
                 // With Increase Contrast, where the wash is weaker, a line sets the header off from the clip.
                 .overlay(alignment: .bottom) {
                     if increasedContrast {
@@ -459,7 +450,7 @@ struct StripFrameView: View {
                     }
                 }
             middle
-                .frame(width: metrics.contentSize.width, height: metrics.contentSize.height)
+                .frame(width: metrics.contentSize.width, height: middleHeight)
                 .clipped()
                 // While the text in the image is recognized, or the text translated, a thin line moves along under
                 // the header. It lies over the clip and not in the header, whose time on a small card reaches down to
@@ -523,17 +514,24 @@ struct StripFrameView: View {
 
     // MARK: Header
 
-    /// The kind on the first line, and under it the time and the rest of the header's line, at the left; the app's
-    /// icon at the right, level with the kind.
+    /// Snippet metadata takes one quiet line above the name or excerpt. History cards keep their kind and recency.
     private var header: some View {
         let insets = headerInsets
-        return HStack(alignment: .top, spacing: 8) {
+        return HStack(alignment: isSnippet ? .center : .top, spacing: isSnippet ? 6 : 8) {
             VStack(alignment: .leading, spacing: 2) {
-                Text(content.bandName)
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(Palette.text(isDark))
-                    .frame(height: 16)
+                if !isSnippet {
+                    Text(content.kind.accessibilityName)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(Palette.text(isDark))
+                        .frame(height: 16)
+                }
                 HStack(spacing: 4) {
+                    if isSnippet && content.collection == nil {
+                        Image(systemName: "bookmark")
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(metaText)
+                            .accessibilityHidden(true)
+                    }
                     ForEach(Array(content.headerLine.enumerated()), id: \.offset) { _, item in
                         headerItem(item, color: metaText)
                     }
@@ -545,14 +543,16 @@ struct StripFrameView: View {
             // At most two marks: the text in an image, then its translation.
             if let mark = content.textMark {
                 StripTextMarkView(mark: mark, isDark: isDark, increasedContrast: increasedContrast, scale: scale)
-                    .frame(height: metrics.iconSize)
+                    .frame(height: sourceIconSize)
             }
             if let mark = content.translationMark {
                 StripTranslationMarkView(mark: mark, isDark: isDark, increasedContrast: increasedContrast,
                                          scale: scale)
-                    .frame(height: metrics.iconSize)
+                    .frame(height: sourceIconSize)
             }
-            appIcon
+            if !isSnippet || content.sourceApp != nil {
+                appIcon
+            }
         }
         .padding(.top, insets.top)
         .padding(.leading, insets.leading)
@@ -609,13 +609,13 @@ struct StripFrameView: View {
     /// The source app's own icon, its visible square `iconSize` a side, with its corners rounded as the design rounds
     /// the tile it stands in: 7.5 pt on a medium card's 28 pt icon.
     private var appIcon: some View {
-        let drawn = metrics.iconSize / Self.appIconFill
+        let drawn = sourceIconSize / Self.appIconFill
         return Image(nsImage: applicationIcon)
             .resizable()
             .interpolation(.high)
             .frame(width: drawn, height: drawn)
-            .frame(width: metrics.iconSize, height: metrics.iconSize)
-            .clipShape(RoundedRectangle(cornerRadius: 7.5 * metrics.iconSize / 28, style: .continuous))
+            .frame(width: sourceIconSize, height: sourceIconSize)
+            .clipShape(RoundedRectangle(cornerRadius: 7.5 * sourceIconSize / 28, style: .continuous))
             .accessibilityHidden(true)
     }
 
@@ -657,25 +657,18 @@ struct StripFrameView: View {
 
     /// The text from the top left, as many lines as fill the middle, with the memo title in bold on the first.
     private func textBody(_ text: AttributedString, style: StripTextStyle) -> some View {
-        let titleStyle = StripTextStyle(size: style.size + 3 * scale, lineHeight: style.lineHeight + 3 * scale)
-        let titleGap = content.memoTitle == nil ? 0 : 5 * scale
         let padding = verticalPadding
-        let bodyHeight = metrics.contentSize.height - padding.top - padding.bottom
-            - (content.memoTitle == nil ? 0 : titleStyle.lineHeight + titleGap)
-        let lines = StripTypography.lines(in: bodyHeight, style: style)
-        return VStack(alignment: .leading, spacing: titleGap) {
+        let availableLines = StripTypography.lines(in: middleHeight - padding.top - padding.bottom, style: style)
+        let lines = content.memoTitle == nil ? availableLines : min(availableLines, metrics.cardSize == .small ? 3 : 4)
+        return VStack(alignment: .leading, spacing: (5 * scale).rounded()) {
             if let title = content.memoTitle {
-                Text(title)
-                    .font(.system(size: titleStyle.size, weight: .semibold))
-                    .lineHeight(.exact(points: titleStyle.lineHeight))
-                    .lineLimit(1)
-                    .foregroundStyle(Palette.text(isDark))
+                snippetTitle(title, bodyStyle: style)
             }
             Text(marked(text))
                 .font(.system(size: style.size))
                 .lineHeight(.exact(points: style.lineHeight))
                 .lineLimit(lines)
-                .foregroundStyle(content.memoTitle == nil ? Palette.text(isDark) : Palette.meta(isDark))
+                .foregroundStyle(content.memoTitle == nil ? Palette.text(isDark) : metaText)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .padding(.top, verticalPadding.top)
@@ -683,9 +676,19 @@ struct StripFrameView: View {
         .padding(.horizontal, textPadding)
     }
 
+    private func snippetTitle(_ title: String, bodyStyle: StripTextStyle) -> some View {
+        Text(title)
+            .font(.system(size: bodyStyle.size + 3 * scale, weight: .semibold))
+            .lineHeight(.exact(points: bodyStyle.lineHeight + 3 * scale))
+            .lineLimit(2)
+            .multilineTextAlignment(.leading)
+            .fixedSize(horizontal: false, vertical: true)
+            .foregroundStyle(Palette.text(isDark))
+    }
+
     /// How many lines of `style` fit in the middle below a symbol or a tile `height` tall and the `gap` under it.
     private func lines(under height: CGFloat, gap: CGFloat, style: StripTextStyle) -> Int {
-        let room = metrics.contentSize.height - verticalPadding.top - verticalPadding.bottom - height - gap
+        let room = middleHeight - verticalPadding.top - verticalPadding.bottom - height - gap
         return StripTypography.lines(in: room, style: style)
     }
 
@@ -740,7 +743,7 @@ struct StripFrameView: View {
                 .padding(.horizontal, textPadding)
                 .layoutPriority(1)
         }
-        .frame(width: metrics.contentSize.width, height: metrics.contentSize.height)
+        .frame(width: metrics.contentSize.width, height: middleHeight)
     }
 
     /// A picture covering the middle, cut evenly at its edges. A picture is shown this way when its shape is within a
@@ -749,7 +752,7 @@ struct StripFrameView: View {
         Image(decorative: image, scale: 1)
             .resizable()
             .scaledToFill()
-            .frame(width: metrics.contentSize.width, height: metrics.contentSize.height)
+            .frame(width: metrics.contentSize.width, height: middleHeight)
             .clipped()
     }
 
@@ -819,11 +822,7 @@ struct StripFrameView: View {
         let style = StripTypography.bodyStyle(cardSize: metrics.cardSize)
         return VStack(alignment: .leading, spacing: 0) {
             if let title = content.memoTitle {
-                Text(title)
-                    .font(.system(size: style.size, weight: .semibold))
-                    .lineHeight(.exact(points: style.lineHeight))
-                    .lineLimit(1)
-                    .foregroundStyle(Palette.text(isDark))
+                snippetTitle(title, bodyStyle: style)
             }
             Text("Text unavailable")
                 .font(.system(size: style.size))
