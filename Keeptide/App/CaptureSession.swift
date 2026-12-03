@@ -18,7 +18,6 @@ final class CaptureSession {
     private var message: String?
     private var monitor: PasteboardMonitor?
     @ObservationIgnored private var queueCopyAllowedTarget: String?
-    @ObservationIgnored var onQueueCopyNotice: ((String) -> Void)?
     @ObservationIgnored private var controller: PersistenceController?
     @ObservationIgnored private var pasteboard: NSPasteboard?
     @ObservationIgnored private var refreshGeneration = 0
@@ -485,29 +484,31 @@ final class CaptureSession {
 
     var queueCopyTarget: PasteTarget? { directPaste.frontmostTarget() }
 
-    func copySelectionToQueue(from pressedTarget: PasteTarget?, while isCurrentSource: @escaping () -> Bool = { true }) {
+    func copySelectionToQueue(from pressedTarget: PasteTarget?, while isCurrentSource: @escaping () -> Bool = { true },
+                              completion: @escaping (String) -> Void) {
         let unavailable = WorkflowText.value("No new selection was added to the queue.", "未将新选区加入队列。")
         guard isCurrentSource(), isReady, let monitor, let queue = pasteQueue, let target = pressedTarget, queueCopyTarget == target,
               let source = target.bundleIdentifier, queueCopyAllowedTarget == nil || queueCopyAllowedTarget == source,
               !directPaste.isSecureInputEnabled() else {
-            onQueueCopyNotice?(unavailable)
+            completion(unavailable)
             return
         }
         guard directPaste.canPostEvents() else {
-            onQueueCopyNotice?(WorkflowText.value("Allow Direct Paste in Keeptide Settings to copy a selection.",
-                                                "请在 Keeptide 设置中启用直接粘贴，以复制外部选区。"))
+            completion(WorkflowText.value("Allow Direct Paste in Keeptide Settings to copy a selection.",
+                                          "请在 Keeptide 设置中启用直接粘贴，以复制外部选区。"))
             return
         }
-        let generation = queue.generation
+        let generation = queue.requestGeneration
         let requested = monitor.requestQueueCopy(source: source, isCurrent: { [weak self, weak queue] in
-            guard let self, let queue, pasteQueue === queue, queue.generation == generation, isCurrentSource() else { return false }
+            guard let self, let queue, pasteQueue === queue, queue.acceptsRequest(generation: generation), isCurrentSource()
+            else { return false }
             return directPaste.frontmostTarget() == target && directPaste.canPostEvents() && !directPaste.isSecureInputEnabled()
         }, send: { directPaste.copySelection(target.processIdentifier) }) { [weak self, weak queue] result in
-            guard let self, let queue, pasteQueue === queue, queue.generation == generation else { return }
+            guard let self, let queue, pasteQueue === queue, queue.acceptsRequest(generation: generation) else { return }
             let added = result.map { enqueueCaptured($0, source: .manual) } ?? false
-            onQueueCopyNotice?(added ? WorkflowText.value("Added to Paste Queue", "已加入粘贴队列") : unavailable)
+            completion(added ? WorkflowText.value("Added to Paste Queue", "已加入粘贴队列") : unavailable)
         }
-        if !requested { onQueueCopyNotice?(unavailable) }
+        if !requested { completion(unavailable) }
     }
 
     /// A copied link's page is loaded for its preview at once, where loading previews is on, so that its card has it

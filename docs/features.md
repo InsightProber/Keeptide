@@ -53,15 +53,15 @@ direct paste and can be changed in Settings. In Quick Access the shortcut opens
 the queue and adds the selected card. Its hover button and action menu also
 offer **Add to Paste Queue**.
 
-Open **Paste Queue** from the menu bar to start collecting ordinary copies.
-Each new ⌘C in the source app adds an item. Drag the floating window by its
-header to keep it next to your work. It stays open independently of Quick
-Access. Pause collection to copy normally without adding more items, or close
-the window to pause and keep the queue for later.
+While the floating queue is open, each new ⌘C in the source app adds an item.
+Drag the window by its header to keep it next to your work. It stays open
+independently of Quick Access. Pause collection to copy without adding items.
 
-Choose first-added-first or last-added-first to set the order. Click any row
-to paste it ahead of the others. When Keeptide can only copy, the row stays
-available for a manual paste. Ending the queue clears the session.
+Choose first-added-first or last-added-first to set the order. The highlighted
+row is next. Click any row to paste it immediately. Each paste removes that
+row, and the window closes when the last row leaves the queue. When Keeptide
+can only copy, the row stays available for a manual paste. Closing the window
+ends collection and clears the remaining entries.
 
 Space opens a preview over the stationary quick-access band, with a brief zoom
 that respects Reduce Motion. Its close button, a click on the exposed band, or

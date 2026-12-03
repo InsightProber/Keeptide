@@ -77,26 +77,19 @@ final class AppEnvironment {
         settingsFactory = makeSettings
         onboardingFactory = makeOnboarding
         showLibraryOverride = showLibrary
-        var copySource: QueueCopySource?
-        queueCopyShortcut?.onCopyKeyDown = { [weak self] in copySource = self?.queueCopySource }
-        queueCopyShortcut?.onInvoke = { [weak self] in
-            defer { copySource = nil }
-            guard let self, let source = copySource, queueCopySource == source else { return }
-            showPasteQueue()
-            switch source {
-            case .card(let target):
-                guard let panel else { return }
-                Task { @MainActor [weak self, weak panel] in
-                    guard self?.queueCopySource == source else { return }
-                    await panel?.state.enqueueSelection(target)
-                }
-            case .external(let target):
-                captureSession.copySelectionToQueue(from: target, while: { [weak self] in self?.queueCopySource == source })
+        var pressedCopy: (source: QueueCopySource, queue: PasteQueueSession, generation: UInt64)?
+        queueCopyShortcut?.onCopyKeyDown = { [weak self] in
+            guard let self, let queue = captureSession.pasteQueue, let source = queueCopySource else {
+                pressedCopy = nil
+                return
             }
+            pressedCopy = (source, queue, queue.requestGeneration)
         }
-        captureSession.onQueueCopyNotice = { [weak self] message in
-            guard let screen = NSScreen.main else { return }
-            self?.queueCopyToast.show(message, centeredOn: screen.visibleFrame)
+        queueCopyShortcut?.onInvoke = { [weak self] in
+            defer { pressedCopy = nil }
+            guard let self, let (source, queue, generation) = pressedCopy, captureSession.pasteQueue === queue,
+                  queue.acceptsRequest(generation: generation), queueCopySource == source else { return }
+            copyToQueue(source, queue: queue)
         }
         // New text is translated in the background where Translate automatically is on, into the language quick access
         // would translate it into.
@@ -148,8 +141,7 @@ final class AppEnvironment {
         launchAtLogin: launchAtLogin,
         directPaste: DirectPasteSettingsModel(
             read: { [weak self] in self?.directPasteAccessState() },
-            turnOn: { [weak self] in self?.showEnableDirectPaste() },
-            quit: { NSApplication.shared.terminate(nil) }
+            turnOn: { [weak self] in self?.showEnableDirectPaste() }
         ),
         actions: SettingsActions(
             showWelcome: { [weak self] in self?.showOnboarding() },
@@ -284,9 +276,35 @@ final class AppEnvironment {
         return captureSession.queueCopyTarget.map(QueueCopySource.external)
     }
 
-    func showPasteQueue(startCollectingIfOpening: Bool = true) {
+    private func copyToQueue(_ source: QueueCopySource, queue: PasteQueueSession) {
+        let opening = pasteQueueWindow?.window?.isVisible != true
+        let generation = queue.requestGeneration
+        showPasteQueue()
+        let closeIfStillEmpty = { [weak self] in
+            guard opening, let self, captureSession.pasteQueue === queue,
+                  queue.acceptsRequest(generation: generation), queue.entries.isEmpty else { return }
+            pasteQueueWindow?.close()
+        }
+        switch source {
+        case .card(let target):
+            Task { [weak self] in
+                if self?.queueCopySource == source {
+                    await self?.panel?.state.enqueueSelection(target, requestGeneration: generation)
+                }
+                closeIfStillEmpty()
+            }
+        case .external(let target):
+            captureSession.copySelectionToQueue(from: target, while: { [weak self] in self?.queueCopySource == source }) {
+                [weak self] message in
+                closeIfStillEmpty()
+                if let screen = NSScreen.main { self?.queueCopyToast.show(message, centeredOn: screen.visibleFrame) }
+            }
+        }
+    }
+
+    func showPasteQueue() {
         guard let coordinator = captureSession.pasteQueueCoordinator else { return }
-        if startCollectingIfOpening, pasteQueueWindow?.window?.isVisible != true, !coordinator.queue.isCollecting {
+        if pasteQueueWindow?.window?.isVisible != true, !coordinator.queue.isCollecting {
             _ = coordinator.queue.startCollecting()
         }
         if pasteQueueWindow == nil {
@@ -302,12 +320,6 @@ final class AppEnvironment {
         promptTemplateWindow = window
         let queueWindow = coordinator.formPresentation == .queueCompact ? pasteQueueWindow?.window : nil
         window.show(coordinator, adjacentTo: queueWindow)
-    }
-
-    func togglePasteQueueCollection() {
-        guard let queue = captureSession.pasteQueue else { return }
-        if queue.isCollecting { queue.pauseCollecting() } else { _ = queue.startCollecting() }
-        showPasteQueue(startCollectingIfOpening: false)
     }
 
     var canExportLibrary: Bool {
@@ -348,8 +360,7 @@ final class AppEnvironment {
     /// Enable Direct Paste… from the panel's menu, once the panel has closed, and Turn On Direct Paste… in Settings.
     /// Keeptide comes to the front and says what turning direct paste on takes. Open System Settings asks the system
     /// for access, which shows its own prompt the first time, and opens Accessibility settings where it does not grant
-    /// it; Cancel asks nothing. The system lets Keeptide see the access only once Keeptide reopens, which the alert
-    /// says and the panel and Settings say again until then.
+    /// it. Settings then checks the permission for the running app again.
     func showEnableDirectPaste() {
         panel?.close()
         activateApp()

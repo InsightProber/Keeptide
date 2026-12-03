@@ -118,9 +118,10 @@ Keeptide needs **macOS 26 or later** on **Apple silicon**.
    and follow the macOS permission prompt. On macOS 27.3 or later, select
    Keeptide under **System & App Protection Override**, then choose only the
    apps you want Keeptide to paste into. On macOS 27.0–27.2, use **Device Control
-   and Data Access**; on earlier versions, use **Accessibility**. Reopen
-   Keeptide after granting access. **Settings › General** shows whether direct
-   paste is on. Keeptide sends the paste; it cannot confirm that the app
+   and Data Access**; on earlier versions, use **Accessibility**. When you
+   return to Keeptide, **Settings › General** checks the permission again.
+   If it still shows **Off** after you grant access, quit and reopen Keeptide.
+   Keeptide sends the paste; it cannot confirm that the app
    received it.
 
 ### Quick access keys

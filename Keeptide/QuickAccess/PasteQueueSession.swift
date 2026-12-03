@@ -82,6 +82,9 @@ final class PasteQueueSession {
     private(set) var phase: PasteQueuePhase = .inactive { didSet { shortcutStateChanged?() } }
     @ObservationIgnored var shortcutStateChanged: (() -> Void)?
     private(set) var generation: UInt64 = 0
+    /// Changes only when this queue session ends. Async add requests can survive unrelated entry changes while
+    /// still being rejected after the queue is cleared, completed, or explicitly closed.
+    private(set) var requestGeneration: UInt64 = 0
     private(set) var collectionGeneration: UInt64 = 0
     private(set) var isCollecting = false
     var order: PasteQueueOrder = .firstInFirstOut
@@ -124,6 +127,10 @@ final class PasteQueueSession {
         isCollecting && observationGeneration == collectionGeneration
     }
 
+    func acceptsRequest(generation: UInt64) -> Bool {
+        generation == requestGeneration
+    }
+
     func enqueue(_ entry: PasteQueueEntry) {
         guard entry.storeIdentity == storeIdentity else { return }
         entries.append(entry)
@@ -156,7 +163,7 @@ final class PasteQueueSession {
         entries.removeAll()
         undoRemoval = nil
         generation &+= 1
-        phase = .inactive
+        finishEmptyQueue()
     }
 
     func stopAndClear() {
@@ -167,6 +174,7 @@ final class PasteQueueSession {
         undoClear = nil
         isCollecting = false
         generation &+= 1
+        requestGeneration &+= 1
         collectionGeneration &+= 1
         phase = .inactive
     }
@@ -195,7 +203,7 @@ final class PasteQueueSession {
         case .copied, .dispatched:
             activeUse = nil
             _ = remove(entryID: use.entryID, recordUndo: true)
-            phase = entries.isEmpty ? .inactive : .active
+            if !entries.isEmpty { phase = .active }
         case .copiedInstead(let fallback):
             activeUse = nil
             phase = .paused(.copiedInstead(fallback), entryID: use.entryID)
@@ -224,7 +232,7 @@ final class PasteQueueSession {
     func confirmManuallyPasted(entryID: UUID) {
         guard case .paused(.copiedInstead, let pausedID) = phase, pausedID == entryID else { return }
         _ = remove(entryID: entryID, recordUndo: true)
-        phase = entries.isEmpty ? .inactive : .active
+        if !entries.isEmpty { phase = .active }
     }
 
     func undoLastRemoval() {
@@ -261,12 +269,23 @@ final class PasteQueueSession {
         generation &+= 1
         if activeUse == nil {
             if entries.isEmpty {
-                phase = .inactive
+                finishEmptyQueue()
             } else if case .paused(_, let pausedID) = phase, pausedID == entryID {
                 phase = .active
             }
         }
         return true
+    }
+
+    /// Ending the last queued item ends collection as well. An empty queue that was explicitly put into collection
+    /// mode is left alone until its first asynchronous capture arrives.
+    private func finishEmptyQueue() {
+        if isCollecting {
+            isCollecting = false
+            collectionGeneration &+= 1
+        }
+        requestGeneration &+= 1
+        phase = .inactive
     }
 }
 
@@ -331,14 +350,14 @@ final class PasteQueueCoordinator {
             || target?.processIdentifier == ProcessInfo.processInfo.processIdentifier ? nil : target
         guard let entry = queue.entries.first(where: { $0.id == entryID }),
               let use = queue.beginUse(entryID: entryID, action: action, target: target) else { return }
-        guard await validate(entry) else {
-            guard queue.accepts(useID: use.id) else { return }
+        let isValid = await validate(entry)
+        guard queue.accepts(useID: use.id) else { return }
+        guard isValid else {
             queue.finish(useID: use.id, outcome: .refused(.stale))
             onOutcome?(use.id, .refused(.stale))
             return
         }
         if entry.expectedMemoKind == .promptTemplate {
-            guard queue.accepts(useID: use.id) else { return }
             guard let useTemplate else {
                 queue.finish(useID: use.id, outcome: .refused(.contentUnavailable))
                 onOutcome?(use.id, .refused(.contentUnavailable))

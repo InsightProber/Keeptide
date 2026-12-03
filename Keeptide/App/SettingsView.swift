@@ -345,24 +345,16 @@ struct SettingsView: View {
         )
     }
 
-    /// Whether Return can paste into the app the panel was opened from, and the one thing to do about it: allow
-    /// Keeptide, or reopen it once allowed.
+    /// Shows this process's current permission to send the paste keystroke.
     private func directPasteSection(_ state: DirectPasteAccessState) -> some View {
         Section {
             LabeledContent("Paste into the app you were using") {
                 Text(Self.directPasteStatus(state))
                     .accessibilityIdentifier("DirectPasteStatus")
             }
-            switch state {
-            case .off:
+            if state == .off {
                 Button("Turn On Direct Paste…", action: model.directPaste.turnOn)
                     .accessibilityIdentifier("TurnOnDirectPasteButton")
-            case .awaitsReopen:
-                Button("Quit Keeptide", action: model.directPaste.quit)
-                    .help("Open Keeptide again to finish turning on direct paste.")
-                    .accessibilityIdentifier("QuitToFinishDirectPasteButton")
-            case .on:
-                EmptyView()
             }
         } header: {
             Text("Direct Paste")
@@ -374,7 +366,6 @@ struct SettingsView: View {
     static func directPasteStatus(_ state: DirectPasteAccessState) -> String {
         switch state {
         case .on: "On"
-        case .awaitsReopen: "Reopen Keeptide to finish"
         case .off: "Off"
         }
     }

@@ -176,7 +176,7 @@ final class QuickAccessSnapshotTests: XCTestCase {
         let row = try XCTUnwrap(controller.state.selection.rows.first { $0.title == "周报开头" })
         controller.state.select(row.id)
         let target = try XCTUnwrap(controller.state.copyTarget)
-        await controller.state.enqueueSelection(target)
+        await controller.state.enqueueSelection(target, requestGeneration: queue.requestGeneration)
         try await SearchTestSupport.waitUntil { controller.state.pasteQueue?.nextEntry?.displayTitle == "周报开头" }
         let window = try XCTUnwrap(controller.window)
         let strip = try XCTUnwrap(window.contentView.flatMap { views(QuickAccessStripView.self, in: $0).first })

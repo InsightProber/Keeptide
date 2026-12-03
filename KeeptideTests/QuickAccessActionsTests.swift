@@ -97,27 +97,6 @@ final class QuickAccessActionsTests: XCTestCase {
         }
     }
 
-    func testWhileAccessAwaitsAReopenTheHintSaysToReopenKeeptide() {
-        // Access granted in System Settings reaches Keeptide only once it reopens, so the panel says so.
-        for (target, kind) in [(PasteTarget.textEdit, ContentKind.text), (.terminal, .image), (.terminal, .text)] {
-            let waiting = QuickAccessActions.make(target: target, availability: .copy(.notPermitted), kind: kind,
-                                                  awaitsReopen: true)
-            XCTAssertEqual(waiting.hint, "Reopen Keeptide to finish turning on direct paste",
-                           "\(target.name), \(kind)")
-            XCTAssertTrue(waiting.offersEnableDirectPaste, "\(target.name), \(kind)")
-            let off = QuickAccessActions.make(target: target, availability: .copy(.notPermitted), kind: kind,
-                                              awaitsReopen: false)
-            XCTAssertEqual(off.hint, "Direct paste is off", "\(target.name), \(kind)")
-        }
-        // A reopen changes nothing for the other reasons.
-        XCTAssertEqual(QuickAccessActions.make(target: .textEdit, availability: .copy(.secureInput), kind: .text,
-                                               awaitsReopen: true).hint, "Secure input is on")
-        XCTAssertNil(QuickAccessActions.make(target: .textEdit, availability: .copy(.targetChanged), kind: .text,
-                                             awaitsReopen: true).hint)
-        XCTAssertNil(QuickAccessActions.make(target: .textEdit, availability: .paste(.textEdit), kind: .text,
-                                             awaitsReopen: true).hint)
-    }
-
     func testConfirmTitlesFollowTheReviewDelivery() {
         XCTAssertEqual(QuickAccessActions.confirmTitle(for: review(delivery: .paste, targetName: "Terminal")),
                        "Confirm Paste into Terminal")

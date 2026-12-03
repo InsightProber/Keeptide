@@ -394,7 +394,7 @@ final class QuickAccessUITests: XCTestCase {
         XCTAssertEqual(filter.value as? String, "Favorites", app.debugDescription)
     }
 
-    func testAddingTheSelectedHistoryCardOpensTheQueueAndCanBeUndoneAfterRemoval() throws {
+    func testAddingTheSelectedHistoryCardOpensTheQueueAndRemovingTheLastRowClosesIt() throws {
         let app = launchKeeptide()
         let frames = try openPanel(app)
         let selected = clip("Synthetic alpha note", in: frames)
@@ -430,12 +430,6 @@ final class QuickAccessUITests: XCTestCase {
         remove.click()
         XCTAssertTrue(queued.waitForNonExistence(timeout: 5))
 
-        actions.click()
-        let undo = app.menuItems["PasteQueueUndoRemoval"]
-        XCTAssertTrue(undo.waitForExistence(timeout: 5), app.debugDescription)
-        undo.click()
-        XCTAssertTrue(queued.waitForExistence(timeout: 5), panel.debugDescription)
-        panel.buttons["PasteQueueEnd"].click()
         XCTAssertTrue(panel.waitForNonExistence(timeout: 5))
     }
 
@@ -464,6 +458,7 @@ final class QuickAccessUITests: XCTestCase {
 
         XCTAssertEqual(copiedText(host: host), "Synthetic alpha note")
         XCTAssertTrue(queued.waitForNonExistence(timeout: 5), panel.debugDescription)
+        XCTAssertTrue(panel.waitForNonExistence(timeout: 5))
     }
 
     func testSaveToCollectionFromTheActionsMenuPutsTheClipThere() throws {

@@ -1187,13 +1187,19 @@ final class AppLaunchTests: XCTestCase {
 
         // While new copies are kept, the menu has no switch and says nothing about them.
         func items(saying line: String) -> [String] {
-            ["Open Quick Access", "Open Library", "Settings…", "Show Welcome", "—",
-             "Paste Queue · 0", "Collect new copies", "Use order", "Show Queue Window", "—", line,
+            ["Open Quick Access", "Open Library", "Settings…", "Show Welcome", "—", line,
              "iCloud: Not available in this build", "—",
              "Global shortcut disabled for this test run — open Quick Access here", "—", "Quit Keeptide"]
         }
         let kept = items(saying: "hidden")
         XCTAssertEqual(opened(), kept)
+
+        // Starting a queue leaves the menu and its icon alone.
+        let queue = try XCTUnwrap(environment.captureSession.pasteQueue)
+        queue.startCollecting()
+        XCTAssertEqual(opened(), kept)
+        XCTAssertEqual(bar.statusButton?.title, "")
+        queue.stopAndClear()
 
         // A copy the system does not let Keeptide read: one line says why, and cannot be chosen.
         clipboard.deniesAccess = true
@@ -6669,16 +6675,34 @@ final class AppLaunchTests: XCTestCase {
         environment.applicationDidBecomeActive()
         XCTAssertEqual(directPaste.state, .off)
 
-        // Settings turns it on as the panel's Enable Direct Paste… does, and the grant waits for Keeptide to reopen.
+        // Settings opens the system flow as the panel's Enable Direct Paste… does. The request itself is not proof
+        // that permission changed, so the status remains off while the real system check remains false.
         directPaste.turnOn()
         XCTAssertEqual(alerts, 1)
         XCTAssertEqual(fake.accessRequests, 1)
-        XCTAssertEqual(directPaste.state, .awaitsReopen)
+        XCTAssertEqual(fake.settingsOpened, 1)
+        XCTAssertEqual(directPaste.state, .off)
 
-        // Reopened with access, Keeptide reads it again when it becomes active.
+        // Returning from System Settings without changing anything is another real read and remains off. Refreshing
+        // observes only; it never asks again or opens System Settings again.
+        environment.applicationDidBecomeActive()
+        XCTAssertEqual(directPaste.state, .off)
+        XCTAssertEqual(fake.accessRequests, 1)
+        XCTAssertEqual(fake.settingsOpened, 1)
+
+        // Once the system reports access, returning to Keeptide reads On without repeating the request flow.
         fake.permitted = true
         environment.applicationDidBecomeActive()
         XCTAssertEqual(directPaste.state, .on)
+        XCTAssertEqual(fake.accessRequests, 1)
+        XCTAssertEqual(fake.settingsOpened, 1)
+
+        // Revoking access is read the same way. The next foreground refresh goes back to Off and has no side effect.
+        fake.permitted = false
+        environment.applicationDidBecomeActive()
+        XCTAssertEqual(directPaste.state, .off)
+        XCTAssertEqual(fake.accessRequests, 1)
+        XCTAssertEqual(fake.settingsOpened, 1)
     }
 
     func testEnableDirectPasteExplainsWhatItTakesBeforeAskingForAccess() async throws {
@@ -6738,10 +6762,10 @@ final class AppLaunchTests: XCTestCase {
         XCTAssertFalse(panel.isSessionOpen)
         XCTAssertEqual(fake.accessRequests, 1)
         XCTAssertEqual(fake.settingsOpened, 1)
-        // Keeptide sees the access only once it reopens, which the toolbar says until then.
+        // Merely opening System Settings leaves the toolbar on the state Keeptide can actually read.
         panel.show()
         _ = try await toolbarSaying(.action(title: "Copy", enabled: true,
-                                            hint: "Reopen Keeptide to finish turning on direct paste"), in: panel)
+                                            hint: "Direct paste is off"), in: panel)
 
         // Chosen with Return, the item waits for it to come up: held, its repeats would press the alert's default
         // button.

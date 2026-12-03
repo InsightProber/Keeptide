@@ -351,6 +351,16 @@ final class PanelController: NSWindowController, NSWindowDelegate {
         }
     }
 
+    /// Capture the queue session at the moment of the click or shortcut, before any asynchronous metadata reads.
+    private func enqueueSelection(_ target: QuickAccessState.CopyTarget) {
+        guard let queue = state.pasteQueue else { return }
+        let generation = queue.requestGeneration
+        Task { [weak self] in
+            guard let self, state.pasteQueue === queue else { return }
+            await state.enqueueSelection(target, requestGeneration: generation)
+        }
+    }
+
     /// Lays the panel out for the state, then brings the AppKit views up to date: what they show and what
     /// their keys mean.
     private func update() {
@@ -358,7 +368,7 @@ final class PanelController: NSWindowController, NSWindowDelegate {
             guard let self else { return }
             self.state.select(id)
             guard let target = self.state.copyTarget, target.ref == id.ref else { return }
-            Task { [weak self] in await self?.state.enqueueSelection(target) }
+            self.enqueueSelection(target)
         }
         strip.queuedRefs = Set(state.pasteQueue?.entries.map(\.ref) ?? [])
         layoutPanel()
@@ -1199,10 +1209,8 @@ final class PanelController: NSWindowController, NSWindowDelegate {
             case .nameSnippet: nameSelectedSnippet()
             case .addToPasteQueue:
                 if let target = state.copyTarget {
-                    Task { [weak self] in
-                        await self?.state.enqueueSelection(target)
-                        self?.onShowPasteQueue?()
-                    }
+                    onShowPasteQueue?()
+                    enqueueSelection(target)
                 }
             case .saveToCollection(let collection): saveSelected(into: collection)
             case .undoSave: undoSave()

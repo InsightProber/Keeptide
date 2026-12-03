@@ -39,13 +39,17 @@ final class QuickAccessStateTests: XCTestCase {
         try await settled(state)
         let target = try XCTUnwrap(state.copyTarget)
 
-        await state.enqueueSelection(target)
-        await state.enqueueSelection(target)
+        let generation = queue.requestGeneration
+        await state.enqueueSelection(target, requestGeneration: generation)
+        await state.enqueueSelection(target, requestGeneration: generation)
 
         XCTAssertEqual(queue.entries.count, 2)
         XCTAssertEqual(Set(queue.entries.map(\.id)).count, 2)
         XCTAssertEqual(queue.entries.map(\.ref), [target.ref, target.ref])
         XCTAssertEqual(queue.entries.map(\.storeIdentity), [identity, identity])
+        queue.stopAndClear()
+        await state.enqueueSelection(target, requestGeneration: generation)
+        XCTAssertTrue(queue.entries.isEmpty, "A pending selection cannot repopulate a closed queue.")
     }
 
     func testMalformedExplicitTemplateNeverFallsThroughToOrdinaryPasteOrCopy() async throws {
@@ -4254,7 +4258,7 @@ final class QuickAccessStateTests: XCTestCase {
         XCTAssertEqual(events.completions, [])
     }
 
-    func testAfterAskingForAccessTheNextShowingSaysToReopenKeeptide() async throws {
+    func testAfterAskingForAccessTheNextShowingStillReportsTheSystemState() async throws {
         let fake = FakeDirectPasteSystem()
         fake.permitted = false
         let fixture = try makeFixture(system: fake.system)
@@ -4265,15 +4269,16 @@ final class QuickAccessStateTests: XCTestCase {
         XCTAssertEqual(state.directPaste, .copy(.notPermitted))
         XCTAssertEqual(state.actions.hint, "Direct paste is off")
 
-        // Access is granted in System Settings, which this run of Keeptide cannot see yet.
+        // Opening System Settings is not proof that access changed.
         state.requestDirectPasteAccess()
         state.close()
         state.open()
         try await settled(state)
 
         XCTAssertEqual(fake.accessRequests, 1)
+        XCTAssertEqual(fake.settingsOpened, 1)
         XCTAssertEqual(state.directPaste, .copy(.notPermitted))
-        XCTAssertEqual(state.actions.hint, "Reopen Keeptide to finish turning on direct paste")
+        XCTAssertEqual(state.actions.hint, "Direct paste is off")
         XCTAssertTrue(state.actions.offersEnableDirectPaste)
     }
 

@@ -69,10 +69,65 @@ final class PasteQueueSessionTests: XCTestCase {
         XCTAssertTrue(queue.acceptsCapture(observationGeneration: current))
     }
 
+    func testEmptyCollectingQueueKeepsItsPendingFirstAddAlive() {
+        let queue = makeQueue()
+        _ = queue.startCollecting()
+        let request = queue.requestGeneration
+
+        XCTAssertTrue(queue.entries.isEmpty)
+        XCTAssertTrue(queue.isCollecting)
+        XCTAssertTrue(queue.acceptsRequest(generation: request))
+        XCTAssertEqual(queue.phase, .active)
+    }
+
+    func testFreshRequestCanAddTheFirstItemBeforeCollectionStarts() {
+        let queue = makeQueue()
+
+        XCTAssertEqual(queue.phase, .inactive)
+        XCTAssertTrue(queue.acceptsRequest(generation: queue.requestGeneration))
+    }
+
+    func testPendingAddSurvivesEntryChangesUntilTheQueueActuallyEnds() {
+        let queue = makeQueue()
+        _ = queue.startCollecting()
+        let request = queue.requestGeneration
+        let first = entry(byte: 1), second = entry(byte: 2)
+        queue.enqueue(first)
+        queue.enqueue(second)
+
+        XCTAssertTrue(queue.remove(entryID: first.id))
+        XCTAssertEqual(queue.entries.map(\.id), [second.id])
+        XCTAssertTrue(queue.isCollecting)
+        XCTAssertTrue(queue.acceptsRequest(generation: request))
+
+        XCTAssertTrue(queue.remove(entryID: second.id))
+        XCTAssertTrue(queue.entries.isEmpty)
+        XCTAssertFalse(queue.isCollecting)
+        XCTAssertFalse(queue.acceptsRequest(generation: request))
+        XCTAssertEqual(queue.phase, .inactive)
+    }
+
+    func testClearingQueueStopsCollectionAndInvalidatesPendingAdds() {
+        let queue = makeQueue()
+        _ = queue.startCollecting()
+        queue.enqueue(entry(byte: 1))
+        let request = queue.requestGeneration
+        let observation = try! XCTUnwrap(queue.captureObservationGeneration)
+
+        queue.clear()
+
+        XCTAssertTrue(queue.entries.isEmpty)
+        XCTAssertFalse(queue.isCollecting)
+        XCTAssertFalse(queue.acceptsRequest(generation: request))
+        XCTAssertFalse(queue.acceptsCapture(observationGeneration: observation))
+        XCTAssertEqual(queue.phase, .inactive)
+    }
+
     func testStopInvalidatesUseAndCaptureGeneration() {
         let queue = makeQueue()
         let value = entry(byte: 1)
         let collection = queue.startCollecting()
+        let request = queue.requestGeneration
         queue.enqueue(value)
         let use = queue.beginUse(entryID: value.id, action: .paste, target: nil)!
         queue.stopAndClear()
@@ -80,6 +135,52 @@ final class PasteQueueSessionTests: XCTestCase {
         XCTAssertEqual(queue.phase, .inactive)
         XCTAssertTrue(queue.entries.isEmpty)
         XCTAssertFalse(queue.acceptsCapture(observationGeneration: collection))
+        XCTAssertFalse(queue.acceptsRequest(generation: request))
+    }
+
+    func testSuccessfulUseOnlyEndsCollectionAfterTheLastItem() {
+        let queue = makeQueue()
+        _ = queue.startCollecting()
+        let first = entry(byte: 1), second = entry(byte: 2)
+        queue.enqueue(first)
+        queue.enqueue(second)
+        let request = queue.requestGeneration
+
+        let firstUse = try! XCTUnwrap(queue.beginUse(entryID: first.id, action: .paste, target: nil))
+        queue.finish(useID: firstUse.id, outcome: .dispatched(.textEdit))
+        XCTAssertEqual(queue.entries.map(\.id), [second.id])
+        XCTAssertTrue(queue.isCollecting)
+        XCTAssertTrue(queue.acceptsRequest(generation: request))
+        XCTAssertEqual(queue.phase, .active)
+
+        let secondUse = try! XCTUnwrap(queue.beginUse(entryID: second.id, action: .paste, target: nil))
+        queue.finish(useID: secondUse.id, outcome: .dispatched(.textEdit))
+        XCTAssertTrue(queue.entries.isEmpty)
+        XCTAssertFalse(queue.isCollecting)
+        XCTAssertFalse(queue.acceptsRequest(generation: request))
+        XCTAssertEqual(queue.phase, .inactive)
+    }
+
+    func testFailedAndCancelledUseKeepEntryCollectionAndPendingAdds() {
+        let queue = makeQueue()
+        _ = queue.startCollecting()
+        let value = entry(byte: 1)
+        queue.enqueue(value)
+        let request = queue.requestGeneration
+
+        let refused = try! XCTUnwrap(queue.beginUse(entryID: value.id, action: .paste, target: nil))
+        queue.finish(useID: refused.id, outcome: .refused(.stale))
+        XCTAssertEqual(queue.entries.map(\.id), [value.id])
+        XCTAssertTrue(queue.isCollecting)
+        XCTAssertTrue(queue.acceptsRequest(generation: request))
+
+        queue.resume()
+        let cancelled = try! XCTUnwrap(queue.beginUse(entryID: value.id, action: .paste, target: nil))
+        queue.cancel(useID: cancelled.id)
+        XCTAssertEqual(queue.entries.map(\.id), [value.id])
+        XCTAssertTrue(queue.isCollecting)
+        XCTAssertTrue(queue.acceptsRequest(generation: request))
+        XCTAssertEqual(queue.phase, .active)
     }
 
     func testActiveEntryCannotBeRemovedMovedOrCleared() {
@@ -149,6 +250,51 @@ final class PasteQueueSessionTests: XCTestCase {
         XCTAssertNil(fixture.board.string(forType: .string))
         XCTAssertEqual(queue.phase, .inactive)
         XCTAssertTrue(queue.entries.isEmpty)
+    }
+
+    func testClosingAndReopeningDuringValidationCannotDeliverTheOldUse() async throws {
+        let fixture = try PasteFixture(self)
+        let oldRef = try await fixture.insert([[(("public.utf8-plain-text"), Data("old".utf8))]])
+        let newRef = try await fixture.insert([[(("public.utf8-plain-text"), Data("new".utf8))]])
+        let identity = try await fixture.controller.identity()
+        let fake = FakeDirectPasteSystem()
+        let gate = PasteReadGate()
+        let started = expectation(description: "queue validation started")
+        let queue = PasteQueueSession(storeIdentity: identity)
+        let coordinator = PasteQueueCoordinator(
+            queue: queue,
+            paste: fixture.service(system: fake.system),
+            validate: { _ in
+                started.fulfill()
+                await gate.wait()
+                return true
+            }
+        )
+        let old = PasteQueueEntry(storeIdentity: identity, ref: oldRef, expectedKind: .text, source: .manual)
+        queue.enqueue(old)
+        let panel = PasteQueuePanelController(coordinator: coordinator)
+        addTeardownBlock { panel.close() }
+        panel.show()
+        let changeCount = fixture.board.changeCount
+
+        let pending = Task {
+            await coordinator.take(entryID: old.id, action: .paste, target: .textEdit)
+        }
+        await fulfillment(of: [started], timeout: 3)
+        panel.close()
+        let replacement = PasteQueueEntry(
+            storeIdentity: identity, ref: newRef, expectedKind: .text, displayTitle: "Replacement", source: .manual
+        )
+        queue.enqueue(replacement)
+        panel.show()
+        await gate.open()
+        await pending.value
+
+        XCTAssertEqual(fixture.board.changeCount, changeCount)
+        XCTAssertEqual(fake.sent, [])
+        XCTAssertEqual(queue.entries.map(\.id), [replacement.id])
+        XCTAssertEqual(queue.phase, .active)
+        XCTAssertEqual(panel.window?.isVisible, true)
     }
 
     func testExplicitFinderTargetCopiesWithoutSendingPasteKeys() async throws {
@@ -287,12 +433,13 @@ final class PasteQueueSessionTests: XCTestCase {
         panel.show()
         XCTAssertEqual(panel.window?.isVisible, true)
 
-        try queueButton(labelPrefix: "First", in: panel).performClick(nil)
+        // A row click pastes that exact item, even when it is not next in FIFO order.
+        try queueButton(labelPrefix: "Second", in: panel).performClick(nil)
         try await SearchTestSupport.waitUntil { fake.sent.count == 1 }
-        XCTAssertEqual(queue.entries.map(\.id), [second.id])
+        XCTAssertEqual(queue.entries.map(\.id), [first.id])
         XCTAssertEqual(panel.window?.isVisible, true, "The same nonactivating queue panel should return for the rest")
 
-        try queueButton(labelPrefix: "Second", in: panel).performClick(nil)
+        try queueButton(labelPrefix: "First", in: panel).performClick(nil)
         try await SearchTestSupport.waitUntil { fake.sent.count == 2 }
         XCTAssertTrue(queue.entries.isEmpty)
         XCTAssertEqual(panel.window?.isVisible, false, "The panel may stay hidden once the final item succeeds")
@@ -324,10 +471,60 @@ final class PasteQueueSessionTests: XCTestCase {
         await fulfillment(of: [started], timeout: 3)
         panel.close()
         await gate.open()
-        try await SearchTestSupport.waitUntil { fake.sent.count == 1 }
+        try await Task.sleep(for: .milliseconds(200))
 
         XCTAssertEqual(panel.window?.isVisible, false)
         XCTAssertTrue(queue.entries.isEmpty)
+        XCTAssertEqual(fake.sent, [], "Closing the queue must cancel the hidden in-flight delivery")
+    }
+
+    func testEmptyCollectingQueuePanelStaysOpenForItsPendingFirstCapture() async throws {
+        let fixture = try PasteFixture(self)
+        let queue = PasteQueueSession(storeIdentity: identity)
+        _ = queue.startCollecting()
+        let panel = PasteQueuePanelController(
+            coordinator: PasteQueueCoordinator(queue: queue, paste: fixture.service(system: .unavailable))
+        )
+        addTeardownBlock { panel.close() }
+
+        panel.show()
+        try await Task.sleep(for: .milliseconds(50))
+
+        XCTAssertEqual(panel.window?.isVisible, true)
+        XCTAssertTrue(queue.entries.isEmpty)
+        XCTAssertTrue(queue.isCollecting)
+
+        queue.enqueue(entry(byte: 1))
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(panel.window?.isVisible, true)
+        XCTAssertEqual(queue.entries.count, 1)
+    }
+
+    func testRemovingOrClearingTheLastItemClosesTheQueuePanel() async throws {
+        let fixture = try PasteFixture(self)
+        for clears in [false, true] {
+            let queue = PasteQueueSession(storeIdentity: identity)
+            _ = queue.startCollecting()
+            let queued = entry(byte: clears ? 2 : 1)
+            queue.enqueue(queued)
+            let panel = PasteQueuePanelController(
+                coordinator: PasteQueueCoordinator(queue: queue, paste: fixture.service(system: .unavailable))
+            )
+            panel.show()
+
+            if clears {
+                queue.clear()
+            } else {
+                XCTAssertTrue(queue.remove(entryID: queued.id))
+            }
+            try await SearchTestSupport.waitUntil { panel.window?.isVisible == false }
+
+            XCTAssertTrue(queue.entries.isEmpty, clears ? "clear" : "remove")
+            XCTAssertFalse(queue.isCollecting, clears ? "clear" : "remove")
+            XCTAssertEqual(queue.phase, .inactive, clears ? "clear" : "remove")
+            queue.undoLastRemoval()
+            XCTAssertTrue(queue.entries.isEmpty, "An ended window cannot restore items into the next queue.")
+        }
     }
 
     func testQueuePanelAddOpensThePickerWithExplicitInstructions() throws {
@@ -407,18 +604,105 @@ final class PasteQueueSessionTests: XCTestCase {
                            "Short and long titles must keep the type icon aligned at the trailing edge.")
         }
 
-        let next = try XCTUnwrap(allViews(in: content).first {
+        XCTAssertFalse(allViews(in: content).contains {
             $0.accessibilityIdentifier() == "PasteQueueNext"
         })
-        let count = try XCTUnwrap(allViews(in: content).compactMap { $0 as? NSTextField }.first {
+        let count = try XCTUnwrap(allViews(in: content).first {
             $0.accessibilityIdentifier() == "PasteQueueCount"
         })
         let more = try XCTUnwrap(allViews(in: content).compactMap { $0 as? NSButton }.first {
             $0.accessibilityIdentifier() == "PasteQueueMore"
         })
-        XCTAssertFalse(next.isHidden)
-        XCTAssertTrue(count.stringValue.hasPrefix("12"))
+        XCTAssertEqual(count.accessibilityLabel(), "12 items in queue")
         XCTAssertGreaterThanOrEqual(more.menu?.items.count ?? 0, 5)
+    }
+
+    func testQueuePanelMarksOnlyTheDefaultVisibleItemForFIFOAndLIFO() throws {
+        let fixture = try PasteFixture(self)
+        let queue = PasteQueueSession(storeIdentity: identity)
+        let entries = [
+            queueEntry(byte: 1, title: "First"),
+            queueEntry(byte: 2, title: "Second"),
+            queueEntry(byte: 3, title: "Third"),
+        ]
+        entries.forEach(queue.enqueue)
+
+        func assertPresentation(order: PasteQueueOrder, defaultEntry: PasteQueueEntry) throws {
+            queue.order = order
+            let controller = PasteQueuePanelController(
+                coordinator: PasteQueueCoordinator(queue: queue, paste: fixture.service(system: .unavailable)))
+            addTeardownBlock { controller.close() }
+            let content = try XCTUnwrap(controller.window?.contentView)
+            content.layoutSubtreeIfNeeded()
+            let rows = allViews(in: content).compactMap { $0 as? NSButton }.filter {
+                $0.accessibilityIdentifier().hasPrefix("PasteQueueEntry-")
+            }
+            XCTAssertEqual(rows.count, entries.count)
+            XCTAssertFalse(allViews(in: content).contains {
+                $0.accessibilityIdentifier() == "PasteQueueNext"
+            })
+            XCTAssertEqual(
+                rows.filter { ($0.accessibilityLabel() ?? "").contains("default Command-V item") }.count,
+                1
+            )
+            let defaultRow = try XCTUnwrap(rows.first {
+                $0.accessibilityIdentifier() == "PasteQueueEntry-\(defaultEntry.id.uuidString)"
+            })
+            XCTAssertTrue((defaultRow.accessibilityLabel() ?? "").contains("default Command-V item"))
+            XCTAssertEqual(defaultRow.layer?.borderWidth, 1)
+            XCTAssertTrue(rows.allSatisfy { $0.isEnabled && $0.target != nil && $0.action != nil })
+
+            let header = try XCTUnwrap(allViews(in: content).first {
+                $0.accessibilityIdentifier() == "PasteQueueHeader"
+            })
+            let count = try XCTUnwrap(allViews(in: content).first {
+                $0.accessibilityIdentifier() == "PasteQueueCount"
+            })
+            XCTAssertEqual(count.accessibilityRole(), .staticText)
+            XCTAssertTrue(count.isAccessibilityElement())
+            let firstPosition = try XCTUnwrap(allViews(in: content).first {
+                $0.accessibilityIdentifier() == "PasteQueueEntryPosition-\(defaultEntry.id.uuidString)"
+            })
+            XCTAssertFalse(firstPosition.isAccessibilityElement())
+            let countCenter = count.convert(
+                NSPoint(x: count.bounds.midX, y: count.bounds.midY), to: header)
+            let positionCenter = firstPosition.convert(
+                NSPoint(x: firstPosition.bounds.midX, y: firstPosition.bounds.midY), to: defaultRow)
+            XCTAssertEqual(countCenter.y, header.bounds.midY, accuracy: 0.5)
+            XCTAssertEqual(positionCenter.y, defaultRow.bounds.midY, accuracy: 0.5)
+        }
+
+        try assertPresentation(order: .firstInFirstOut, defaultEntry: entries[0])
+        try assertPresentation(order: .lastInFirstOut, defaultEntry: entries[2])
+    }
+
+    func testQueueCountGlyphsAreCenteredInsideOneAndTwoDigitCapsules() throws {
+        let fixture = try PasteFixture(self)
+        for entryCount in [1, 12] {
+            let queue = PasteQueueSession(storeIdentity: identity)
+            for index in 0..<entryCount {
+                queue.enqueue(queueEntry(byte: UInt8(index), title: "Item \(index + 1)"))
+            }
+            let controller = PasteQueuePanelController(
+                coordinator: PasteQueueCoordinator(queue: queue, paste: fixture.service(system: .unavailable)))
+            addTeardownBlock { controller.close() }
+            let window = try XCTUnwrap(controller.window)
+            window.appearance = NSAppearance(named: .aqua)
+            controller.show()
+            window.display()
+            let content = try XCTUnwrap(window.contentView)
+            content.layoutSubtreeIfNeeded()
+            content.display()
+            let count = try XCTUnwrap(allViews(in: content).first {
+                $0.accessibilityIdentifier() == "PasteQueueCount"
+            })
+
+            let glyph = try glyphBounds(in: count)
+            XCTAssertEqual(glyph.midX, count.bounds.midX, accuracy: 1,
+                           "\(entryCount)-digit queue count must be visually centered horizontally")
+            XCTAssertEqual(glyph.midY, count.bounds.midY, accuracy: 1,
+                           "\(entryCount)-digit queue count must be visually centered vertically")
+        }
     }
 
     func testQueuePanelTitleDragHandleWinsTheNativeWindowHitTest() throws {
@@ -460,7 +744,7 @@ final class PasteQueueSessionTests: XCTestCase {
         XCTAssertEqual(window.frame.origin.y, originalOrigin.y + 12, accuracy: 1)
     }
 
-    func testQueuePanelCopiedInsteadRetainsTheItemUntilTheRecoveryActionConfirmsItWasPasted() throws {
+    func testQueuePanelCopiedInsteadRetainsTheItemUntilTheRecoveryActionConfirmsItWasPasted() async throws {
         let fixture = try PasteFixture(self)
         let queue = PasteQueueSession(storeIdentity: identity)
         let queued = entry(byte: 1)
@@ -471,6 +755,7 @@ final class PasteQueueSessionTests: XCTestCase {
         let panel = PasteQueuePanelController(coordinator: coordinator)
         addTeardownBlock { panel.close() }
         let content = try XCTUnwrap(panel.window?.contentView)
+        panel.show()
 
         let alert = try XCTUnwrap(allViews(in: content).first {
             $0.accessibilityIdentifier() == "PasteQueueRecoveryAlert"
@@ -488,23 +773,54 @@ final class PasteQueueSessionTests: XCTestCase {
         XCTAssertEqual(queue.entries.map(\.id), [queued.id])
 
         manual.performClick(nil)
+        try await SearchTestSupport.waitUntil { panel.window?.isVisible == false }
 
         XCTAssertTrue(queue.entries.isEmpty)
         XCTAssertEqual(queue.phase, .inactive)
+        XCTAssertEqual(panel.window?.isVisible, false)
     }
 
-    func testQueuePanelKeepsItsMovedTopEdgeWhileSizingToContentAndClosingRetainsItems() async throws {
+    func testRemovingARefusedStaleItemClosesTheNowEmptyQueue() async throws {
+        let fixture = try PasteFixture(self)
+        let queue = PasteQueueSession(storeIdentity: identity)
+        _ = queue.startCollecting()
+        let queued = entry(byte: 1)
+        queue.enqueue(queued)
+        let use = try XCTUnwrap(queue.beginUse(entryID: queued.id, action: .paste, target: nil))
+        queue.finish(useID: use.id, outcome: .refused(.stale))
+        let panel = PasteQueuePanelController(
+            coordinator: PasteQueueCoordinator(queue: queue, paste: fixture.service(system: .unavailable))
+        )
+        addTeardownBlock { panel.close() }
+        panel.show()
+        let remove = try XCTUnwrap(
+            allViews(in: try XCTUnwrap(panel.window?.contentView)).compactMap { $0 as? NSButton }.first {
+                $0.accessibilityIdentifier() == "PasteQueueManualDone"
+            }
+        )
+
+        remove.performClick(nil)
+        try await SearchTestSupport.waitUntil { panel.window?.isVisible == false }
+
+        XCTAssertTrue(queue.entries.isEmpty)
+        XCTAssertFalse(queue.isCollecting)
+        XCTAssertEqual(queue.phase, .inactive)
+    }
+
+    func testQueuePanelKeepsItsMovedTopEdgeWhileSizingAndClosingEndsTheQueue() async throws {
         let fixture = try PasteFixture(self)
         let queue = PasteQueueSession(storeIdentity: identity)
         let queued = entry(byte: 1)
         queue.enqueue(queued)
-        _ = queue.startCollecting()
+        let observation = queue.startCollecting()
+        let request = queue.requestGeneration
         let coordinator = PasteQueueCoordinator(queue: queue, paste: fixture.service(system: .unavailable))
         let panel = PasteQueuePanelController(coordinator: coordinator)
         addTeardownBlock { panel.close() }
         panel.show()
         let window = try XCTUnwrap(panel.window)
-        XCTAssertLessThan(window.frame.height, 320, "One queued item should not leave a large empty panel")
+        let oneRowHeight = window.frame.height
+        XCTAssertLessThan(oneRowHeight, 270, "One queued item should not leave a large empty panel")
         let movedOrigin = NSPoint(x: 140, y: 180)
         window.setFrameOrigin(movedOrigin)
         let movedTop = window.frame.maxY
@@ -518,7 +834,7 @@ final class PasteQueueSessionTests: XCTestCase {
         let third = entry(byte: 3)
         queue.enqueue(second)
         queue.enqueue(third)
-        try await SearchTestSupport.waitUntil { window.frame.height > 380 }
+        try await SearchTestSupport.waitUntil { window.frame.height >= oneRowHeight + 120 }
 
         XCTAssertEqual(window.frame.minX, movedOrigin.x, accuracy: 1)
         XCTAssertEqual(window.frame.maxY, movedTop, accuracy: 1, "Growing the queue must keep the dragged top edge fixed")
@@ -526,7 +842,10 @@ final class PasteQueueSessionTests: XCTestCase {
         panel.close()
 
         XCTAssertFalse(queue.isCollecting)
-        XCTAssertEqual(queue.entries.map(\.id), [queued.id, second.id, third.id])
+        XCTAssertTrue(queue.entries.isEmpty)
+        XCTAssertEqual(queue.phase, .inactive)
+        XCTAssertFalse(queue.acceptsCapture(observationGeneration: observation))
+        XCTAssertFalse(queue.acceptsRequest(generation: request))
     }
 
     func testQueuePanelRendersReferenceStatesFromSyntheticQueueData() async throws {
@@ -555,6 +874,9 @@ final class PasteQueueSessionTests: XCTestCase {
             coordinator: PasteQueueCoordinator(queue: three, paste: fixture.service(system: .unavailable))
         )
         try await attachPanelSnapshot(threePanel, named: "Queue-04-Three-Items")
+
+        three.order = .lastInFirstOut
+        try await attachPanelSnapshot(threePanel, named: "Queue-04-Three-Items-LIFO")
 
         let two = PasteQueueSession(storeIdentity: identity)
         _ = two.startCollecting()
@@ -605,7 +927,7 @@ final class PasteQueueSessionTests: XCTestCase {
         [threePanel, twoPanel, emptyPanel, pausedPanel, terminalPanel].forEach { $0.close() }
     }
 
-    func testQueuePanelShowsBriefCompletionFeedbackAfterLastSuccessfulPaste() async throws {
+    func testLastSuccessfulPasteClosesWithoutLeavingACompletionWindow() async throws {
         let fixture = try PasteFixture(self)
         let ref = try await fixture.insert([[("public.utf8-plain-text", Data("final queued item".utf8))]])
         let storeIdentity = try await fixture.controller.identity()
@@ -631,67 +953,12 @@ final class PasteQueueSessionTests: XCTestCase {
         row.performClick(nil)
         try await SearchTestSupport.waitUntil {
             fake.sent.count == 1 && queue.entries.isEmpty && panel.window?.isVisible == false
-                && panel.completionFeedbackWindow?.isVisible == true
         }
 
-        let toast = try XCTUnwrap(panel.completionFeedbackWindow)
-        XCTAssertFalse(toast.canBecomeKey)
-        XCTAssertFalse(toast.canBecomeMain)
-        XCTAssertTrue(toast.ignoresMouseEvents)
-        XCTAssertEqual(toast.accessibilityLabel(), WorkflowText.value(
-            "Queue complete · System ⌘V restored",
-            "本次队列已完成 · 已恢复系统 ⌘V"
-        ))
-        XCTAssertEqual(toast.frame.width, 326, accuracy: 0.5)
-        XCTAssertLessThanOrEqual(toast.frame.height, 250)
-        let completionViews = allViews(in: try XCTUnwrap(toast.contentView))
-        XCTAssertTrue(completionViews.contains {
-            $0.accessibilityIdentifier() == "PasteQueueCompletionTitle"
-                && $0.accessibilityLabel() == WorkflowText.value("Paste Queue", "粘贴队列")
+        XCTAssertFalse(queue.isCollecting)
+        XCTAssertFalse(NSApp.windows.contains {
+            $0.identifier?.rawValue == "PasteQueueCompletionPanel" && $0.isVisible
         })
-        XCTAssertTrue(completionViews.contains {
-            $0.accessibilityIdentifier() == "PasteQueueCompletionMessage"
-                && $0.accessibilityLabel() == WorkflowText.value("Queue complete", "本次队列已完成")
-        })
-        XCTAssertTrue(completionViews.contains {
-            $0.accessibilityIdentifier() == "PasteQueueCompletionDetail"
-                && $0.accessibilityLabel() == WorkflowText.value(
-                    "No items remain in the queue.",
-                    "队列现在为空，可以继续正常粘贴。"
-                )
-        })
-        XCTAssertTrue(completionViews.contains {
-            $0.accessibilityIdentifier() == "PasteQueueCompletionSystemPaste"
-                && $0.accessibilityLabel() == WorkflowText.value(
-                    "Normal system ⌘V restored",
-                    "系统普通 ⌘V 已恢复"
-                )
-        })
-        for identifier in ["PasteQueueCompletionMessage", "PasteQueueCompletionDetail"] {
-            let view = try XCTUnwrap(completionViews.first {
-                $0.accessibilityIdentifier() == identifier
-            })
-            let frame = view.convert(view.bounds, to: toast.contentView)
-            XCTAssertEqual(frame.midX, toast.contentView?.bounds.midX ?? 0, accuracy: 1)
-        }
-        for identifier in ["PasteQueueCompletionTopSeparator", "PasteQueueCompletionBottomSeparator"] {
-            let view = try XCTUnwrap(completionViews.first {
-                $0.accessibilityIdentifier() == identifier
-            })
-            let frame = view.convert(view.bounds, to: toast.contentView)
-            XCTAssertEqual(frame.minX, 0, accuracy: 1)
-            XCTAssertEqual(frame.maxX, toast.contentView?.bounds.maxX ?? 0, accuracy: 1)
-        }
-        if ProcessInfo.processInfo.environment["KEEPTIDE_SNAPSHOT_DIR"] != nil {
-            let png = try await WorkflowWindowSnapshot.png(of: toast)
-            let attachment = XCTAttachment(data: png, uniformTypeIdentifier: "public.png")
-            attachment.name = "Queue-06-Completed"
-            attachment.lifetime = .keepAlways
-            add(attachment)
-            XCTAssertGreaterThan(png.count, 1_000)
-        }
-        try await Task.sleep(for: .milliseconds(2_100))
-        XCTAssertFalse(toast.isVisible)
     }
 
     func testConfirmedTerminalCommandStillChecksReturnBeforeSendingOrRemoving() async throws {
@@ -779,6 +1046,48 @@ final class PasteQueueSessionTests: XCTestCase {
             ref: ContentRef(itemID: ItemID(), facet: .history, version: ContentVersion(), digest: Data([byte])),
             expectedKind: .text, source: .manual
         )
+    }
+
+    private func queueEntry(byte: UInt8, title: String) -> PasteQueueEntry {
+        PasteQueueEntry(
+            storeIdentity: identity,
+            ref: ContentRef(itemID: ItemID(), facet: .history, version: ContentVersion(), digest: Data([byte])),
+            expectedKind: .text,
+            displayTitle: title,
+            source: .manual
+        )
+    }
+
+    private func glyphBounds(in view: NSView) throws -> NSRect {
+        let bitmap = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
+        view.cacheDisplay(in: view.bounds, to: bitmap)
+        let scale = CGFloat(bitmap.pixelsWide) / view.bounds.width
+        let horizontalInset = Int(ceil(2 * scale))
+        let horizontalRange = horizontalInset..<(bitmap.pixelsWide - horizontalInset)
+        let verticalRange = 0..<bitmap.pixelsHigh
+        func compositedChannels(atX x: Int, y: Int) -> [CGFloat]? {
+            guard let color = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { return nil }
+            let alpha = color.alphaComponent
+            return [
+                color.redComponent * alpha + (1 - alpha),
+                color.greenComponent * alpha + (1 - alpha),
+                color.blueComponent * alpha + (1 - alpha),
+            ]
+        }
+        var ink = [NSPoint]()
+        for x in horizontalRange {
+            for y in verticalRange {
+                guard let channels = compositedChannels(atX: x, y: y) else { continue }
+                let luminance = 0.2126 * channels[0] + 0.7152 * channels[1] + 0.0722 * channels[2]
+                guard luminance < 0.5 else { continue }
+                ink.append(NSPoint(x: CGFloat(x) / scale, y: CGFloat(y) / scale))
+            }
+        }
+        let minX = try XCTUnwrap(ink.map(\.x).min())
+        let maxX = try XCTUnwrap(ink.map(\.x).max())
+        let minY = try XCTUnwrap(ink.map(\.y).min())
+        let maxY = try XCTUnwrap(ink.map(\.y).max())
+        return NSRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
     }
 
     private func queueButton(labelPrefix: String, in controller: PasteQueuePanelController) throws -> NSButton {

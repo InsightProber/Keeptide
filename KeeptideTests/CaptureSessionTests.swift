@@ -105,8 +105,7 @@ final class CaptureSessionTests: XCTestCase {
         let queue = try XCTUnwrap(session.pasteQueue)
         XCTAssertFalse(queue.isCollecting)
         let added = expectation(description: "selection added")
-        session.onQueueCopyNotice = { _ in added.fulfill() }
-        session.copySelectionToQueue(from: session.queueCopyTarget)
+        session.copySelectionToQueue(from: session.queueCopyTarget) { _ in added.fulfill() }
         await fulfillment(of: [added], timeout: 5)
         XCTAssertEqual(sent, [PasteTarget.testHost.processIdentifier])
         XCTAssertEqual(queue.entries.map(\.displayTitle), ["fresh selection"])
@@ -124,7 +123,9 @@ final class CaptureSessionTests: XCTestCase {
         var system = DirectPasteSystem.unavailable
         system.frontmostTarget = { .testHost }
         system.canPostEvents = { true }
+        var canCopySelection = true
         system.copySelection = { _ in
+            guard canCopySelection else { return false }
             board.clearContents()
             return board.setString(selectedText, forType: .string)
         }
@@ -185,6 +186,35 @@ final class CaptureSessionTests: XCTestCase {
         XCTAssertEqual(queueWindow.frame.minX, movedLeft, accuracy: 1)
         XCTAssertEqual(queueWindow.frame.maxY, movedTop, accuracy: 1)
         XCTAssertFalse(queueWindow.isKeyWindow)
+        XCTAssertFalse(queue.isCollecting)
+
+        // Close after the keystroke was posted but before its clipboard change is captured.
+        selectedText = "selection from the closed queue"
+        shortcut.onCopyKeyDown?()
+        shortcut.onInvoke?()
+        queueWindow.performClose(nil)
+        try await SearchTestSupport.waitUntil { session.recent.first?.title == "selection from the closed queue" }
+        XCTAssertTrue(queue.entries.isEmpty)
+        XCTAssertFalse(queue.isCollecting)
+        XCTAssertFalse(queueWindow.isVisible)
+
+        selectedText = "new queue selection"
+        shortcut.onCopyKeyDown?()
+        shortcut.onInvoke?()
+        try await SearchTestSupport.waitUntil { queue.entries.map(\.displayTitle) == ["new queue selection"] }
+        XCTAssertTrue(queueWindow.isVisible)
+        XCTAssertTrue(queue.isCollecting)
+
+        shortcut.onCopyKeyDown?()
+        queueWindow.performClose(nil)
+        shortcut.onInvoke?()
+        XCTAssertFalse(queueWindow.isVisible, "Releasing a shortcut started in a closed queue must not reopen it.")
+        XCTAssertTrue(queue.entries.isEmpty)
+
+        canCopySelection = false
+        shortcut.onCopyKeyDown?()
+        shortcut.onInvoke?()
+        XCTAssertFalse(queueWindow.isVisible, "An unsuccessful first copy must not leave an empty collector open.")
         XCTAssertFalse(queue.isCollecting)
     }
 

@@ -666,9 +666,6 @@ final class QuickAccessState {
     /// What the checks allowed for the session's target when the session started: a paste, or why not. nil without
     /// a library.
     private(set) var directPaste: DirectPasteAvailability?
-    /// Whether the session started without permission after this run asked for access: the system lets Keeptide send
-    /// keystrokes only once it reopens, so the panel says so. Closing the panel keeps the request.
-    private(set) var directPasteAwaitsReopen = false
     /// The command the selected clip's last action is waiting on. Nothing has been written or sent for it.
     private(set) var commandReview: CommandReview?
     /// Called once an action has written the clipboard, whether it pasted, copied or copied instead.
@@ -785,28 +782,25 @@ final class QuickAccessState {
     /// What Return can do in this session, whatever clip is selected: the toolbar keeps room for the widest.
     var possibleActions: [QuickAccessActions] {
         ([nil] + [ContentKind.text, .url, .image, .file, .other]).map { kind in
-            QuickAccessActions.make(target: pasteTarget, availability: directPaste, kind: kind,
-                                    awaitsReopen: directPasteAwaitsReopen)
+            QuickAccessActions.make(target: pasteTarget, availability: directPaste, kind: kind)
         } + [textActions, translationActions]
     }
 
     /// What Return does with text made of the selected clip, such as the text recognized in an image.
     private var textActions: QuickAccessActions {
-        QuickAccessActions.make(target: pasteTarget, availability: directPaste, kind: .text,
-                                awaitsReopen: directPasteAwaitsReopen, takesText: true)
+        QuickAccessActions.make(target: pasteTarget, availability: directPaste, kind: .text, takesText: true)
     }
 
     /// What Return does with the translation of the selected clip.
     private var translationActions: QuickAccessActions {
         QuickAccessActions.make(target: pasteTarget, availability: directPaste, kind: .text,
-                                awaitsReopen: directPasteAwaitsReopen, takesText: true, resultName: "Translation")
+                                takesText: true, resultName: "Translation")
     }
 
     /// What the panel offers for a listed row, such as the one a right-click is on, which need not be the selected one.
     func actions(for ref: ContentRef?) -> QuickAccessActions {
         QuickAccessActions.make(target: pasteTarget, availability: directPaste,
-                                kind: ref.flatMap { ref in selection.rows.first { $0.ref == ref } }?.kind,
-                                awaitsReopen: directPasteAwaitsReopen)
+                                kind: ref.flatMap { ref in selection.rows.first { $0.ref == ref } }?.kind)
     }
 
     /// The delivery Return and ⇧Return ask for. It is a paste only when the session started able to paste, so a
@@ -861,7 +855,6 @@ final class QuickAccessState {
         session = nil
         pasteTarget = nil
         directPaste = nil
-        directPasteAwaitsReopen = false
         isPreviewExpanded = false
         preview = nil
         previewMessage = nil
@@ -1783,8 +1776,7 @@ final class QuickAccessState {
     }
 
     /// Enable Direct Paste…: asks for access, and opens Accessibility settings when the system no longer asks. The
-    /// paste service remembers the request for the rest of this run. What the panel offers to do stays as it was when
-    /// it opened.
+    /// panel checks availability again when it next opens.
     func requestDirectPasteAccess() {
         services()?.paste.requestDirectPasteAccess()
     }
@@ -1808,9 +1800,10 @@ final class QuickAccessState {
 
     /// Adds the row selected when the command was chosen. The store is read for the memo metadata that a search row
     /// cannot safely authorize, and no content is copied or pasted by this operation.
-    func enqueueSelection(_ target: CopyTarget) async {
+    func enqueueSelection(_ target: CopyTarget, requestGeneration: UInt64) async {
         guard isOpen, copyTarget == target, let row = selection.rows.first(where: { $0.ref == target.ref }),
-              let services = services(), let queue = services.pasteQueue else { return }
+              let services = services(), let queue = services.pasteQueue, queue.acceptsRequest(generation: requestGeneration)
+        else { return }
         do {
             let identity = try await services.repository.controller.identity()
             guard identity == queue.storeIdentity, isOpen, copyTarget == target else { return }
@@ -1826,14 +1819,14 @@ final class QuickAccessState {
                 memoKind = snapshot.kind
                 memoFingerprint = snapshot.memoFingerprint
             }
-            guard isOpen, copyTarget == target, queue.storeIdentity == identity else { return }
+            guard isOpen, copyTarget == target, queue.acceptsRequest(generation: requestGeneration) else { return }
             queue.enqueue(PasteQueueEntry(storeIdentity: identity, ref: target.ref, expectedKind: row.kind,
                                            expectedMemoKind: memoKind, memoFingerprint: memoFingerprint,
                                            displayTitle: row.title, displaySubtitle: subtitle,
                                            source: .manual))
             saveMessage = WorkflowText.value("Added to Paste Queue", "已加入粘贴队列")
         } catch {
-            guard isOpen, copyTarget == target else { return }
+            guard isOpen, copyTarget == target, queue.acceptsRequest(generation: requestGeneration) else { return }
             saveMessage = "This item could not be added to the Paste Queue."
         }
     }
@@ -2214,12 +2207,10 @@ final class QuickAccessState {
             self.session = session
             pasteTarget = session.target
             directPaste = paste.availability(for: session)
-            directPasteAwaitsReopen = directPaste == .copy(.notPermitted) && paste.accessState() == .awaitsReopen
         } else {
             session = nil
             pasteTarget = nil
             directPaste = nil
-            directPasteAwaitsReopen = false
         }
         readFrequentWing()
         readCollections()

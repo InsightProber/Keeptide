@@ -1,4 +1,5 @@
 import AppKit
+import CoreText
 import Observation
 
 @MainActor
@@ -7,13 +8,11 @@ final class PasteQueuePanelController: NSWindowController, NSWindowDelegate {
 
   private let coordinator: PasteQueueCoordinator
   private let onAdd: @MainActor () -> Void
-  private let completionFeedback = QueueCompletionFeedbackController(duration: .seconds(2))
   private let root = NSStackView()
   private let header = QueueHeaderStackView()
   private let countLabel = CapsuleLabel()
   private let pauseButton = NSButton()
   private let moreButton = NSButton()
-  private let nextCard = QueueNextCard()
   private let entriesStack = NSStackView()
   private let entriesScroll = NSScrollView()
   private var entriesHeightConstraint: NSLayoutConstraint!
@@ -50,6 +49,8 @@ final class PasteQueuePanelController: NSWindowController, NSWindowDelegate {
     panel.isMovableByWindowBackground = false
     panel.standardWindowButton(.miniaturizeButton)?.isHidden = true
     panel.standardWindowButton(.zoomButton)?.isHidden = true
+    panel.standardWindowButton(.closeButton)?.toolTip = WorkflowText.value(
+      "Close and clear the queue", "关闭并清空队列")
     panel.identifier = NSUserInterfaceItemIdentifier("KeeptidePasteQueuePanel")
     panel.setAccessibilityIdentifier("KeeptidePasteQueuePanel")
     panel.isFloatingPanel = true
@@ -72,8 +73,6 @@ final class PasteQueuePanelController: NSWindowController, NSWindowDelegate {
 
   required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
-  var completionFeedbackWindow: NSWindow? { completionFeedback.window }
-
   func show() {
     guard let window else { return }
     isPresented = true
@@ -91,8 +90,10 @@ final class PasteQueuePanelController: NSWindowController, NSWindowDelegate {
   }
 
   func windowWillClose(_ notification: Notification) {
-    // A real close pauses capture but retains queued work. Delivery only orders the panel out.
-    coordinator.queue.pauseCollecting()
+    // A real close ends this queue. Delivery only orders the panel out and never reaches this delegate.
+    coordinator.queue.stopAndClear()
+    reviewUseID = nil
+    recoveryAction = nil
     isPresented = false
     presentationGeneration &+= 1
     hiddenForDeliveryGeneration = nil
@@ -107,9 +108,6 @@ final class PasteQueuePanelController: NSWindowController, NSWindowDelegate {
     root.translatesAutoresizingMaskIntoConstraints = false
     configureHeader()
     root.addArrangedSubview(header)
-    nextCard.setAccessibilityIdentifier("PasteQueueNext")
-    root.addArrangedSubview(nextCard)
-    nextCard.heightAnchor.constraint(equalToConstant: 42).isActive = true
     recoveryAlert.setAccessibilityIdentifier("PasteQueueRecoveryAlert")
     recoveryAlert.isHidden = true
     root.addArrangedSubview(recoveryAlert)
@@ -161,6 +159,7 @@ final class PasteQueuePanelController: NSWindowController, NSWindowDelegate {
     title.setContentCompressionResistancePriority(.required, for: .horizontal)
     header.addArrangedSubview(title)
     countLabel.setAccessibilityIdentifier("PasteQueueCount")
+    countLabel.setAccessibilityLabel(WorkflowText.value("Queue item count", "队列项目数"))
     header.addArrangedSubview(countLabel)
     let dragHandle = QueueDragHandleView()
     dragHandle.setContentHuggingPriority(.init(1), for: .horizontal)
@@ -319,9 +318,13 @@ final class PasteQueuePanelController: NSWindowController, NSWindowDelegate {
     let entries = queue.visibleEntries
     let count = entries.count
     entriesHeightConstraint.constant = min(max(CGFloat(count) * 62, 62), 210)
-    defer { resizeWindow(entryCount: count, phase: queue.phase) }
+    defer {
+      resizeWindow(entryCount: count, phase: queue.phase)
+      closeIfQueueEnded()
+    }
     countLabel.stringValue = WorkflowText.value("\(count)", "\(count) 项")
     countLabel.toolTip = WorkflowText.value("\(count) items", "\(count) 项")
+    countLabel.setAccessibilityLabel(WorkflowText.value("\(count) items in queue", "队列中有 \(count) 项"))
     pauseButton.image = NSImage(
       systemSymbolName: queue.isCollecting ? "pause.fill" : "play.fill",
       accessibilityDescription: nil)
@@ -341,7 +344,7 @@ final class PasteQueuePanelController: NSWindowController, NSWindowDelegate {
 
     entriesStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
     for (index, entry) in entries.enumerated() {
-      let row = QueueRowButton(entry: entry, index: index, count: count, isNext: index == 0)
+      let row = QueueRowButton(entry: entry, index: index, count: count, isDefault: index == 0)
       row.recordTarget = { [weak coordinator] in coordinator?.recordCurrentTarget() }
       row.activate = { [weak self] target in
         self?.take(entry: entry, action: .paste, target: target)
@@ -360,7 +363,6 @@ final class PasteQueuePanelController: NSWindowController, NSWindowDelegate {
     reviewContainer.isHidden = !isReviewing
     entriesScroll.isHidden = entries.isEmpty || isReviewing
     emptyState.isHidden = !entries.isEmpty || isReviewing
-    nextCard.isHidden = entries.isEmpty || isReviewing
     recoveryAlert.isHidden = true
     manualPasteButton.isHidden = true
     resumeButton.isHidden = true
@@ -375,7 +377,6 @@ final class PasteQueuePanelController: NSWindowController, NSWindowDelegate {
 
     switch queue.phase {
     case .paused(.copiedInstead(let fallback), let entryID):
-      nextCard.isHidden = true
       let title: String
       switch fallback {
       case .targetChanged:
@@ -405,7 +406,6 @@ final class PasteQueuePanelController: NSWindowController, NSWindowDelegate {
         visible: WorkflowText.value("⌘V is normal system paste", "⌘V 现在为系统手动粘贴"),
         accessibility: "Copied instead (\(fallback)). Paste manually, then confirm or resume.")
     case .paused(.refused(let refusal), let entryID):
-      nextCard.isHidden = true
       recoveryAlert.configure(
         title: WorkflowText.value("This source is no longer available", "来源已失效"),
         message: WorkflowText.value(
@@ -422,7 +422,6 @@ final class PasteQueuePanelController: NSWindowController, NSWindowDelegate {
         visible: WorkflowText.value("Queue paused safely", "队列已安全暂停"),
         accessibility: "Queue paused: \(refusal). Remove this item and add it again if needed.")
     case .inactive where !entries.isEmpty:
-      nextCard.isHidden = true
       resumeButton.isHidden = false
       countLabel.stringValue = WorkflowText.value("Paused", "已暂停")
       updateStatus(
@@ -430,10 +429,9 @@ final class PasteQueuePanelController: NSWindowController, NSWindowDelegate {
         accessibility: "Queue is not intercepting paste. Resume when ready.")
     default:
       if let next = queue.nextEntry {
-        nextCard.configure(title: next.displayTitle)
         updateStatus(
           visible: WorkflowText.value("Click any item to paste it directly", "点击任意项可直接粘贴"),
-          accessibility: "Next: \(next.displayTitle) · Click any row to paste it.")
+          accessibility: "Default Command-V item: \(next.displayTitle). Click any row to paste it.")
       } else {
         emptyState.configure(
           title: WorkflowText.value("Queue is empty", "队列为空"),
@@ -461,7 +459,7 @@ final class PasteQueuePanelController: NSWindowController, NSWindowDelegate {
     } else if case .paused = phase {
       targetSize = NSSize(width: 390, height: min(456, 344 + min(CGFloat(entryCount), 2) * 56))
     } else {
-      targetSize = NSSize(width: 326, height: min(405, 195 + min(CGFloat(entryCount) * 62, 210)))
+      targetSize = NSSize(width: 326, height: min(363, 153 + min(CGFloat(entryCount) * 62, 210)))
     }
     guard
       abs(window.frame.height - targetSize.height) > 0.5
@@ -596,21 +594,14 @@ final class PasteQueuePanelController: NSWindowController, NSWindowDelegate {
 
   private func show(_ outcome: PasteOutcome) {
     if case .needsConfirmation = outcome { return }
-    let completedLastPaste: Bool
-    if case .dispatched = outcome {
-      completedLastPaste = coordinator.queue.entries.isEmpty
-    } else {
-      completedLastPaste = false
-    }
     reviewUseID = nil
     rebuild()
     restoreAfterDeliveryIfNeeded()
-    if completedLastPaste, let frame = window?.frame {
-      completionFeedback.show(
-        WorkflowText.value("Queue complete · System ⌘V restored", "本次队列已完成 · 已恢复系统 ⌘V"),
-        centeredOn: frame
-      )
-    }
+  }
+
+  private func closeIfQueueEnded() {
+    guard isPresented, coordinator.queue.entries.isEmpty, !coordinator.queue.isCollecting else { return }
+    close()
   }
 
   private func hideForDelivery(presentation: UInt64) {
@@ -663,7 +654,6 @@ final class PasteQueuePanelController: NSWindowController, NSWindowDelegate {
     onAdd()
   }
   @objc private func endQueue() {
-    coordinator.queue.stopAndClear()
     close()
   }
   @objc private func resumeQueue() { coordinator.queue.resume() }
@@ -690,220 +680,6 @@ final class PasteQueuePanelController: NSWindowController, NSWindowDelegate {
 }
 
 @MainActor
-private final class QueueCompletionFeedbackController {
-  private let duration: Duration
-  private var panel: QueueCompletionPanel?
-  private var hiding: Task<Void, Never>?
-
-  var window: NSWindow? { panel }
-
-  init(duration: Duration) {
-    self.duration = duration
-  }
-
-  func show(_ announcement: String, centeredOn frame: NSRect) {
-    let panel = panel ?? QueueCompletionPanel()
-    self.panel = panel
-    panel.setAccessibilityLabel(announcement)
-    panel.setFrame(
-      NSRect(
-        x: frame.midX - panel.frame.width / 2,
-        y: frame.midY - panel.frame.height / 2,
-        width: panel.frame.width,
-        height: panel.frame.height),
-      display: true)
-    panel.orderFrontRegardless()
-    NSAccessibility.post(
-      element: panel,
-      notification: .announcementRequested,
-      userInfo: [
-        .announcement: announcement,
-        .priority: NSAccessibilityPriorityLevel.high.rawValue,
-      ])
-    hiding?.cancel()
-    hiding = Task { [weak self, duration] in
-      try? await Task.sleep(for: duration)
-      guard !Task.isCancelled else { return }
-      self?.panel?.orderOut(nil)
-    }
-  }
-}
-
-@MainActor
-private final class QueueCompletionPanel: NSPanel {
-  init() {
-    super.init(
-      contentRect: NSRect(x: 0, y: 0, width: 326, height: 246),
-      styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: true)
-    isFloatingPanel = true
-    level = .floating
-    ignoresMouseEvents = true
-    hasShadow = true
-    isOpaque = false
-    backgroundColor = .clear
-    hidesOnDeactivate = false
-    animationBehavior = .none
-    collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
-    setAccessibilityIdentifier("PasteQueueCompletionPanel")
-    contentView = makeContent()
-  }
-
-  required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
-
-  override var canBecomeKey: Bool { false }
-  override var canBecomeMain: Bool { false }
-
-  private func makeContent() -> NSView {
-    let background = QueuePanelBackgroundView(frame: .zero)
-    background.layer?.cornerRadius = 16
-    background.layer?.masksToBounds = true
-
-    let root = NSStackView()
-    root.orientation = .vertical
-    root.alignment = .centerX
-    root.spacing = 0
-    root.translatesAutoresizingMaskIntoConstraints = false
-    background.addSubview(root)
-
-    let header = NSStackView()
-    header.orientation = .horizontal
-    header.alignment = .centerY
-    header.spacing = 8
-    header.edgeInsets = NSEdgeInsets(top: 0, left: 16, bottom: 0, right: 16)
-    let stackIcon = symbolView("square.stack.3d.up.fill", pointSize: 15)
-    stackIcon.contentTintColor = .systemGreen
-    header.addArrangedSubview(stackIcon)
-    let title = label(
-      WorkflowText.value("Paste Queue", "粘贴队列"), size: 15, weight: .semibold,
-      identifier: "PasteQueueCompletionTitle")
-    header.addArrangedSubview(title)
-    header.addArrangedSubview(NSView())
-    root.addArrangedSubview(header)
-    let topSeparator = separator(identifier: "PasteQueueCompletionTopSeparator")
-    root.addArrangedSubview(topSeparator)
-
-    let body = NSStackView()
-    body.orientation = .vertical
-    body.alignment = .centerX
-    body.spacing = 6
-    body.edgeInsets = NSEdgeInsets(top: 18, left: 18, bottom: 15, right: 18)
-    let checkCircle = QueueCompletionCheckView()
-    body.addArrangedSubview(checkCircle)
-    NSLayoutConstraint.activate([
-      checkCircle.widthAnchor.constraint(equalToConstant: 44),
-      checkCircle.heightAnchor.constraint(equalToConstant: 44),
-    ])
-    let message = label(
-      WorkflowText.value("Queue complete", "本次队列已完成"), size: 15, weight: .semibold,
-      identifier: "PasteQueueCompletionMessage")
-    message.alignment = .center
-    body.addArrangedSubview(message)
-    let detail = label(
-      WorkflowText.value(
-        "No items remain in the queue.",
-        "队列现在为空，可以继续正常粘贴。"),
-      size: 12, weight: .regular, identifier: "PasteQueueCompletionDetail")
-    detail.textColor = .secondaryLabelColor
-    detail.alignment = .center
-    detail.maximumNumberOfLines = 2
-    detail.lineBreakMode = .byWordWrapping
-    body.addArrangedSubview(detail)
-    root.addArrangedSubview(body)
-    let bottomSeparator = separator(identifier: "PasteQueueCompletionBottomSeparator")
-    root.addArrangedSubview(bottomSeparator)
-
-    let footer = NSStackView()
-    footer.orientation = .horizontal
-    footer.alignment = .centerY
-    footer.spacing = 7
-    footer.edgeInsets = NSEdgeInsets(top: 0, left: 16, bottom: 0, right: 16)
-    let footerCheck = symbolView("checkmark", pointSize: 11)
-    footerCheck.contentTintColor = .systemGreen
-    footer.addArrangedSubview(footerCheck)
-    let restored = label(
-      WorkflowText.value("Normal system ⌘V restored", "系统普通 ⌘V 已恢复"), size: 12,
-      weight: .medium, identifier: "PasteQueueCompletionSystemPaste")
-    restored.textColor = .systemGreen
-    footer.addArrangedSubview(restored)
-    footer.addArrangedSubview(NSView())
-    root.addArrangedSubview(footer)
-
-    NSLayoutConstraint.activate([
-      root.leadingAnchor.constraint(equalTo: background.leadingAnchor),
-      root.trailingAnchor.constraint(equalTo: background.trailingAnchor),
-      root.topAnchor.constraint(equalTo: background.topAnchor),
-      root.bottomAnchor.constraint(equalTo: background.bottomAnchor),
-      header.widthAnchor.constraint(equalTo: root.widthAnchor),
-      header.heightAnchor.constraint(equalToConstant: 49),
-      topSeparator.widthAnchor.constraint(equalTo: root.widthAnchor),
-      body.widthAnchor.constraint(equalTo: root.widthAnchor),
-      body.heightAnchor.constraint(equalToConstant: 149),
-      checkCircle.centerXAnchor.constraint(equalTo: background.centerXAnchor),
-      message.centerXAnchor.constraint(equalTo: background.centerXAnchor),
-      detail.centerXAnchor.constraint(equalTo: background.centerXAnchor),
-      bottomSeparator.widthAnchor.constraint(equalTo: root.widthAnchor),
-      footer.widthAnchor.constraint(equalTo: root.widthAnchor),
-      footer.heightAnchor.constraint(equalToConstant: 46),
-    ])
-    return background
-  }
-
-  private func symbolView(_ name: String, pointSize: CGFloat) -> NSImageView {
-    let view = NSImageView(
-      image: NSImage(systemSymbolName: name, accessibilityDescription: nil) ?? NSImage())
-    view.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: pointSize, weight: .semibold)
-    view.setAccessibilityElement(false)
-    return view
-  }
-
-  private func separator(identifier: String) -> NSBox {
-    let separator = NSBox()
-    separator.boxType = .separator
-    separator.setAccessibilityIdentifier(identifier)
-    separator.heightAnchor.constraint(equalToConstant: 1).isActive = true
-    return separator
-  }
-
-  private func label(
-    _ text: String, size: CGFloat, weight: NSFont.Weight, identifier: String
-  ) -> NSTextField {
-    let field = NSTextField(labelWithString: text)
-    field.font = .systemFont(ofSize: size, weight: weight)
-    field.setAccessibilityIdentifier(identifier)
-    field.setAccessibilityLabel(text)
-    return field
-  }
-}
-
-@MainActor
-private final class QueueCompletionCheckView: NSView {
-  private let check = NSImageView(
-    image: NSImage(systemSymbolName: "checkmark", accessibilityDescription: nil) ?? NSImage())
-
-  override init(frame frameRect: NSRect) {
-    super.init(frame: frameRect)
-    wantsLayer = true
-    layer?.cornerRadius = 22
-    layer?.backgroundColor = NSColor.systemGreen.withAlphaComponent(0.14).cgColor
-    layer?.borderColor = NSColor.systemGreen.withAlphaComponent(0.28).cgColor
-    layer?.borderWidth = 1
-    check.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 19, weight: .semibold)
-    check.contentTintColor = .systemGreen
-    check.translatesAutoresizingMaskIntoConstraints = false
-    check.setAccessibilityElement(false)
-    addSubview(check)
-    NSLayoutConstraint.activate([
-      check.centerXAnchor.constraint(equalTo: centerXAnchor),
-      check.centerYAnchor.constraint(equalTo: centerYAnchor),
-      check.widthAnchor.constraint(equalToConstant: 22),
-      check.heightAnchor.constraint(equalToConstant: 22),
-    ])
-  }
-
-  required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
-}
-
-@MainActor
 private final class ClosureMenuItem: NSMenuItem {
   private let closure: @MainActor () -> Void
   init(title: String, closure: @escaping @MainActor () -> Void) {
@@ -921,26 +697,31 @@ private final class QueueRowButton: NSButton {
   var activate: ((PasteTarget?) -> Void)?
   var reorder: ((NSPoint) -> Void)?
 
-  init(entry: PasteQueueEntry, index: Int, count: Int, isNext: Bool) {
+  init(entry: PasteQueueEntry, index: Int, count: Int, isDefault: Bool) {
     super.init(frame: .zero)
     title = ""
     isBordered = false
     wantsLayer = true
     layer?.cornerRadius = 8
-    layer?.borderWidth = isNext ? 1 : 0.5
+    layer?.borderWidth = isDefault ? 1 : 0.5
     layer?.borderColor =
-      isNext ? NSColor.systemBlue.withAlphaComponent(0.75).cgColor : NSColor.separatorColor.cgColor
+      isDefault ? NSColor.systemBlue.withAlphaComponent(0.75).cgColor : NSColor.separatorColor.cgColor
     layer?.backgroundColor =
-      NSColor.controlBackgroundColor.withAlphaComponent(isNext ? 0.72 : 0.46).cgColor
+      NSColor.controlBackgroundColor.withAlphaComponent(isDefault ? 0.72 : 0.46).cgColor
     setButtonType(.momentaryChange)
     target = self
     action = #selector(activateFromAccessibility)
     setAccessibilityIdentifier("PasteQueueEntry-\(entry.id.uuidString)")
     setAccessibilityLabel(
       "\(entry.displayTitle), \(String(describing: entry.expectedKind)), item \(index + 1) of \(count), "
-        + (isNext ? "next" : "queued"))
+        + (isDefault ? "default Command-V item" : "queued"))
     toolTip = WorkflowText.value(
-      "Click to paste \(entry.displayTitle)", "点击粘贴 \(entry.displayTitle)")
+      isDefault
+        ? "Default ⌘V item. Click to paste \(entry.displayTitle)"
+        : "Click to paste \(entry.displayTitle)",
+      isDefault
+        ? "⌘V 默认项目。点击粘贴 \(entry.displayTitle)"
+        : "点击粘贴 \(entry.displayTitle)")
 
     let row = NSStackView()
     row.orientation = .horizontal
@@ -951,15 +732,17 @@ private final class QueueRowButton: NSButton {
     row.addArrangedSubview(grip)
     let number = CapsuleLabel()
     number.stringValue = "\(index + 1)"
-    number.fillColor = isNext ? .systemBlue : .quaternaryLabelColor
-    number.textColor = isNext ? .white : .secondaryLabelColor
+    number.fillColor = isDefault ? .systemBlue : .quaternaryLabelColor
+    number.textColor = isDefault ? .white : .secondaryLabelColor
+    number.setAccessibilityElement(false)
+    number.setAccessibilityIdentifier("PasteQueueEntryPosition-\(entry.id.uuidString)")
     row.addArrangedSubview(number)
     let text = NSStackView()
     text.orientation = .vertical
     text.alignment = .leading
     text.spacing = 2
     let title = NSTextField(labelWithString: entry.displayTitle)
-    title.font = .systemFont(ofSize: 12.5, weight: isNext ? .semibold : .medium)
+    title.font = .systemFont(ofSize: 12.5, weight: isDefault ? .semibold : .medium)
     title.lineBreakMode = .byTruncatingTail
     text.addArrangedSubview(title)
     let fallbackSubtitle =
@@ -1019,43 +802,6 @@ private final class QueueRowButton: NSButton {
     if let menu { NSMenu.popUpContextMenu(menu, with: event, for: self) }
   }
   @objc private func activateFromAccessibility() { activate?(recordTarget?()) }
-}
-
-@MainActor
-private final class QueueNextCard: NSView {
-  private let titleLabel = NSTextField(labelWithString: "")
-  override init(frame frameRect: NSRect) {
-    super.init(frame: frameRect)
-    wantsLayer = true
-    layer?.cornerRadius = 8
-    layer?.backgroundColor = NSColor.systemBlue.withAlphaComponent(0.15).cgColor
-    layer?.borderWidth = 1
-    layer?.borderColor = NSColor.systemBlue.withAlphaComponent(0.45).cgColor
-    let row = NSStackView()
-    row.orientation = .horizontal
-    row.alignment = .centerY
-    row.spacing = 7
-    row.translatesAutoresizingMaskIntoConstraints = false
-    let label = NSTextField(labelWithString: WorkflowText.value("NEXT", "下一项"))
-    label.font = .systemFont(ofSize: 9.5, weight: .bold)
-    label.textColor = .systemBlue
-    row.addArrangedSubview(label)
-    titleLabel.font = .systemFont(ofSize: 12, weight: .semibold)
-    titleLabel.lineBreakMode = .byTruncatingTail
-    row.addArrangedSubview(titleLabel)
-    row.addArrangedSubview(NSView())
-    let shortcut = CapsuleLabel()
-    shortcut.stringValue = "⌘V"
-    row.addArrangedSubview(shortcut)
-    addSubview(row)
-    NSLayoutConstraint.activate([
-      row.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 11),
-      row.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
-      row.centerYAnchor.constraint(equalTo: centerYAnchor),
-    ])
-  }
-  required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
-  func configure(title: String) { titleLabel.stringValue = title }
 }
 
 @MainActor
@@ -1273,26 +1019,49 @@ private final class QueueGripView: NSView {
 }
 
 @MainActor
-private final class CapsuleLabel: NSTextField {
-  var fillColor: NSColor = .quaternaryLabelColor {
-    didSet { layer?.backgroundColor = fillColor.cgColor }
+private final class CapsuleLabel: NSView {
+  var stringValue = "" {
+    didSet {
+      invalidateIntrinsicContentSize()
+      needsDisplay = true
+    }
   }
+  var fillColor: NSColor = .quaternaryLabelColor { didSet { needsDisplay = true } }
+  var textColor: NSColor = .labelColor { didSet { needsDisplay = true } }
+  private let font = NSFont.systemFont(ofSize: 10, weight: .semibold)
+
   override init(frame frameRect: NSRect) {
     super.init(frame: frameRect)
-    isEditable = false
-    isSelectable = false
-    isBordered = false
-    drawsBackground = false
-    alignment = .center
-    font = .systemFont(ofSize: 10, weight: .semibold)
-    wantsLayer = true
-    layer?.cornerRadius = 7
-    layer?.backgroundColor = fillColor.cgColor
     translatesAutoresizingMaskIntoConstraints = false
+    setAccessibilityRole(.staticText)
+    setAccessibilityElement(true)
     widthAnchor.constraint(greaterThanOrEqualToConstant: 24).isActive = true
     heightAnchor.constraint(equalToConstant: 18).isActive = true
   }
+
   required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+  override var intrinsicContentSize: NSSize {
+    let textWidth = (stringValue as NSString).size(withAttributes: [.font: font]).width
+    return NSSize(width: max(24, ceil(textWidth) + 12), height: 18)
+  }
+
+  override func draw(_ dirtyRect: NSRect) {
+    super.draw(dirtyRect)
+    let capsule = NSBezierPath(roundedRect: bounds, xRadius: 7, yRadius: 7)
+    fillColor.setFill()
+    capsule.fill()
+    let attributes: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: textColor]
+    let line = CTLineCreateWithAttributedString(NSAttributedString(string: stringValue, attributes: attributes))
+    let glyphBounds = CTLineGetBoundsWithOptions(line, .useGlyphPathBounds)
+    guard let context = NSGraphicsContext.current?.cgContext else { return }
+    context.saveGState()
+    context.textPosition = CGPoint(
+      x: floor((bounds.width - glyphBounds.width) / 2 - glyphBounds.minX),
+      y: floor((bounds.height - glyphBounds.height) / 2 - glyphBounds.minY))
+    CTLineDraw(line, context)
+    context.restoreGState()
+  }
 }
 
 @MainActor

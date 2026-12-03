@@ -1,6 +1,5 @@
 import AppKit
 import Carbon
-import Observation
 
 @MainActor
 final class MenuBarController: NSObject, NSMenuDelegate {
@@ -47,9 +46,6 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     private let showLibrary: () -> Void
     private let showSettings: () -> Void
     private let showWelcome: () -> Void
-    private let showPasteQueue: () -> Void
-    private let togglePasteQueueCollection: () -> Void
-    private let pasteQueueState: () -> PasteQueueSession?
     private let captureNotice: () -> String?
     private let canRequestQuit: () -> Bool
     private let requestQuit: () -> Void
@@ -68,9 +64,6 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         showLibrary: @escaping () -> Void,
         showSettings: @escaping () -> Void = {},
         showWelcome: @escaping () -> Void = {},
-        showPasteQueue: @escaping () -> Void = {},
-        togglePasteQueueCollection: @escaping () -> Void = {},
-        pasteQueueState: @escaping () -> PasteQueueSession? = { nil },
         captureNotice: @escaping () -> String? = { nil },
         canRequestQuit: @escaping () -> Bool = { true },
         requestQuit: @escaping () -> Void = { NSApplication.shared.terminate(nil) },
@@ -83,9 +76,6 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         self.showLibrary = showLibrary
         self.showSettings = showSettings
         self.showWelcome = showWelcome
-        self.showPasteQueue = showPasteQueue
-        self.togglePasteQueueCollection = togglePasteQueueCollection
-        self.pasteQueueState = pasteQueueState
         self.captureNotice = captureNotice
         self.canRequestQuit = canRequestQuit
         self.requestQuit = requestQuit
@@ -125,7 +115,6 @@ final class MenuBarController: NSObject, NSMenuDelegate {
             self.shortcutStatus = Self.legacyStatus(coordinator.status)
         }
         rebuildMenu()
-        observeQueue()
     }
 
     isolated deinit {
@@ -157,31 +146,6 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         menu.addItem(withTitle: "Open Library", action: #selector(openLibrary), keyEquivalent: "")
         menu.addItem(withTitle: "Settings…", action: #selector(openSettings), keyEquivalent: ",")
         menu.addItem(withTitle: "Show Welcome", action: #selector(openWelcome), keyEquivalent: "")
-
-        menu.addItem(.separator())
-        let heading = NSMenuItem.sectionHeader(title: WorkflowText.value("Paste Queue", "粘贴队列"))
-        heading.identifier = .init("PasteQueueHeading")
-        menu.addItem(heading)
-        let collect = menu.addItem(withTitle: WorkflowText.value("Collect new copies", "收集新复制"),
-                                   action: #selector(toggleQueueCollection), keyEquivalent: "")
-        collect.identifier = .init("CollectNewCopies")
-        collect.image = NSImage(systemSymbolName: "square.on.square", accessibilityDescription: nil)
-        let order = NSMenuItem(title: WorkflowText.value("Use order", "使用顺序"), action: nil, keyEquivalent: "")
-        order.identifier = .init("PasteQueueOrder")
-        order.image = NSImage(systemSymbolName: "arrow.up.arrow.down", accessibilityDescription: nil)
-        let options = NSMenu()
-        for (tag, title) in [WorkflowText.value("First added first", "先加入先用"),
-                             WorkflowText.value("Last added first", "最后加入先用")].enumerated() {
-            let option = options.addItem(withTitle: title, action: #selector(selectQueueOrder(_:)), keyEquivalent: "")
-            option.tag = tag
-            option.target = self
-        }
-        order.submenu = options
-        menu.addItem(order)
-        let queue = menu.addItem(withTitle: WorkflowText.value("Show Queue Window", "显示队列浮窗"),
-                                 action: #selector(openPasteQueue), keyEquivalent: "")
-        queue.image = NSImage(systemSymbolName: "rectangle.on.rectangle", accessibilityDescription: nil)
-        queue.identifier = .init("ShowPasteQueue")
 
         menu.addItem(.separator())
         let captureNoticeItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
@@ -216,53 +180,11 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         }
         statusItem.menu = menu
         updateCaptureNotice()
-        updatePasteQueueItems()
         updateQuitMenuItem()
-    }
-
-    private func observeQueue() {
-        withObservationTracking {
-            updatePasteQueueItems()
-        } onChange: { [weak self] in
-            Task { @MainActor in self?.observeQueue() }
-        }
-    }
-
-    @objc private func selectQueueOrder(_ sender: NSMenuItem) {
-        pasteQueueState()?.order = sender.tag == 0 ? .firstInFirstOut : .lastInFirstOut
-        updatePasteQueueItems()
-    }
-
-    private func updatePasteQueueItems() {
-        let queue = pasteQueueState()
-        let items = statusItem.menu?.items ?? []
-        let count = queue?.entries.count ?? 0
-        let collecting = queue?.isCollecting == true
-        let paused: Bool
-        if case .paused = queue?.phase { paused = true } else { paused = false }
-        let section = items.first { $0.identifier?.rawValue == "PasteQueueHeading" }
-        section?.title = WorkflowText.value("Paste Queue · \(count)", "粘贴队列 · \(count) 项")
-        items.first { $0.identifier?.rawValue == "ShowPasteQueue" }?.isEnabled = queue != nil
-        let collect = items.first { $0.identifier?.rawValue == "CollectNewCopies" }
-        collect?.isEnabled = queue != nil
-        collect?.state = collecting ? .on : .off
-        let order = items.first { $0.identifier?.rawValue == "PasteQueueOrder" }
-        order?.isEnabled = queue != nil
-        for option in order?.submenu?.items ?? [] {
-            option.state = option.tag == (queue?.order == .lastInFirstOut ? 1 : 0) ? .on : .off
-        }
-        let active = count > 0 || collecting
-        statusItem.length = active ? NSStatusItem.variableLength : NSStatusItem.squareLength
-        let caption = paused ? WorkflowText.value("Queue paused", "队列已暂停")
-            : WorkflowText.value("Queue · \(count)", "粘贴队列 · \(count)")
-        statusItem.button?.title = active ? " " + caption : ""
-        statusItem.button?.imagePosition = active ? .imageLeading : .imageOnly
-        statusItem.button?.setAccessibilityLabel(active ? "Keeptide · " + caption : "Keeptide")
     }
 
     func menuWillOpen(_ menu: NSMenu) {
         updateCaptureNotice()
-        updatePasteQueueItems()
         updateQuitMenuItem()
     }
 
@@ -288,15 +210,6 @@ final class MenuBarController: NSObject, NSMenuDelegate {
 
     @objc private func openWelcome() {
         showWelcome()
-    }
-
-    @objc private func openPasteQueue() {
-        showPasteQueue()
-    }
-
-    @objc private func toggleQueueCollection() {
-        togglePasteQueueCollection()
-        updatePasteQueueItems()
     }
 
     @objc private func quit() {

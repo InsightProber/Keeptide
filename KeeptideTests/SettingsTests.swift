@@ -401,11 +401,10 @@ final class SettingsTests: XCTestCase {
         }, "\(described)")
     }
 
-    func testTheGeneralPageSaysWhetherDirectPasteIsOnAndWhatFinishesIt() throws {
+    func testTheGeneralPageOnlySaysDirectPasteIsOnWhenTheSystemReportsItOn() throws {
         var current: DirectPasteAccessState? = .off
         var turnOns = 0
-        var quits = 0
-        let directPaste = DirectPasteSettingsModel(read: { current }, turnOn: { turnOns += 1 }, quit: { quits += 1 })
+        let directPaste = DirectPasteSettingsModel(read: { current }, turnOn: { turnOns += 1 })
         directPaste.refresh()
         XCTAssertEqual(directPaste.state, .off)
         let hosting = NSHostingView(rootView: SettingsView(model: makeSettingsModel(directPaste: directPaste)))
@@ -445,19 +444,23 @@ final class SettingsTests: XCTestCase {
         XCTAssertTrue(built, described())
         XCTAssertTrue(statusSays("Off"), described())
         XCTAssertTrue(shows("TurnOnDirectPasteButton"), described())
-        XCTAssertFalse(shows("QuitToFinishDirectPasteButton"), described())
 
-        // Allowed, but this run cannot send keystrokes yet: it says to reopen Keeptide, and offers to quit it.
-        current = .awaitsReopen
+        // Opening System Settings is an action, not evidence that permission changed. If the next real read still
+        // says off, Settings must keep saying off and must not offer to quit Keeptide.
+        let turnOnButton = try XCTUnwrap(
+            accessibilityElements(in: hosting).first(where: identified("TurnOnDirectPasteButton"))
+        )
+        press(turnOnButton)
+        XCTAssertEqual(turnOns, 1)
         directPaste.refresh()
-        XCTAssertTrue(waitUntil { shows("QuitToFinishDirectPasteButton") }, described())
-        XCTAssertTrue(statusSays("Reopen Keeptide"), described())
-        XCTAssertFalse(shows("TurnOnDirectPasteButton"), described())
+        XCTAssertTrue(waitUntil {
+            statusSays("Off") && shows("TurnOnDirectPasteButton")
+        }, described())
 
         // On: nothing left to do.
         current = .on
         directPaste.refresh()
-        XCTAssertTrue(waitUntil { statusSays("On") && !shows("QuitToFinishDirectPasteButton") }, described())
+        XCTAssertTrue(waitUntil { statusSays("On") }, described())
         XCTAssertFalse(shows("TurnOnDirectPasteButton"), described())
 
         // Without a library to paste from, the page says nothing about it.
@@ -465,10 +468,7 @@ final class SettingsTests: XCTestCase {
         directPaste.refresh()
         XCTAssertTrue(waitUntil { !shows("DirectPasteStatus") }, described())
 
-        directPaste.turnOn()
-        directPaste.quit()
         XCTAssertEqual(turnOns, 1)
-        XCTAssertEqual(quits, 1)
     }
 
     func testSettingsModelKeepsSharedReferencesAndCanReleaseAStoreScopedLifecycle() throws {

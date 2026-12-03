@@ -31,17 +31,7 @@ enum DirectPasteKeystroke {
 enum DirectPasteAccessState: Equatable, Sendable {
     /// This run of Keeptide may send ⌘V.
     case on
-    /// This run asked for access but still cannot send ⌘V: the system lets Keeptide use a grant once it reopens.
-    case awaitsReopen
     case off
-
-    init(canPostEvents: Bool, accessRequested: Bool) {
-        if canPostEvents {
-            self = .on
-        } else {
-            self = accessRequested ? .awaitsReopen : .off
-        }
-    }
 }
 
 /// Where System Settings lists apps that may send keystrokes, and the least-privilege setup this Mac shows. macOS
@@ -63,11 +53,12 @@ enum DirectPasteSettingsLocation {
     static func setupInstructions(
         macOSVersion: OperatingSystemVersion = ProcessInfo.processInfo.operatingSystemVersion
     ) -> String {
+        let reopenHint = "If you have allowed Keeptide and Direct Paste still shows Off, quit and reopen Keeptide."
         if usesSystemAppProtectionOverride(macOSVersion) {
-            return "In \(path(macOSVersion: macOSVersion)), select Keeptide when macOS asks, choose only the apps "
-                + "you want Keeptide to paste into, then quit and reopen Keeptide."
+            return "In \(path(macOSVersion: macOSVersion)), select Keeptide when macOS asks, and choose only the apps "
+                + "you want Keeptide to paste into. " + reopenHint
         }
-        return "Allow Keeptide in \(path(macOSVersion: macOSVersion)), then quit and reopen Keeptide."
+        return "Allow Keeptide in \(path(macOSVersion: macOSVersion)). " + reopenHint
     }
 
     private static func usesSystemAppProtectionOverride(_ version: OperatingSystemVersion) -> Bool {
@@ -104,8 +95,7 @@ struct DirectPasteSystem {
                                                           bundleIdentifier: app.bundleIdentifier),
                                    windowNumber: window)
             },
-            // Preflight answers for this process: after the user grants access, posting works at
-            // once, but preflight stays false until Keeptide relaunches.
+            // The system reports event-posting access for the current process.
             canPostEvents: { CGPreflightPostEventAccess() },
             requestPostEventAccess: { CGRequestPostEventAccess() },
             openAccessibilitySettings: {

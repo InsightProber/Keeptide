@@ -21,13 +21,11 @@ struct QuickAccessActions: Equatable {
     var hint: String?
 
     /// `availability` is what the session's checks found as the panel opened, nil without a library; `kind` is the
-    /// selected row's, nil with nothing selected. `awaitsReopen` says that this run asked for access, which Keeptide
-    /// can use only once it reopens. `takesText` says that Return takes text made of the clip, such as the text
+    /// selected row's, nil with nothing selected. `takesText` says that Return takes text made of the clip, such as the text
     /// recognized in an image, rather than the clip: that text is plain, so ⇧Return takes it the same way and has no
     /// item of its own, and copying it is an item of its own. `resultName` names that text: "Text", or "Translation".
     static func make(target: PasteTarget?, availability: DirectPasteAvailability?, kind: ContentKind?,
-                     awaitsReopen: Bool = false, takesText: Bool = false,
-                     resultName: String = "Text") -> QuickAccessActions {
+                     takesText: Bool = false, resultName: String = "Text") -> QuickAccessActions {
         var actions = QuickAccessActions(primaryTitle: takesText ? "Copy \(resultName)" : "Copy",
                                          plainTextTitle: takesText ? nil : "Copy as Plain Text", copyOnlyTitle: nil,
                                          copyOnlyMode: .original, offersEnableDirectPaste: false, hint: nil)
@@ -39,7 +37,7 @@ struct QuickAccessActions: Equatable {
         case .copy(let reason): fallback = reason
         }
         actions.offersEnableDirectPaste = fallback == .notPermitted
-        actions.hint = fallback.flatMap { hint(for: $0, awaitsReopen: awaitsReopen) }
+        actions.hint = fallback.flatMap(hint(for:))
         // Beside a paste of the text, its copy, which leaves the panel open.
         if takesText, fallback == nil { actions.copyOnlyTitle = "Copy \(resultName)" }
         if target.isTerminal, takesText || kind == .text || kind == .url {
@@ -79,15 +77,14 @@ struct QuickAccessActions: Equatable {
     }
 
     /// The reasons the user can act on. Without permission Return only copies, which the panel says, and the menu
-    /// offers Enable Direct Paste…; once access was asked for, the system lets Keeptide send keystrokes only after it
-    /// reopens, which the panel says instead. A changed window or no target needs nothing from the user, and a held Return is
+    /// offers Enable Direct Paste…. A changed window or no target needs nothing from the user, and a held Return is
     /// found only as a paste is sent, never as the panel opens.
-    private static func hint(for fallback: DirectPasteFallback, awaitsReopen: Bool) -> String? {
+    private static func hint(for fallback: DirectPasteFallback) -> String? {
         switch fallback {
         case .secureInput: "Secure input is on"
         case .cannotSendKeystroke: "⌘V isn't on this keyboard layout"
         case .testSessionTarget: "Test sessions paste only into the system test host"
-        case .notPermitted: awaitsReopen ? "Reopen Keeptide to finish turning on direct paste" : "Direct paste is off"
+        case .notPermitted: "Direct paste is off"
         case .targetChanged, .noTarget, .returnHeld: nil
         }
     }

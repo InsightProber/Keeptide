@@ -240,25 +240,37 @@ final class PasteGuardTests: XCTestCase {
         XCTAssertEqual(fake.accessRequests, 0)
     }
 
-    func testAccessStateSaysOnOffOrWaitingForAReopen() async throws {
+    func testAccessStateAlwaysReadsWhetherTheSystemCurrentlyPermitsPostingEvents() async throws {
         let (fixture, _) = try await makeFixture()
-        let fake = FakeDirectPasteSystem()
-        let paste = fixture.service(system: fake.system)
-        XCTAssertEqual(paste.accessState(), .on)
+        let refusing = FakeDirectPasteSystem()
+        let refused = fixture.service(system: refusing.system)
+        XCTAssertEqual(refused.accessState(), .on)
 
         // Not permitted, and not asked for in this run: off.
-        fake.permitted = false
-        XCTAssertEqual(paste.accessState(), .off)
+        refusing.permitted = false
+        XCTAssertEqual(refused.accessState(), .off)
 
-        // Asked for in this run, whatever the system answered: any grant waits for Keeptide to reopen.
-        paste.requestDirectPasteAccess()
-        XCTAssertEqual(fake.accessRequests, 1)
-        XCTAssertEqual(paste.accessState(), .awaitsReopen)
+        // Merely opening System Settings does not claim that access changed.
+        refused.requestDirectPasteAccess()
+        XCTAssertEqual(refusing.accessRequests, 1)
+        XCTAssertEqual(refusing.settingsOpened, 1)
+        XCTAssertEqual(refused.accessState(), .off)
+
+        // The request API's answer is not a permission-state reading. Even when it accepts the request, the state
+        // remains off until the system's preflight says this process may post events.
+        let granting = FakeDirectPasteSystem()
+        granting.permitted = false
+        granting.grantsOnRequest = true
+        let granted = fixture.service(system: granting.system)
+        granted.requestDirectPasteAccess()
+        XCTAssertEqual(granting.accessRequests, 1)
+        XCTAssertEqual(granting.settingsOpened, 0)
+        XCTAssertEqual(granted.accessState(), .off)
 
         // Once this run may send keystrokes, it is on, however it got there.
-        fake.permitted = true
-        XCTAssertEqual(paste.accessState(), .on)
-        XCTAssertEqual(fake.sent, [], "Reading the state sends nothing")
+        granting.permitted = true
+        XCTAssertEqual(granted.accessState(), .on)
+        XCTAssertEqual(granting.sent, [], "Reading the state sends nothing")
     }
 
     func testSettingsLocationNamesTheListThisMacOSShows() {
@@ -280,13 +292,14 @@ final class PasteGuardTests: XCTestCase {
         let modern = OperatingSystemVersion(majorVersion: 27, minorVersion: 3, patchVersion: 0)
         XCTAssertEqual(DirectPasteSettingsLocation.setupInstructions(macOSVersion: modern), """
             In System Settings › Privacy & Security › System & App Protection Override, select Keeptide when \
-            macOS asks, choose only the apps you want Keeptide to paste into, then quit and reopen Keeptide.
+            macOS asks, and choose only the apps you want Keeptide to paste into. If you have allowed Keeptide and \
+            Direct Paste still shows Off, quit and reopen Keeptide.
             """)
 
         let legacy = OperatingSystemVersion(majorVersion: 27, minorVersion: 2, patchVersion: 0)
         XCTAssertEqual(DirectPasteSettingsLocation.setupInstructions(macOSVersion: legacy), """
-            Allow Keeptide in System Settings › Privacy & Security › Device Control and Data Access, then quit \
-            and reopen Keeptide.
+            Allow Keeptide in System Settings › Privacy & Security › Device Control and Data Access. If you have \
+            allowed Keeptide and Direct Paste still shows Off, quit and reopen Keeptide.
             """)
     }
 

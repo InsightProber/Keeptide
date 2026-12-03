@@ -177,16 +177,12 @@ final class DirectPasteSettingsModel {
     private(set) var state: DirectPasteAccessState?
     /// Explains what turning direct paste on takes and asks the system for access, as Enable Direct Paste… does.
     let turnOn: @MainActor () -> Void
-    /// Quits Keeptide, so that reopening it lets it use the access it was given.
-    let quit: @MainActor () -> Void
     @ObservationIgnored private let read: @MainActor () -> DirectPasteAccessState?
 
     init(read: @escaping @MainActor () -> DirectPasteAccessState? = { nil },
-         turnOn: @escaping @MainActor () -> Void = {},
-         quit: @escaping @MainActor () -> Void = {}) {
+         turnOn: @escaping @MainActor () -> Void = {}) {
         self.read = read
         self.turnOn = turnOn
-        self.quit = quit
     }
 
     func refresh() {
