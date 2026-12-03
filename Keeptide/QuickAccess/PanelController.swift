@@ -517,16 +517,12 @@ final class PanelController: NSWindowController, NSWindowDelegate {
             preview = StripLayout.previewOverlayFrame(band: band, in: visibleFrame)
         }
         // On whole points, which are whole pixels on every screen; AppKit would cut a window's frame to them anyway.
-        let showQueue = !hasCard && state.pasteQueue.map { !$0.entries.isEmpty || $0.isCollecting } == true
-        let rail = NSRect(x: band.minX + 10, y: band.minY - 90, width: band.width - 20, height: 64)
-        let queueBar = showQueue && visibleFrame.contains(rail) ? rail : nil
-        var panelFrame = StripLayout.panelFrame(band: band, preview: preview, in: visibleFrame)
-        if let queueBar { panelFrame = panelFrame.union(queueBar.insetBy(dx: -6, dy: -8)) }
+        let panelFrame = StripLayout.panelFrame(band: band, preview: preview, in: visibleFrame)
         let frame = NSIntegralRectWithOptions(panelFrame, .alignAllEdgesNearest)
         let roomBelow = (band.minY - frame.minY).rounded()
         let previewGap = preview.map { $0.minY - band.maxY } ?? StripLayout.previewGap
         let layout = QuickAccessBandView.Layout(metrics: metrics, previewSize: preview?.size, previewGap: previewGap,
-                                                roomBelow: roomBelow, queueBarBottom: queueBar.map { $0.minY - frame.minY })
+                                                roomBelow: roomBelow)
         if hosting.rootView.layout != layout { hosting.rootView = bandView(layout) }
         if window.frame != frame { window.setFrame(frame, display: window.isVisible) }
         let bandInWindow = NSRect(x: StripLayout.sideMargin, y: roomBelow, width: band.width, height: band.height)
@@ -536,7 +532,6 @@ final class PanelController: NSWindowController, NSWindowDelegate {
             height: $0.height
         ) }
         contentFrames = [bandInWindow] + (previewFrameInWindow.map { [$0] } ?? [])
-        if let queueBar { contentFrames.append(queueBar.offsetBy(dx: -frame.minX, dy: -frame.minY)) }
     }
 
     private func bandView(_ layout: QuickAccessBandView.Layout) -> QuickAccessBandView {
@@ -546,8 +541,7 @@ final class PanelController: NSWindowController, NSWindowDelegate {
                                                  confirmCommand: { [weak self] in self?.confirmFromCard() },
                                                  cancelCommandReview: { [weak self] in self?.cancelFromCard() },
                                                  copyText: { [weak self] in self?.copyShownText($0) },
-                                                 languageTitleMoved: { [weak self] in self?.languageTitleFrame = $0 },
-                                                 openQueue: { [weak self] in self?.onShowPasteQueue?() })
+                                                 languageTitleMoved: { [weak self] in self?.languageTitleFrame = $0 })
         )
     }
 

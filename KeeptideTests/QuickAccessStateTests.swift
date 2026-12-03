@@ -27,6 +27,56 @@ final class QuickAccessStateTests: XCTestCase {
         XCTAssertFalse(state.favoritesOnly)
     }
 
+    func testRecentHistoryOrdersAndLabelsByTheLaterCopyOrUse() async throws {
+        let fixture = try makeFixture()
+        let oldUsed = try await insert("old but used now", at: 1, into: fixture)
+        _ = try await insert("copied later", at: 3, into: fixture)
+        let usedAt = Date(timeIntervalSince1970: 2_000)
+        try await use(oldUsed, times: 1, lastAt: usedAt, in: fixture)
+        let state = QuickAccessState(services: { fixture.services })
+
+        state.open()
+        try await settled(state)
+
+        XCTAssertEqual(state.selection.rows.map(\.title), ["old but used now", "copied later"])
+        XCTAssertEqual(state.selection.rows.first?.date, usedAt)
+    }
+
+    func testARecentlyUsedClipOutsideTheNewestCopyPageComesBackIntoRecentHistory() async throws {
+        let fixture = try makeFixture()
+        let oldUsed = try await insert("old but used now", at: 0, into: fixture)
+        for index in 1...205 { _ = try await insert("new \(index)", at: Double(index), into: fixture) }
+        let usedAt = Date(timeIntervalSince1970: 3_000)
+        try await use(oldUsed, times: 1, lastAt: usedAt, in: fixture)
+        let state = QuickAccessState(services: { fixture.services })
+
+        state.open()
+        try await settled(state)
+
+        XCTAssertEqual(state.selection.rows.count, 200)
+        XCTAssertEqual(state.selection.rows.first?.title, "old but used now")
+        XCTAssertEqual(state.selection.rows.first?.date, usedAt)
+    }
+
+    func testAnEmptyAllTypeFilterKeepsRecentActivityOrderAndItsTime() async throws {
+        let fixture = try makeFixture()
+        let oldUsed = try await insert("old link", types: link("https://example.com/old"), at: 1, into: fixture)
+        _ = try await insert("new link", types: link("https://example.com/new"), at: 3, into: fixture)
+        let usedAt = Date(timeIntervalSince1970: 2_000)
+        try await use(oldUsed, times: 1, lastAt: usedAt, in: fixture)
+        try await fixture.harness.consumer.synchronize()
+        let state = QuickAccessState(services: { fixture.services })
+        state.open()
+        try await settled(state)
+
+        state.toggleKind(.url)
+        try await settled(state)
+
+        let recent = state.selection.rows.filter { !$0.isFrequent }
+        XCTAssertEqual(recent.map(\.title), ["old link", "new link"])
+        XCTAssertEqual(recent.first?.date, usedAt)
+    }
+
     func testSelectedClipCanBeAddedToPasteQueueMoreThanOnce() async throws {
         let fixture = try makeFixture()
         try await insert("queued clip", at: 1, into: fixture)
@@ -329,6 +379,75 @@ final class QuickAccessStateTests: XCTestCase {
 
         XCTAssertEqual(Set(state.selection.rows.map(\.ref)).count, 70)
         XCTAssertEqual(state.selection.selection, first)
+    }
+
+    func testActivityRefreshPagesWithinTheSearchLimitAndKeepsTheSelection() async throws {
+        let search = OversizedFirstPageSearch(count: 1_020)
+        let fixture = try makeFixture(search: search)
+        try await insert("real clip", at: 1, into: fixture)
+        let state = QuickAccessState(services: { fixture.services })
+        state.open()
+        try await settled(state)
+        state.toggleKind(.text)
+        try await SearchTestSupport.waitUntil { state.selection.rows.count == 1_020 }
+        let chosen = try XCTUnwrap(state.selection.rows.last)
+        state.select(chosen.id)
+
+        state.recentClipsChanged()
+        try await SearchTestSupport.waitUntil { search.requests.count == 3 && state.selection.isComplete }
+
+        XCTAssertEqual(search.requests.map(\.limit), [60, 1_000, 20])
+        XCTAssertEqual(search.requests.map(\.offset), [0, 0, 1_000])
+        XCTAssertEqual(state.selection.rows.count, 1_020)
+        XCTAssertEqual(state.selection.selection, chosen.ref)
+        XCTAssertEqual(state.phase, .results)
+    }
+
+    func testActivityRefreshReadsOneExtraPageForASelectionDisplacedPastTheWindow() async throws {
+        let search = DisplacingActivitySearch()
+        let fixture = try makeFixture(search: search)
+        try await insert("real clip", at: 1, into: fixture)
+        let state = QuickAccessState(services: { fixture.services })
+        state.open()
+        try await settled(state)
+        state.toggleKind(.text)
+        try await SearchTestSupport.waitUntil { state.selection.rows.count == 60 }
+        let chosen = try XCTUnwrap(state.selection.rows.last)
+        state.select(chosen.id)
+
+        search.movePreviouslyUnloadedItemToFront()
+        state.recentClipsChanged()
+        try await SearchTestSupport.waitUntil { search.requests.count == 3 && state.selection.rows.count == 61 }
+
+        XCTAssertEqual(search.requests.map(\.limit), [60, 60, 1])
+        XCTAssertEqual(search.requests.map(\.offset), [0, 0, 60])
+        XCTAssertEqual(state.selection.rows.first?.title, "clip 60")
+        XCTAssertEqual(state.selection.selection, chosen.ref)
+        XCTAssertEqual(Set(state.selection.rows.map(\.ref)).count, 61)
+        XCTAssertFalse(state.hasMoreRows)
+    }
+
+    func testFirstActivityBrowseSynchronizesBeforeReadingAndAThrownSyncStillSettles() async throws {
+        let search = SynchronizationAwareSearch()
+        let fixture = try makeFixture(search: search)
+        try await insert("real clip", at: 1, into: fixture)
+        var services = fixture.services
+        services.synchronizeSearch = { search.markSynchronized() }
+        let state = QuickAccessState(services: { services })
+        state.open()
+        try await settled(state)
+
+        state.toggleKind(.text)
+        try await settled(state)
+
+        XCTAssertEqual(search.synchronizations, 1)
+        XCTAssertEqual(state.selection.rows.map(\.title), ["used while closed", "newer copy"])
+
+        services.synchronizeSearch = { throw StoreError.closed }
+        state.toggleKind(.image)
+        try await settled(state)
+        XCTAssertEqual(state.phase, .results)
+        XCTAssertFalse(state.selection.rows.isEmpty)
     }
 
     func testPagingStopsOnceAPageAddsNoRows() async throws {
@@ -3113,15 +3232,18 @@ final class QuickAccessStateTests: XCTestCase {
 
     func testSwitchingToSnippetsBrowsesMemoFacetsByLastUse() async throws {
         let fixture = try makeFixture()
+        let copyBase = Date().addingTimeInterval(-3_600)
         var clips: [ItemValue] = []
-        for index in 0..<4 { clips.append(try await insert("c\(index)", at: Double(index), into: fixture)) }
-        try await use(clips[0], times: 3, lastAt: Date(), in: fixture)
+        for index in 0..<4 {
+            clips.append(try await insert("c\(index)", at: recentCopyOffset(index, from: copyBase), into: fixture))
+        }
+        try await use(clips[0], times: 3, lastAt: clips[0].lastCopiedAt + 10, in: fixture)
         let library = LibraryService(controller: fixture.harness.controller)
         let olderMemo = try await library.saveAsMemo(clips[1].id).ref
         let newerMemo = try await library.saveAsMemo(clips[2].id).ref
         try await LocalUsageStore(controller: fixture.harness.controller).record(
-            UseReceipt(ref: olderMemo, occurredAt: Date(timeIntervalSince1970: 5_000), outcome: .success),
-            now: Date(timeIntervalSince1970: 5_000)
+            UseReceipt(ref: olderMemo, occurredAt: clips[2].lastCopiedAt + 10, outcome: .success),
+            now: clips[2].lastCopiedAt + 10
         )
         try await fixture.harness.consumer.synchronize()
         let state = QuickAccessState(services: { fixture.services })
@@ -3458,15 +3580,17 @@ final class QuickAccessStateTests: XCTestCase {
 
     func testOpeningListsTheFrequentWingBeforeTheRecentClips() async throws {
         let fixture = try makeFixture()
+        let copyBase = Date().addingTimeInterval(-3_600)
         var clips: [ItemValue] = []
-        for index in 0..<8 { clips.append(try await insert("c\(index)", at: Double(index), into: fixture)) }
-        let now = Date()
-        try await use(clips[0], times: 5, lastAt: now - 3_600, in: fixture)
-        try await use(clips[1], times: 3, lastAt: now - 3_600, in: fixture)
-        try await use(clips[2], times: 3, lastAt: now - 7_200, in: fixture)
-        try await use(clips[3], times: 1, lastAt: now, in: fixture)
-        try await use(clips[4], times: 4, lastAt: now - 91 * 86_400, in: fixture)
-        try await use(clips[7], times: 9, lastAt: now, in: fixture)
+        for index in 0..<8 {
+            clips.append(try await insert("c\(index)", at: recentCopyOffset(index, from: copyBase), into: fixture))
+        }
+        try await use(clips[0], times: 5, lastAt: clips[0].lastCopiedAt + 10, in: fixture)
+        try await use(clips[1], times: 3, lastAt: clips[3].lastCopiedAt - 10, in: fixture)
+        try await use(clips[2], times: 3, lastAt: clips[3].lastCopiedAt - 20, in: fixture)
+        try await use(clips[3], times: 1, lastAt: clips[3].lastCopiedAt + 10, in: fixture)
+        try await use(clips[4], times: 4, lastAt: Date().addingTimeInterval(-91 * 86_400), in: fixture)
+        try await use(clips[7], times: 9, lastAt: clips[7].lastCopiedAt + 10, in: fixture)
         let state = QuickAccessState(services: { fixture.services })
 
         state.open(frequentWingFirstScreen: 3)
@@ -3475,7 +3599,7 @@ final class QuickAccessStateTests: XCTestCase {
         // c7 is used most, but it is among the first three recent clips; c3 was used once, and c4 not for 91 days. The
         // wing runs from the least used to the most used, which stands beside the newest clip.
         XCTAssertEqual(state.selection.rows.map(\.title),
-                       ["c2", "c1", "c0", "c7", "c6", "c5", "c4", "c3", "c2", "c1", "c0"])
+                       ["c2", "c1", "c0", "c7", "c6", "c5", "c4", "c3", "c1", "c2", "c0"])
         XCTAssertEqual(state.selection.rows.prefix(3).map(\.frequentUses), [3, 3, 5])
         XCTAssertEqual(state.selection.frequentCount, 3)
         // The newest recent clip is selected, after the wing.
@@ -3491,12 +3615,17 @@ final class QuickAccessStateTests: XCTestCase {
 
     func testTheWingTakesTwentyAndSkipsWhatCannotShowWithoutRefilling() async throws {
         let fixture = try makeFixture()
+        let copyBase = Date().addingTimeInterval(-10_000)
         var used: [ItemValue] = []
-        for index in 0..<23 { used.append(try await insert("f\(index)", at: Double(index), into: fixture)) }
-        for index in 0..<5 { try await insert("n\(index)", at: Double(100 + index), into: fixture) }
-        let now = Date()
+        for index in 0..<23 {
+            used.append(try await insert("f\(index)", at: recentCopyOffset(index, from: copyBase), into: fixture))
+        }
+        for index in 0..<5 {
+            try await insert("n\(index)", at: recentCopyOffset(100 + index, from: copyBase), into: fixture)
+        }
+        let usageBase = try XCTUnwrap(used.last).lastCopiedAt + 10
         for (index, clip) in used.enumerated() {
-            try await use(clip, times: 2, lastAt: now - Double(index + 1) * 60, in: fixture)
+            try await use(clip, times: 2, lastAt: usageBase + Double(used.count - index) * 10, in: fixture)
         }
         // f3 leaves the history after its uses were counted.
         var gone = used[3]
@@ -3520,25 +3649,30 @@ final class QuickAccessStateTests: XCTestCase {
 
     func testATypeFilterFiltersBothWingsAndTakesTwentyAgain() async throws {
         let fixture = try makeFixture()
+        let copyBase = Date().addingTimeInterval(-10_000)
         var texts: [ItemValue] = []
-        for index in 0..<20 { texts.append(try await insert("t\(index)", at: Double(index), into: fixture)) }
+        for index in 0..<20 {
+            texts.append(try await insert("t\(index)", at: recentCopyOffset(index, from: copyBase), into: fixture))
+        }
         var links: [ItemValue] = []
         for index in 0..<2 {
             links.append(try await insert("l\(index)", types: link("https://example.com/synthetic-l\(index)"),
-                                          at: Double(20 + index), into: fixture))
+                                          at: recentCopyOffset(20 + index, from: copyBase), into: fixture))
         }
         for index in 0..<5 {
-            try await insert("m\(index)", types: link("https://example.com/synthetic-m\(index)"), at: Double(30 + index),
-                             into: fixture)
+            try await insert("m\(index)", types: link("https://example.com/synthetic-m\(index)"),
+                             at: recentCopyOffset(30 + index, from: copyBase), into: fixture)
         }
-        for index in 0..<5 { try await insert("n\(index)", at: Double(40 + index), into: fixture) }
+        for index in 0..<5 {
+            try await insert("n\(index)", at: recentCopyOffset(40 + index, from: copyBase), into: fixture)
+        }
         try await fixture.harness.consumer.synchronize()
-        let now = Date()
+        let usageBase = try XCTUnwrap(links.last).lastCopiedAt
         for (index, clip) in texts.enumerated() {
-            try await use(clip, times: 2, lastAt: now - Double(index + 1) * 60, in: fixture)
+            try await use(clip, times: 2, lastAt: usageBase + 60 + Double(texts.count - index) * 10, in: fixture)
         }
         for (index, clip) in links.enumerated() {
-            try await use(clip, times: 2, lastAt: now - Double(31 + index) * 60, in: fixture)
+            try await use(clip, times: 2, lastAt: usageBase + Double(links.count - index) * 10, in: fixture)
         }
         let state = QuickAccessState(services: { fixture.services })
         state.open(frequentWingFirstScreen: 5)
@@ -3556,11 +3690,14 @@ final class QuickAccessStateTests: XCTestCase {
 
     func testAQueryHidesTheWingAndClearingBringsTheSameWingBack() async throws {
         let fixture = try makeFixture()
+        let copyBase = Date().addingTimeInterval(-3_600)
         var clips: [ItemValue] = []
-        for index in 0..<8 { clips.append(try await insert("c\(index)", at: Double(index), into: fixture)) }
+        for index in 0..<8 {
+            clips.append(try await insert("c\(index)", at: recentCopyOffset(index, from: copyBase), into: fixture))
+        }
         // The index has the clips but not their uses, so c0 is the last result for "c": no wing hides among the first.
         try await fixture.harness.consumer.synchronize()
-        try await use(clips[0], times: 2, lastAt: Date(), in: fixture)
+        try await use(clips[0], times: 2, lastAt: clips[0].lastCopiedAt + 10, in: fixture)
         let state = QuickAccessState(services: { fixture.services })
         state.open(frequentWingFirstScreen: 3)
         try await settled(state)
@@ -3572,7 +3709,7 @@ final class QuickAccessStateTests: XCTestCase {
         XCTAssertFalse(state.selection.rows.contains { $0.isFrequent })
 
         // A use recorded while the panel is open changes nothing until it opens again (c3 is off the first screen).
-        try await use(clips[3], times: 4, lastAt: Date(), in: fixture)
+        try await use(clips[3], times: 4, lastAt: clips[3].lastCopiedAt + 10, in: fixture)
         state.setQuery("  ")
         try await settled(state)
         XCTAssertEqual(wing(state), ["c0"])
@@ -3697,11 +3834,13 @@ final class QuickAccessStateTests: XCTestCase {
 
     func testARefreshListsTheOpeningsCandidatesAgainstTheNewFirstScreen() async throws {
         let fixture = try makeFixture()
+        let copyBase = Date().addingTimeInterval(-3_600)
         var clips: [ItemValue] = []
-        for index in 0..<6 { clips.append(try await insert("c\(index)", at: Double(index), into: fixture)) }
-        let now = Date()
-        try await use(clips[0], times: 3, lastAt: now, in: fixture)
-        try await use(clips[3], times: 2, lastAt: now, in: fixture)
+        for index in 0..<6 {
+            clips.append(try await insert("c\(index)", at: recentCopyOffset(index, from: copyBase), into: fixture))
+        }
+        try await use(clips[0], times: 3, lastAt: clips[0].lastCopiedAt + 10, in: fixture)
+        try await use(clips[3], times: 2, lastAt: clips[3].lastCopiedAt + 10, in: fixture)
         let state = QuickAccessState(services: { fixture.services })
         state.open(frequentWingFirstScreen: 3)
         try await settled(state)
@@ -3710,8 +3849,10 @@ final class QuickAccessStateTests: XCTestCase {
 
         // c1 is used most from now on, which the panel does not read again; three newer clips push c3 off the first
         // screen.
-        try await use(clips[1], times: 4, lastAt: now, in: fixture)
-        for index in 0..<3 { try await insert("n\(index)", at: Double(10 + index), into: fixture) }
+        try await use(clips[1], times: 4, lastAt: clips[1].lastCopiedAt + 10, in: fixture)
+        for index in 0..<3 {
+            try await insert("n\(index)", at: recentCopyOffset(10 + index, from: copyBase), into: fixture)
+        }
         state.recentClipsChanged()
         try await SearchTestSupport.waitUntil { state.selection.rows.contains { $0.title == "n2" } }
 
@@ -3724,13 +3865,17 @@ final class QuickAccessStateTests: XCTestCase {
 
     func testAFilterThatMatchesNoRecentClipListsNoWing() async throws {
         let fixture = try makeFixture()
-        for index in 0..<4 { try await insert("c\(index)", at: Double(index), into: fixture) }
+        let copyBase = Date().addingTimeInterval(-3_600)
+        for index in 0..<4 {
+            try await insert("c\(index)", at: recentCopyOffset(index, from: copyBase), into: fixture)
+        }
         try await fixture.harness.consumer.synchronize()
         // A link used twice, and a newer clip, neither of which the index has taken in yet.
-        let frequent = try await insert("l0", types: link("https://example.com/synthetic-frequent"), at: 10,
-                                        into: fixture)
-        try await insert("c4", at: 11, into: fixture)
-        try await use(frequent, times: 2, lastAt: Date(), in: fixture)
+        let frequent = try await insert("l0", types: link("https://example.com/synthetic-frequent"),
+                                        at: recentCopyOffset(10, from: copyBase), into: fixture)
+        try await insert("c4", at: recentCopyOffset(11, from: copyBase), into: fixture)
+        // Keep the copied link on the activity list behind c4, so this fixture still exercises a separate wing row.
+        try await use(frequent, times: 2, lastAt: frequent.lastCopiedAt + 10, in: fixture)
         let state = QuickAccessState(services: { fixture.services })
         state.open(frequentWingFirstScreen: 1)
         try await settled(state)
@@ -3746,9 +3891,12 @@ final class QuickAccessStateTests: XCTestCase {
 
     func testASearchThatCannotRunListsNoWing() async throws {
         let fixture = try makeFixture(withoutSearch: true)
+        let copyBase = Date().addingTimeInterval(-3_600)
         var clips: [ItemValue] = []
-        for index in 0..<4 { clips.append(try await insert("c\(index)", at: Double(index), into: fixture)) }
-        try await use(clips[0], times: 2, lastAt: Date(), in: fixture)
+        for index in 0..<4 {
+            clips.append(try await insert("c\(index)", at: recentCopyOffset(index, from: copyBase), into: fixture))
+        }
+        try await use(clips[0], times: 2, lastAt: clips[0].lastCopiedAt + 10, in: fixture)
         let state = QuickAccessState(services: { fixture.services })
         state.open(frequentWingFirstScreen: 3)
         try await settled(state)
@@ -3849,9 +3997,12 @@ final class QuickAccessStateTests: XCTestCase {
 
     func testAServicesChangeReadsTheWingAgain() async throws {
         let fixture = try makeFixture()
+        let copyBase = Date().addingTimeInterval(-3_600)
         var clips: [ItemValue] = []
-        for index in 0..<5 { clips.append(try await insert("c\(index)", at: Double(index), into: fixture)) }
-        try await use(clips[0], times: 2, lastAt: Date(), in: fixture)
+        for index in 0..<5 {
+            clips.append(try await insert("c\(index)", at: recentCopyOffset(index, from: copyBase), into: fixture))
+        }
+        try await use(clips[0], times: 2, lastAt: clips[0].lastCopiedAt + 10, in: fixture)
         let box = ServicesBox()
         let state = QuickAccessState(services: { box.services })
 
@@ -3865,7 +4016,7 @@ final class QuickAccessStateTests: XCTestCase {
         XCTAssertEqual(wing(state), ["c0"])
 
         // Each services change starts a session, which reads the uses recorded since.
-        try await use(clips[1], times: 3, lastAt: Date(), in: fixture)
+        try await use(clips[1], times: 3, lastAt: clips[1].lastCopiedAt + 10, in: fixture)
         state.servicesDidChange()
         try await settled(state)
         XCTAssertEqual(wing(state), ["c0", "c1"])
@@ -3878,9 +4029,15 @@ final class QuickAccessStateTests: XCTestCase {
         let shownWhole = { (wing: Int) in wing == 0 ? 5 : wing == 1 ? 4 : 3 }
         func wingFor(_ uses: [(index: Int, times: Int)]) async throws -> [String] {
             let fixture = try makeFixture()
+            let copyBase = Date().addingTimeInterval(-3_600)
             var clips: [ItemValue] = []
-            for index in 0..<8 { clips.append(try await insert("c\(index)", at: Double(index), into: fixture)) }
-            for use in uses { try await self.use(clips[use.index], times: use.times, lastAt: Date(), in: fixture) }
+            for index in 0..<8 {
+                clips.append(try await insert("c\(index)", at: recentCopyOffset(index, from: copyBase), into: fixture))
+            }
+            for use in uses {
+                try await self.use(clips[use.index], times: use.times,
+                                   lastAt: clips[use.index].lastCopiedAt + 10, in: fixture)
+            }
             let state = QuickAccessState(services: { fixture.services })
             state.open(frequentWingFirstScreen: shownWhole)
             try await settled(state)
@@ -3906,9 +4063,12 @@ final class QuickAccessStateTests: XCTestCase {
 
     func testARefreshThatTakesTheSelectedClipOutOfTheWingKeepsItSelectedInItsRecentRow() async throws {
         let fixture = try makeFixture()
+        let copyBase = Date().addingTimeInterval(-3_600)
         var clips: [ItemValue] = []
-        for index in 0..<6 { clips.append(try await insert("c\(index)", at: Double(index), into: fixture)) }
-        try await use(clips[0], times: 3, lastAt: Date(), in: fixture)
+        for index in 0..<6 {
+            clips.append(try await insert("c\(index)", at: recentCopyOffset(index, from: copyBase), into: fixture))
+        }
+        try await use(clips[0], times: 3, lastAt: clips[0].lastCopiedAt + 10, in: fixture)
         let state = QuickAccessState(services: { fixture.services })
         state.open(frequentWingFirstScreen: 3)
         try await settled(state)
@@ -3918,7 +4078,7 @@ final class QuickAccessStateTests: XCTestCase {
 
         // c0 is copied again, which makes it the newest clip: on the first screen, so the wing no longer lists it.
         var copied = clips[0]
-        copied.lastCopiedAt = Date(timeIntervalSince1970: 1_000 + 10)
+        copied.lastCopiedAt = Date()
         try await fixture.harness.update(.item(copied.id), to: .item(copied))
         state.recentClipsChanged()
         try await SearchTestSupport.waitUntil {
@@ -4468,7 +4628,8 @@ final class QuickAccessStateTests: XCTestCase {
     /// `onScanProgress`, when given, gets the progress of every search that scans rather than looks its terms up.
     /// `system` and `directPasteOnlyTo` go to the paste service; by default it has no target and only copies.
     /// The frequent wing reads the store's uses, or `usage` in their place.
-    private func makeFixture(search: SearchService? = nil, withoutSearch: Bool = false, withoutPreview: Bool = false,
+    private func makeFixture(search: (any QuickAccessSearch)? = nil, withoutSearch: Bool = false,
+                             withoutPreview: Bool = false,
                              readGate: CopyGate? = nil, previewGate: CopyGate? = nil,
                              onScanProgress: (@Sendable (Int64) -> Void)? = nil,
                              system: DirectPasteSystem = .unavailable,
@@ -4495,8 +4656,18 @@ final class QuickAccessStateTests: XCTestCase {
             await previewGate?.enter()
             return try await repository.read(ref)
         })
+        let selectedSearch: (any QuickAccessSearch)?
+        if withoutSearch {
+            selectedSearch = nil
+        } else if let search {
+            selectedSearch = search
+        } else if let scanning {
+            selectedSearch = scanning
+        } else {
+            selectedSearch = harness.service
+        }
         let services = QuickAccessServices(repository: repository,
-                                           search: withoutSearch ? nil : search ?? scanning ?? harness.service,
+                                           search: selectedSearch,
                                            paste: paste, preview: withoutPreview ? nil : preview,
                                            usage: standIn ?? usage,
                                            collections: CollectionService(controller: harness.controller))
@@ -4539,6 +4710,12 @@ final class QuickAccessStateTests: XCTestCase {
                              lastCopiedAt: Date(timeIntervalSince1970: 1_000 + seconds), copyCount: 1)
         try await ContentStoreFixtures.insert(item, capture, into: fixture.harness.controller)
         return item
+    }
+
+    /// The offset accepted by `insert` for a fixture copy on a recent, widely spaced timeline. Uses can follow their
+    /// own copy while later copies remain later in the recent-activity list.
+    private func recentCopyOffset(_ position: Int, from base: Date) -> TimeInterval {
+        base.addingTimeInterval(Double(position) * 60).timeIntervalSince1970 - 1_000
     }
 
     /// Records `times` successful uses of `item`'s clip in the fixture's store: the last at `lastAt`, and each earlier
@@ -4683,6 +4860,103 @@ private final class ScanCount: @unchecked Sendable {
     }
 }
 
+/// Deliberately hands the state an already-loaded list larger than SearchService's legal page size, then records the
+/// bounded requests used to refresh it.
+private final class OversizedFirstPageSearch: QuickAccessSearch, @unchecked Sendable {
+    private let lock = NSLock()
+    private let results: [SearchResult]
+    private var recorded: [SearchRequest] = []
+
+    init(count: Int) {
+        results = (0..<count).map { syntheticSearchResult($0, title: "clip \($0)") }
+    }
+
+    var requests: [SearchRequest] { lock.withLock { recorded } }
+
+    func search(_ request: SearchRequest) -> AsyncThrowingStream<SearchPage, Error> {
+        let call = lock.withLock { () -> Int in
+            recorded.append(request)
+            return recorded.count
+        }
+        let pageResults = call == 1
+            ? results
+            : Array(results.dropFirst(request.offset).prefix(request.limit))
+        return AsyncThrowingStream { continuation in
+            continuation.yield(SearchPage(generation: request.generation, results: pageResults,
+                                          totalMatches: results.count, isComplete: true,
+                                          indexState: .ready, queryWasTruncated: false))
+            continuation.finish()
+        }
+    }
+}
+
+/// Starts with sixty of sixty-one results visible, then moves the previously unloaded result to the head so the
+/// selected sixtieth row is displaced just beyond the refreshed window.
+private final class DisplacingActivitySearch: QuickAccessSearch, @unchecked Sendable {
+    private let lock = NSLock()
+    private let original = (0..<61).map { syntheticSearchResult($0, title: "clip \($0)") }
+    private var displaced = false
+    private var recorded: [SearchRequest] = []
+
+    var requests: [SearchRequest] { lock.withLock { recorded } }
+
+    func movePreviouslyUnloadedItemToFront() {
+        lock.withLock { displaced = true }
+    }
+
+    func search(_ request: SearchRequest) -> AsyncThrowingStream<SearchPage, Error> {
+        let pageResults = lock.withLock { () -> [SearchResult] in
+            recorded.append(request)
+            let ranked = displaced ? [original[60]] + Array(original[0..<60]) : original
+            return Array(ranked.dropFirst(request.offset).prefix(request.limit))
+        }
+        return AsyncThrowingStream { continuation in
+            continuation.yield(SearchPage(generation: request.generation, results: pageResults,
+                                          totalMatches: original.count, isComplete: true,
+                                          indexState: .ready, queryWasTruncated: false))
+            continuation.finish()
+        }
+    }
+}
+
+/// Models an activity use that happened while the panel was closed and has not reached the index yet.
+private final class SynchronizationAwareSearch: QuickAccessSearch, @unchecked Sendable {
+    private let lock = NSLock()
+    private var synchronized = false
+    private var synchronizationCount = 0
+    private let newer = syntheticSearchResult(20_001, title: "newer copy")
+    private let used = syntheticSearchResult(20_002, title: "used while closed")
+
+    var synchronizations: Int { lock.withLock { synchronizationCount } }
+
+    func markSynchronized() {
+        lock.withLock {
+            synchronized = true
+            synchronizationCount += 1
+        }
+    }
+
+    func search(_ request: SearchRequest) -> AsyncThrowingStream<SearchPage, Error> {
+        let pageResults = lock.withLock { synchronized ? [used, newer] : [newer, used] }
+        return AsyncThrowingStream { continuation in
+            continuation.yield(SearchPage(generation: request.generation, results: pageResults,
+                                          totalMatches: pageResults.count, isComplete: true,
+                                          indexState: .ready, queryWasTruncated: false))
+            continuation.finish()
+        }
+    }
+}
+
+private func syntheticSearchResult(_ number: Int, title: String) -> SearchResult {
+    SearchResult(
+        ref: ContentRef(itemID: ItemID(), facet: .history, version: ContentVersion(),
+                        digest: Data("synthetic-\(number)".utf8)),
+        title: title, snippet: nil, matchedFields: [], relevance: .allTermsAnywhere, kind: .text,
+        sourceApp: "test.source", lastCopiedAt: Date(timeIntervalSince1970: Double(number)),
+        savedAsMemo: false, hasExplicitMemoTitle: false, isFavorite: false, collectionIDs: [],
+        isPartiallyIndexed: false, isTextUnavailable: false, note: "", lastUsedAt: nil
+    )
+}
 
 /// The fixture's search, except that each search, once it has handed over its pages, waits at `failure` and then
 /// fails, as a search may after it has shown pages.

@@ -403,7 +403,8 @@ final class QuickAccessDeleteTests: XCTestCase {
             items[title] = item.id
             for use in 0..<(uses[title] ?? 0) {
                 try await LocalUsageStore(controller: harness.controller).record(UseReceipt(
-                    ref: ContentStoreFixtures.ref(item, capture), occurredAt: now - Double(use), outcome: .success))
+                    ref: ContentStoreFixtures.ref(item, capture),
+                    occurredAt: item.lastCopiedAt + 10 - Double(use), outcome: .success))
             }
         }
         try await harness.consumer.synchronize()

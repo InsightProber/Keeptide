@@ -42,7 +42,7 @@ final class CaptureSession {
     private(set) var exportCoordinator: ExportCoordinator?
     /// Called when the store-backed services appear or go away.
     @ObservationIgnored var onServicesChanged: (@MainActor () -> Void)?
-    /// Called after recent clips are reloaded, for example after a new capture.
+    /// A capture or recorded history use may have changed the order in Quick Access.
     @ObservationIgnored var onRecentClipsChanged: (@MainActor () -> Void)?
     /// Called after the Library changed the collections.
     @ObservationIgnored var onCollectionsChanged: (@MainActor () -> Void)?
@@ -288,7 +288,12 @@ final class CaptureSession {
             let derivedTextStore = DerivedTextStore(controller: store)
             let templateLibrary = LibraryService(controller: store)
             let pasteService = PasteService(pasteboard: board, read: read,
-                                        recordUse: { try await usage.record($0) },
+                                        recordUse: { @MainActor [weak self] receipt in
+                                            try await usage.record(receipt)
+                                            if receipt.ref.facet == .history, self?.controller === store {
+                                                self?.onRecentClipsChanged?()
+                                            }
+                                        },
                                         didWrite: { [weak monitor] in monitor?.suppressOwnWrite($0) },
                                         system: directPaste, directPasteOnlyTo: library.directPasteOnlyTo,
                                         readDerivedText: { try await derivedTextStore.result(for: $0, operation: $1) },
@@ -438,6 +443,12 @@ final class CaptureSession {
         historyConsumer = consumer
         searchService = SearchService(index: index, status: status)
         await consumer.start()
+    }
+
+    /// Catches up a search index that a local save marked behind. A ready index needs no pass.
+    func synchronizeSearch() async throws {
+        guard let state = searchStatus?.state, state == .updating || state == .rebuilding else { return }
+        try await historyConsumer?.synchronize()
     }
 
     /// Keep primary stores and drafts intact. Search remains unavailable until

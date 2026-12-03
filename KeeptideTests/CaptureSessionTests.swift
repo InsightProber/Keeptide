@@ -6,6 +6,68 @@ import XCTest
 
 @MainActor
 final class CaptureSessionTests: XCTestCase {
+    func testRecentWingFollowsAPasteAndRefreshesAfterACopyWhileOpen() async throws {
+        let configuration = try makeIsolatedSession()
+        let system = FakeDirectPasteSystem()
+        system.front = .testHost
+        let session = CaptureSession(directPaste: system.system)
+        await session.initialize(testSessionID: configuration.id, seedSyntheticClips: true)
+        addTeardownBlock { await session.shutdown() }
+        let environment = AppEnvironment(captureSession: session)
+        let panel = environment.panelController
+        panel.show()
+        defer { panel.close() }
+        let state = panel.state
+        try await SearchTestSupport.waitUntil { state.selection.rows.count >= 2 }
+        let newest = state.selection.rows[state.selection.frequentCount]
+        let older = state.selection.rows[state.selection.frequentCount + 1]
+        state.select(older.id)
+        let target = try XCTUnwrap(state.copyTarget)
+        await state.act(on: target, mode: .original, delivery: .paste)
+        XCTAssertEqual(system.sent, [9])
+
+        panel.show()
+        try await SearchTestSupport.waitUntil {
+            state.selection.rows.dropFirst(state.selection.frequentCount).first?.ref == older.ref
+        }
+        let workspace = try XCTUnwrap(session.libraryWorkspace)
+        let copied = await workspace.copy(newest.ref)
+        XCTAssertEqual(copied, .copied)
+        try await SearchTestSupport.waitUntil {
+            state.selection.rows.dropFirst(state.selection.frequentCount).first?.ref == newest.ref
+        }
+        XCTAssertEqual(state.selection.selection, older.ref, "Reordering visible cards should preserve the selection.")
+    }
+
+    func testEmptyTypeFilterRefreshesAfterTheUsageMirrorCatchesUp() async throws {
+        let configuration = try makeIsolatedSession()
+        let session = CaptureSession()
+        await session.initialize(testSessionID: configuration.id, seedSyntheticClips: true)
+        addTeardownBlock { await session.shutdown() }
+        let environment = AppEnvironment(captureSession: session)
+        let panel = environment.panelController
+        panel.show()
+        defer { panel.close() }
+        let state = panel.state
+        try await SearchTestSupport.waitUntil { state.selection.rows.count >= 2 }
+        state.toggleKind(.text)
+        try await SearchTestSupport.waitUntil { state.selection.isComplete && state.selection.rows.count >= 2 }
+        let before = state.selection.rows
+        let selected = try XCTUnwrap(before.first)
+        let older = try XCTUnwrap(before.last)
+        state.select(selected.id)
+
+        let workspace = try XCTUnwrap(session.libraryWorkspace)
+        let outcome = await workspace.copy(older.ref)
+        XCTAssertEqual(outcome, .copied)
+        try await SearchTestSupport.waitUntil { state.selection.rows.first?.ref == older.ref }
+
+        XCTAssertEqual(state.query, "")
+        XCTAssertEqual(state.kinds, [.text])
+        XCTAssertEqual(Set(state.selection.rows.map(\.ref)), Set(before.map(\.ref)))
+        XCTAssertEqual(state.selection.selection, selected.ref, "Activity reordering preserves the chosen card.")
+    }
+
     func testAddingACardWithItsHoverButtonOpensTheQueueBeforeEnqueuing() async throws {
         let configuration = try makeIsolatedSession()
         let session = CaptureSession()

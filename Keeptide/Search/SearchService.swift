@@ -30,9 +30,10 @@ enum SearchError: Error, Equatable {
 /// How an empty query lists its rows; a query ranks by relevance instead.
 enum SearchOrder: String, Sendable {
     case lastCopied
-    /// The last local use, or the copy time for a row never used. Meant for memo scopes; a history browse keeps the
-    /// indexed copy-time order, which the usage join cannot use.
+    /// The last local use, or the copy time for a row never used. Used for snippet lists.
     case lastUsed
+    /// The later of the last local use and copy time. Used for history's recent-activity list.
+    case lastActivity
 }
 
 struct SearchRequest: Sendable {
@@ -330,8 +331,7 @@ struct SearchService: Sendable {
                     state: state)
     }
 
-    /// The join and `ORDER BY` of a browse. A row never used keeps its copy time; a used row takes its last use
-    /// instead, even one earlier than the copy.
+    /// The join and `ORDER BY` of a browse. History activity accounts for recaptures after a use.
     private static func browseOrdering(_ order: SearchOrder) -> (join: String, orderBy: String) {
         switch order {
         case .lastCopied:
@@ -339,6 +339,10 @@ struct SearchService: Sendable {
         case .lastUsed:
             return (" LEFT JOIN usage u ON u.item_id = d.item_id AND u.facet = d.facet",
                     "COALESCE(u.last_used_at, d.last_copied_at) DESC, d.last_copied_at DESC, d.item_id, d.facet")
+        case .lastActivity:
+            return (" LEFT JOIN usage u ON u.item_id = d.item_id AND u.facet = d.facet",
+                    "CASE WHEN u.last_used_at > d.last_copied_at THEN u.last_used_at "
+                        + "ELSE d.last_copied_at END DESC, d.item_id, d.facet")
         }
     }
 

@@ -57,6 +57,10 @@ private final class PasteQueueWindow: NSPanel {
 
 @MainActor
 final class PasteQueuePanelController: NSWindowController, NSWindowDelegate {
+  static let regularWidth: CGFloat = 380
+  static let reviewWidth: CGFloat = 400
+  static let maximumWidth: CGFloat = 400
+
   private enum RecoveryAction { case confirmManualPaste, removeRefusedEntry }
 
   private let coordinator: PasteQueueCoordinator
@@ -91,7 +95,7 @@ final class PasteQueuePanelController: NSWindowController, NSWindowDelegate {
     self.coordinator = coordinator
     self.onAdd = onAdd
     let panel = PasteQueueWindow(
-      contentRect: NSRect(x: 0, y: 0, width: 326, height: 381),
+      contentRect: NSRect(x: 0, y: 0, width: Self.regularWidth, height: 381),
       styleMask: [.titled, .nonactivatingPanel, .closable, .fullSizeContentView],
       backing: .buffered, defer: false
     )
@@ -125,6 +129,7 @@ final class PasteQueuePanelController: NSWindowController, NSWindowDelegate {
     panel.hidesOnDeactivate = false
     panel.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
     panel.minSize = NSSize(width: 316, height: 230)
+    panel.maxSize = NSSize(width: Self.maximumWidth, height: .greatestFiniteMagnitude)
     panel.delegate = self
     NotificationCenter.default.addObserver(
       self, selector: #selector(screenParametersDidChange),
@@ -150,6 +155,10 @@ final class PasteQueuePanelController: NSWindowController, NSWindowDelegate {
     isPresented = true
     presentationGeneration &+= 1
     hiddenForDeliveryGeneration = nil
+    resizeWindow(
+      entryCount: coordinator.queue.visibleEntries.count,
+      phase: coordinator.queue.phase
+    )
     if !hasPositionedWindow, let screen = NSScreen.main ?? NSScreen.screens.first {
       let visible = screen.visibleFrame
       window.setFrameOrigin(
@@ -218,6 +227,7 @@ final class PasteQueuePanelController: NSWindowController, NSWindowDelegate {
       root.trailingAnchor.constraint(equalTo: content.trailingAnchor),
       root.topAnchor.constraint(equalTo: content.topAnchor),
       root.bottomAnchor.constraint(equalTo: content.bottomAnchor),
+      root.widthAnchor.constraint(lessThanOrEqualToConstant: Self.maximumWidth),
     ])
   }
 
@@ -324,6 +334,9 @@ final class PasteQueuePanelController: NSWindowController, NSWindowDelegate {
     statusRow.addArrangedSubview(collectionDot)
     collectionLabel.font = .systemFont(ofSize: 11, weight: .medium)
     collectionLabel.textColor = .secondaryLabelColor
+    collectionLabel.lineBreakMode = .byTruncatingTail
+    collectionLabel.maximumNumberOfLines = 1
+    collectionLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
     collectionLabel.setAccessibilityIdentifier("PasteQueueCollectStatus")
     statusRow.addArrangedSubview(collectionLabel)
     statusRow.addArrangedSubview(NSView())
@@ -424,6 +437,8 @@ final class PasteQueuePanelController: NSWindowController, NSWindowDelegate {
       queue.order == .firstInFirstOut
       ? WorkflowText.value("First in, first out", "先加入先用")
       : WorkflowText.value("Last in, first out", "后加入先用")
+    orderButton.cell?.lineBreakMode = .byTruncatingTail
+    orderButton.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
     entriesStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
     for (index, entry) in entries.enumerated() {
@@ -536,13 +551,19 @@ final class PasteQueuePanelController: NSWindowController, NSWindowDelegate {
     guard let window else { return }
     let targetSize: NSSize
     if reviewUseID != nil {
-      targetSize = NSSize(width: 440, height: 410)
+      targetSize = NSSize(width: Self.reviewWidth, height: 410)
     } else if entryCount == 0 {
-      targetSize = NSSize(width: 326, height: 248)
+      targetSize = NSSize(width: Self.regularWidth, height: 248)
     } else if case .paused = phase {
-      targetSize = NSSize(width: 390, height: min(456, 344 + min(CGFloat(entryCount), 2) * 56))
+      targetSize = NSSize(
+        width: Self.regularWidth,
+        height: min(456, 344 + min(CGFloat(entryCount), 2) * 56)
+      )
     } else {
-      targetSize = NSSize(width: 326, height: min(363, 153 + min(CGFloat(entryCount) * 62, 210)))
+      targetSize = NSSize(
+        width: Self.regularWidth,
+        height: min(363, 153 + min(CGFloat(entryCount) * 62, 210))
+      )
     }
     guard
       abs(window.frame.height - targetSize.height) > 0.5
@@ -841,7 +862,10 @@ private final class QueueRowButton: NSButton {
     text.spacing = 2
     let title = NSTextField(labelWithString: entry.displayTitle)
     title.font = .systemFont(ofSize: 12.5, weight: isDefault ? .semibold : .medium)
+    title.maximumNumberOfLines = 1
+    title.usesSingleLineMode = true
     title.lineBreakMode = .byTruncatingTail
+    title.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
     text.addArrangedSubview(title)
     let fallbackSubtitle =
       entry.expectedMemoKind == .promptTemplate
@@ -850,7 +874,10 @@ private final class QueueRowButton: NSButton {
     let subtitle = NSTextField(labelWithString: entry.displaySubtitle ?? fallbackSubtitle)
     subtitle.font = .systemFont(ofSize: 10.5)
     subtitle.textColor = .secondaryLabelColor
+    subtitle.maximumNumberOfLines = 1
+    subtitle.usesSingleLineMode = true
     subtitle.lineBreakMode = .byTruncatingTail
+    subtitle.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
     text.addArrangedSubview(subtitle)
     row.addArrangedSubview(text)
     text.setContentHuggingPriority(.defaultLow, for: .horizontal)

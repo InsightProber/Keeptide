@@ -140,9 +140,9 @@ final class QuickAccessSnapshotTests: XCTestCase {
         XCTAssertFalse(strip.isHidden)
     }
 
-    func testRenderQueueInQuickAccess() async throws {
+    func testRenderQuickAccessQueueAction() async throws {
         guard let path = ProcessInfo.processInfo.environment["KEEPTIDE_SNAPSHOT_DIR"] else {
-            throw XCTSkip("Set TEST_RUNNER_KEEPTIDE_SNAPSHOT_DIR to render the queue in Quick Access")
+            throw XCTSkip("Set TEST_RUNNER_KEEPTIDE_SNAPSHOT_DIR to render the Quick Access queue action")
         }
         let output = SnapshotFolder(requested: URL(fileURLWithPath: path))
         let harness = try SearchHarness.make(in: self)
@@ -177,9 +177,10 @@ final class QuickAccessSnapshotTests: XCTestCase {
         let row = try XCTUnwrap(controller.state.selection.rows.first { $0.title == "周报开头" })
         controller.state.select(row.id)
         let target = try XCTUnwrap(controller.state.copyTarget)
+        let window = try XCTUnwrap(controller.window)
+        let frameBeforeAdding = window.frame
         await controller.state.enqueueSelection(target, requestGeneration: queue.requestGeneration)
         try await SearchTestSupport.waitUntil { controller.state.pasteQueue?.nextEntry?.displayTitle == "周报开头" }
-        let window = try XCTUnwrap(controller.window)
         let strip = try XCTUnwrap(window.contentView.flatMap { views(QuickAccessStripView.self, in: $0).first })
         if let card = (strip.accessibilityChildren() as? [NSView])?.first(where: {
             $0.accessibilityLabel()?.contains("项目链接") == true
@@ -193,8 +194,9 @@ final class QuickAccessSnapshotTests: XCTestCase {
             $0.accessibilityIdentifier() == "QuickAccessCardAddToQueue" && !$0.isHidden
         }, "The reference picture must capture the hovered queue action.")
         XCTAssertEqual(action.title, "")
-        try await write(window, as: "03-quick-queue", into: output)
-        print("Quick queue action snapshots written to \(output.directory.path)")
+        try await write(window, as: "03-quick-queue-action", into: output)
+        XCTAssertEqual(window.frame, frameBeforeAdding, "Opening the queue keeps Quick Access in its original frame.")
+        print("Quick Access queue action snapshots written to \(output.directory.path)")
     }
 
     /// The hierarchy of a named snippet card: its title must remain distinct from its kind, collections and body.
@@ -492,7 +494,7 @@ final class QuickAccessSnapshotTests: XCTestCase {
         // leaves it out.
         for (title, times) in [("Rebase checklist", 12), ("Thursday", 5), ("git-rebase", 3),
                                ("git rebase origin/main", 9)] {
-            try await recordUses(of: title, times: times, in: harness, now: now)
+            try await recordUses(of: title, times: times, in: harness)
         }
         try await harness.consumer.synchronize()
         let repository = ContentRepository(controller: harness.controller)
@@ -528,6 +530,11 @@ final class QuickAccessSnapshotTests: XCTestCase {
         XCTAssertEqual(state.selection.rows.prefix { $0.isFrequent }.map(\.title),
                        ["git-rebase", "Thursday", "Rebase checklist"])
         XCTAssertEqual(state.selection.rows.prefix { $0.isFrequent }.map(\.frequentUses), [3, 5, 12])
+        XCTAssertEqual(
+            state.selection.rows.drop { $0.isFrequent }.prefix(3).map(\.title),
+            ["Screenshot", "git rebase origin/main", "NSPanel"],
+            "Copy-only activity after the historical uses must continue to form the recent wing."
+        )
         XCTAssertEqual(state.selection.selectedRow?.title, "Screenshot")
         try await write(window, as: "panel-frequent-open", into: output)
 
@@ -578,7 +585,7 @@ final class QuickAccessSnapshotTests: XCTestCase {
             try await ContentStoreFixtures.insert(item, capture, into: twentyHarness.controller)
         }
         for (rank, text) in used.enumerated() {
-            try await recordUses(of: text, times: 2 * (used.count - rank), in: twentyHarness, now: now)
+            try await recordUses(of: text, times: 2 * (used.count - rank), in: twentyHarness)
         }
         try await twentyHarness.consumer.synchronize()
         let twentyRepository = ContentRepository(controller: twentyHarness.controller)
@@ -601,6 +608,11 @@ final class QuickAccessSnapshotTests: XCTestCase {
         XCTAssertEqual(wing.count, 20)
         XCTAssertEqual(wing.map(\.title), used.reversed())
         XCTAssertEqual(wing.suffix(2).map(\.frequentUses), [38, 40])
+        XCTAssertEqual(
+            twentyState.selection.rows.drop { $0.isFrequent }.prefix(5).map(\.title),
+            ["Screenshot", "git rebase origin/main", "NSPanel", "Note", "Quick Access — Review.pdf"],
+            "Enough newer copies must remain to the right so all twenty historical-use candidates stay in the wing."
+        )
         XCTAssertEqual(twentyState.selection.selectedRow?.title, "Screenshot")
         try await write(try XCTUnwrap(twenty.window), as: "panel-frequent-twenty", into: output)
         print("Frequent wing snapshots written to \(output.directory.path)")
@@ -789,14 +801,15 @@ final class QuickAccessSnapshotTests: XCTestCase {
         try await store("Screenshot", [("public.png", picture)], from: App.preview, minutesAgo: 0)
     }
 
-    /// Records `times` successful uses of the stored clip with this title in the library's usage store, a second apart,
-    /// the last a minute before `now`, as copies and pastes record them.
-    private func recordUses(of title: String, times: Int, in harness: SearchHarness, now: Date) async throws {
+    /// Use each clip shortly after its capture, before the next clip is copied.
+    private func recordUses(of title: String, times: Int, in harness: SearchHarness) async throws {
         let stored = try await ContentRepository(controller: harness.controller).recent(limit: 100)
-        let ref = try XCTUnwrap(stored.first { $0.title == title }?.history, "\(title) is not stored")
+        let item = try XCTUnwrap(stored.first { $0.title == title })
+        let ref = try XCTUnwrap(item.history)
         let usage = LocalUsageStore(controller: harness.controller)
         for second in 0..<times {
-            try await usage.record(UseReceipt(ref: ref, occurredAt: now.addingTimeInterval(-60 - Double(second)),
+            try await usage.record(UseReceipt(ref: ref,
+                                              occurredAt: item.lastCopiedAt.addingTimeInterval(Double(second + 1)),
                                               outcome: .success))
         }
     }

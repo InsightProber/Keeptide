@@ -68,6 +68,8 @@ struct QuickAccessServices {
     var derivedText: DerivedTextCoordinator? = nil
     /// Loading the previews of links' pages; without it link cards show their links alone.
     var linkPreviews: LinkPreviewCenter? = nil
+    /// Catches a pending usage mirror up before an activity-ordered browse reads it.
+    var synchronizeSearch: (@MainActor @Sendable () async throws -> Void)? = nil
 }
 
 /// A column of derived text beside the preview: the text recognized in an image, or a translation.
@@ -697,6 +699,7 @@ final class QuickAccessState {
     @ObservationIgnored private var loading: Task<Void, Never>?
     @ObservationIgnored private var refreshing: Task<Void, Never>?
     @ObservationIgnored private var loadingMore: Task<Void, Never>?
+    @ObservationIgnored private var recentLoadSequence: UInt64 = 0
     /// Set once a page of the current generation added no rows; the generation asks for no more pages.
     private var pagingStopped = false
     @ObservationIgnored private var previewing: Task<Void, Never>?
@@ -876,13 +879,30 @@ final class QuickAccessState {
         startSession(recordingTarget: false)
     }
 
-    /// New clips arrived; the recent list reloads without moving the selection.
+    /// A new copy or recorded history use reloads an activity-ordered list without moving the selection.
     func recentClipsChanged() {
-        guard showsRecentClips, let repository = services()?.repository, let generation = currentGeneration else {
+        guard let services = services(), let generation = currentGeneration else { return }
+        refreshing?.cancel()
+        if showsRecentClips {
+            let sequence = nextRecentLoadSequence()
+            refreshing = Task {
+                await loadRecent(services.repository, generation: generation, sequence: sequence, isRefresh: true)
+            }
             return
         }
-        refreshing?.cancel()
-        refreshing = Task { await loadRecent(repository, generation: generation, isRefresh: true) }
+        // An empty All browse with a filter reads activity order from the index's usage mirror. The usage-store save
+        // that sent this notification precedes that mirror, so catch it up before reading this same query generation.
+        // A textual query remains relevance-ranked and does not move merely because a result was used.
+        guard list == .all, ParsedQuery(query).isEmpty else { return }
+        loading?.cancel()
+        loading = nil
+        loadingMore?.cancel()
+        loadingMore = nil
+        let request = searchRequest(generation: generation, offset: 0)
+        let rowCount = max(Self.pageSize, selection.rows.count - selection.frequentCount)
+        refreshing = Task {
+            await loadSearch(services.search, request, refreshing: rowCount)
+        }
     }
 
     func setQuery(_ text: String) {
@@ -2174,7 +2194,9 @@ final class QuickAccessState {
                     guard self.isCurrent(generation) else { return }
                     let listed = self.selection.rows.count
                     let order = self.collections.map(\.id)
-                    self.selection.append(self.listable(page.results.map { Self.row(from: $0, order: order) }),
+                    self.selection.append(self.listable(page.results.map {
+                        Self.row(from: $0, order: order, searchOrder: request.order)
+                    }),
                                           generation: generation)
                     self.totalMatches = page.totalMatches
                     // A page whose rows are all listed already, as when a clip copied again moved up into the
@@ -2194,6 +2216,11 @@ final class QuickAccessState {
 
     private func isCurrent(_ generation: UInt64) -> Bool {
         !Task.isCancelled && currentGeneration == generation
+    }
+
+    private func nextRecentLoadSequence() -> UInt64 {
+        recentLoadSequence &+= 1
+        return recentLoadSequence
     }
 
     /// Starts a paste session and reloads. Only an opening panel records the front app window as the target; a
@@ -2260,7 +2287,10 @@ final class QuickAccessState {
         phase = .loading
         if showsRecentClips {
             indexNotice = nil
-            loading = Task { await loadRecent(services.repository, generation: generation, isRefresh: false) }
+            let sequence = nextRecentLoadSequence()
+            loading = Task {
+                await loadRecent(services.repository, generation: generation, sequence: sequence, isRefresh: false)
+            }
         } else {
             let request = searchRequest(generation: generation, offset: 0)
             loading = Task { await loadSearch(services.search, request) }
@@ -2274,7 +2304,9 @@ final class QuickAccessState {
                                     limit: Self.pageSize)
         switch list {
         case .all:
-            break
+            // An empty All browse is chronological by activity, including while a type filter is active. A textual
+            // query continues to rank by relevance.
+            if ParsedQuery(query).isEmpty { request.order = .lastActivity }
         case .snippets:
             request.scope = .memo
             request.order = .lastUsed
@@ -2308,38 +2340,59 @@ final class QuickAccessState {
         list != .all && ParsedQuery(query).isEmpty && kinds.isEmpty ? .noContent : .noResults
     }
 
-    private func loadRecent(_ repository: ContentRepository, generation: UInt64, isRefresh: Bool) async {
-        // The wing's candidates come before the clips are read, and nothing waits between a read and its page: an
-        // opening's first page and a refresh started while it waits then apply in the order they read the clips, so
-        // the later read, which has the newer clips, applies last.
+    private func loadRecent(
+        _ repository: ContentRepository, generation: UInt64, sequence: UInt64, isRefresh: Bool
+    ) async {
+        // The request sequence, independent of task cancellation, prevents an opening's older snapshot from replacing
+        // a refresh that started after it and finished first.
         let candidates = await frequentCandidates()
-        let summaries = try? await repository.recent(limit: Self.recentLimit)
-        guard isCurrent(generation) else { return }
+        let activity = try? await repository.recentActivity(limit: Self.recentLimit)
+        guard isCurrent(generation), recentLoadSequence == sequence else { return }
         // A refresh that fails keeps the clips already listed.
-        if summaries == nil, isRefresh { return }
-        let rows = ledByFrequentWing(listable((summaries ?? []).compactMap { Self.row(from: $0) }),
+        if activity == nil, isRefresh, phase != .loading { return }
+        let rows = ledByFrequentWing(listable((activity ?? []).compactMap {
+            Self.row(from: $0.item, date: $0.date)
+        }),
                                      candidates: candidates)
         applyRows(rows, generation: generation, isComplete: true)
-        phase = summaries == nil ? .libraryUnavailable : (rows.isEmpty ? .noContent : .results)
+        phase = activity == nil ? .libraryUnavailable : (rows.isEmpty ? .noContent : .results)
         announceListIfNeeded()
     }
 
-    private func loadSearch(_ search: (any QuickAccessSearch)?, _ request: SearchRequest) async {
+    private func loadSearch(
+        _ search: (any QuickAccessSearch)?, _ request: SearchRequest, refreshing rowCount: Int? = nil
+    ) async {
         let generation = request.generation
+        // Activity order depends on the usage mirror in the search index. Wait for a pending mirror before both the
+        // first filtered browse and a refresh; relevance-ranked searches intentionally do not wait or reorder.
+        if request.order == .lastActivity, let synchronize = services()?.synchronizeSearch {
+            do {
+                try await synchronize()
+            } catch {
+                // The current index remains useful. In particular, an unavailable index must not be rebuilt here.
+            }
+            guard isCurrent(generation) else { return }
+        }
         guard let search else {
             if isCurrent(generation) { await showListWithoutTheIndex(generation, notice: .searchUnavailable) }
             return
         }
         let candidates = await frequentCandidates()
+        if let rowCount {
+            await refreshSearch(search, request, rowCount: rowCount, candidates: candidates)
+            return
+        }
+        var receivedPage = false
         do {
             for try await page in search.search(request) {
                 guard isCurrent(generation) else { return }
+                receivedPage = true
                 if let notice = Self.notice(for: page.indexState), listReadsFromTheStore || listNeedsTheIndex {
                     await showListWithoutTheIndex(generation, notice: notice)
                     return
                 }
                 let order = collections.map(\.id)
-                let found = page.results.map { Self.row(from: $0, order: order) }
+                let found = page.results.map { Self.row(from: $0, order: order, searchOrder: request.order) }
                 let listed = listable(found)
                 let rows = ledByFrequentWing(listed, candidates: candidates)
                 applyRows(rows, generation: generation, isComplete: page.isComplete, keepsChosenRow: true)
@@ -2349,10 +2402,88 @@ final class QuickAccessState {
                 phase = !rows.isEmpty ? .results : (page.isComplete ? emptyPhase : .loading)
                 if page.isComplete { announceListIfNeeded() }
             }
+            if !receivedPage, isCurrent(generation) {
+                keepExistingSearchRowsUsable(generation, notice: indexNotice)
+            }
         } catch {
             guard isCurrent(generation) else { return }
             await showListWithoutTheIndex(generation, notice: .searchUnavailable)
         }
+    }
+
+    /// Refreshes as many rows as the panel already made visible, without exceeding SearchService's per-request
+    /// limit. Applying the accumulated replacement once keeps the current selection stable across page boundaries.
+    private func refreshSearch(
+        _ search: any QuickAccessSearch, _ request: SearchRequest, rowCount: Int,
+        candidates: [QuickAccessRow?]?
+    ) async {
+        let generation = request.generation
+        var offset = 0
+        var found: [SearchResult] = []
+        var seen: Set<ContentRef> = []
+        var totalMatches = 0
+        var indexState: SearchIndexState = .ready
+        var receivedPage = false
+        var readingSelectionPage = false
+        do {
+            while true {
+                var pageRequest = request
+                pageRequest.offset = offset
+                pageRequest.limit = readingSelectionPage
+                    ? min(Self.pageSize, totalMatches - offset)
+                    : min(1_000, rowCount - found.count)
+                var completedPage: SearchPage?
+                for try await page in search.search(pageRequest) {
+                    guard isCurrent(generation) else { return }
+                    completedPage = page
+                    if page.isComplete { break }
+                }
+                guard let page = completedPage else { break }
+                receivedPage = true
+                if let notice = Self.notice(for: page.indexState), listReadsFromTheStore || listNeedsTheIndex {
+                    await showListWithoutTheIndex(generation, notice: notice)
+                    return
+                }
+                found.append(contentsOf: page.results.filter { seen.insert($0.ref).inserted })
+                totalMatches = page.totalMatches
+                indexState = page.indexState
+                offset += page.results.count
+                if page.results.isEmpty || offset >= page.totalMatches { break }
+                if found.count >= rowCount {
+                    // A new head can displace the selected row. Check one more page for it in the current index.
+                    guard !readingSelectionPage, let selected = selection.selectedRow,
+                          !selected.isFrequent, !seen.contains(selected.ref) else { break }
+                    readingSelectionPage = true
+                }
+            }
+
+            guard isCurrent(generation) else { return }
+            guard receivedPage else {
+                keepExistingSearchRowsUsable(generation, notice: indexNotice)
+                return
+            }
+            let order = collections.map(\.id)
+            let rowsFound = found.map { Self.row(from: $0, order: order, searchOrder: request.order) }
+            let listed = listable(rowsFound)
+            let rows = ledByFrequentWing(listed, candidates: candidates)
+            pagingStopped = false
+            applyRows(rows, generation: generation, isComplete: true)
+            self.totalMatches = max(0, totalMatches - (rowsFound.count - listed.count))
+            indexNotice = Self.notice(for: indexState)
+            phase = rows.isEmpty ? emptyPhase : .results
+            announceListIfNeeded()
+        } catch {
+            guard isCurrent(generation) else { return }
+            keepExistingSearchRowsUsable(generation, notice: .searchUnavailable)
+        }
+    }
+
+    /// A refresh failure must not erase a usable list or leave the panel looking as though its first page still loads.
+    private func keepExistingSearchRowsUsable(_ generation: UInt64, notice: IndexNotice?) {
+        guard isCurrent(generation) else { return }
+        indexNotice = notice
+        phase = selection.rows.isEmpty ? emptyPhase : .results
+        announceListIfNeeded()
     }
 
     /// Lists what can be listed without the index: memos from the store for Snippets browsed bare, and otherwise
@@ -2574,6 +2705,7 @@ final class QuickAccessState {
 
     private func cancelLoads() {
         previewGeneration &+= 1
+        recentLoadSequence &+= 1
         readingSavedText?.cancel()
         readingSavedText = nil
         loading?.cancel()
@@ -2619,24 +2751,31 @@ final class QuickAccessState {
         }
     }
 
-    private static func row(from summary: ItemSummary) -> QuickAccessRow? {
+    private static func row(from summary: ItemSummary, date: Date? = nil) -> QuickAccessRow? {
         guard let history = summary.history else { return nil }
         return QuickAccessRow(ref: history, title: summary.title, snippet: nil, kind: summary.kind,
-                              sourceApp: summary.sourceApp, date: summary.lastCopiedAt,
+                              sourceApp: summary.sourceApp, date: date ?? summary.lastCopiedAt,
                               savedAsMemo: summary.memo != nil, hasExplicitMemoTitle: false,
                               isPartiallyIndexed: false, isTextUnavailable: false)
     }
 
     /// `order` is the collections' order in the sidebar, which a snippet's own collections are put in.
-    private static func row(from result: SearchResult, order: [CollectionID]) -> QuickAccessRow {
-        QuickAccessRow(ref: result.ref, title: result.title, snippet: result.snippet, kind: result.kind,
-                       sourceApp: result.sourceApp, date: result.lastCopiedAt, savedAsMemo: result.savedAsMemo,
-                       hasExplicitMemoTitle: result.hasExplicitMemoTitle,
-                       isPartiallyIndexed: result.isPartiallyIndexed, isTextUnavailable: result.isTextUnavailable,
-                       collectionIDs: CollectionBadge.ordered(result.collectionIDs, by: order),
-                       isFavorite: result.isFavorite,
-                       foundInImageText: result.kind == .image && result.matchedFields.contains(.body)
-                           && !result.matchedFields.contains(.title))
+    private static func row(
+        from result: SearchResult, order: [CollectionID], searchOrder: SearchOrder? = nil
+    ) -> QuickAccessRow {
+        let date = searchOrder == .lastActivity
+            ? max(result.lastCopiedAt, result.lastUsedAt ?? result.lastCopiedAt)
+            : result.lastCopiedAt
+        return QuickAccessRow(ref: result.ref, title: result.title, snippet: result.snippet, kind: result.kind,
+                              sourceApp: result.sourceApp, date: date,
+                              savedAsMemo: result.savedAsMemo,
+                              hasExplicitMemoTitle: result.hasExplicitMemoTitle,
+                              isPartiallyIndexed: result.isPartiallyIndexed,
+                              isTextUnavailable: result.isTextUnavailable,
+                              collectionIDs: CollectionBadge.ordered(result.collectionIDs, by: order),
+                              isFavorite: result.isFavorite,
+                              foundInImageText: result.kind == .image && result.matchedFields.contains(.body)
+                                  && !result.matchedFields.contains(.title))
     }
 
     /// A memo's row from the store, for when the index cannot serve Snippets; its collection and favorite are not

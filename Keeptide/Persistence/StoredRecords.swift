@@ -206,16 +206,31 @@ enum StoredRecords {
     }
 
     static func summaries(limit: Int, in context: NSManagedObjectContext) throws -> [ItemSummary] {
+        try summaries(limit: limit, requiringHistory: false, in: context)
+    }
+
+    /// Recent history counts only items with a current history facet. Memo-only and malformed rows do not consume
+    /// the limit while the fetch walks the copy-time index.
+    static func historySummaries(limit: Int, in context: NSManagedObjectContext) throws -> [ItemSummary] {
+        try summaries(limit: limit, requiringHistory: true, in: context)
+    }
+
+    private static func summaries(
+        limit: Int, requiringHistory: Bool, in context: NSManagedObjectContext
+    ) throws -> [ItemSummary] {
         guard limit >= 0 else { throw StoreError.invalidTransaction }
         guard limit > 0 else { return [] }
         let batchSize = 128
+        let predicate = requiringHistory
+            ? NSPredicate(format: "deletedAt == nil AND historyEligible == YES AND historyDeletedAt == nil")
+            : NSPredicate(format: "deletedAt == nil")
         var offset = 0
         var summaries: [ItemSummary] = []
         while summaries.count < limit {
             let request = dictionaryRequest(
                 entity: "LibraryItem",
                 properties: itemMetadataProperties,
-                predicate: NSPredicate(format: "deletedAt == nil"),
+                predicate: predicate,
                 sortDescriptors: [
                     NSSortDescriptor(key: "lastCopiedAt", ascending: false),
                     NSSortDescriptor(key: "id", ascending: true)
@@ -232,6 +247,7 @@ enum StoredRecords {
             )
             for row in projection.items where summaries.count < limit {
                 guard let summary = summary(row, projection: projection, manifests: manifests) else { continue }
+                if requiringHistory, summary.history == nil { continue }
                 summaries.append(summary)
             }
             guard rows.count == batchSize else { break }

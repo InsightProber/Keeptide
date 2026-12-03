@@ -1,3 +1,4 @@
+import CoreData
 import XCTest
 @testable import Keeptide
 
@@ -50,6 +51,90 @@ final class RecentSummaryTests: XCTestCase {
         for summary in summaries {
             XCTAssertEqual(indexed[summary.itemID], summary.kind, summary.title)
         }
+    }
+
+    func testRecentActivityUsesTheLaterCopyOrUseAndReturnsAnOldCopy() async throws {
+        let harness = try SearchHarness.make(in: self)
+        let old = try await insertTextClip("old used now", number: 1, lastCopiedAt: 100, into: harness.controller)
+        let new = try await insertTextClip("new copy", number: 2, lastCopiedAt: 300, into: harness.controller)
+        let repository = ContentRepository(controller: harness.controller)
+        let refs = try await repository.summaries(for: [old.id, new.id])
+        let oldRef = try XCTUnwrap(refs.first { $0.itemID == old.id }?.history)
+        try await LocalUsageStore(controller: harness.controller).record(
+            UseReceipt(ref: oldRef, occurredAt: Date(timeIntervalSince1970: 500), outcome: .success),
+            now: Date(timeIntervalSince1970: 600)
+        )
+
+        let activity = try await repository.recentActivity(limit: 10)
+
+        XCTAssertEqual(activity.map(\.item.itemID), [old.id, new.id])
+        XCTAssertEqual(activity.map(\.date), [
+            Date(timeIntervalSince1970: 500), Date(timeIntervalSince1970: 300),
+        ])
+        try await harness.close()
+        let reopened = try PersistenceController(directory: harness.directory)
+        let afterReopen = try await ContentRepository(controller: reopened).recentActivity(limit: 10)
+        try await reopened.close()
+        XCTAssertEqual(afterReopen, activity)
+    }
+
+    func testRecentActivityLimitCountsOnlyCurrentHistoryAcrossUsageAndCopyBatches() async throws {
+        let harness = try SearchHarness.make(in: self)
+        let currentA = try await insertTextClip("current A", number: 1, lastCopiedAt: 100, into: harness.controller)
+        let currentB = try await insertTextClip("current B", number: 2, lastCopiedAt: 90, into: harness.controller)
+        // Newer memo-only rows cannot consume the copy-side limit.
+        for number in 3...6 {
+            var item = try await harness.insertItemWithOwnedMemo(text: "memo only \(number)").item
+            item.lastCopiedAt = Date(timeIntervalSince1970: 1_000 + Double(number))
+            item.historyDeletedAt = item.lastCopiedAt
+            try await harness.update(.item(item.id), to: .item(item))
+        }
+        // More than one usage fetch batch of stale rows cannot hide a valid older usage.
+        try await harness.controller.perform { context in
+            for number in 0..<130 {
+                let row = NSEntityDescription.insertNewObject(forEntityName: "UsageSummary", into: context)
+                row.setValue(UUID(), forKey: "id")
+                row.setValue(UUID(), forKey: "itemID")
+                row.setValue(ContentFacet.history.rawValue, forKey: "facet")
+                row.setValue(Date(timeIntervalSince1970: 2_000 - Double(number)), forKey: "lastUsedAt")
+                row.setValue(Int64(1), forKey: "useCount")
+            }
+            try context.save()
+        }
+        let repository = ContentRepository(controller: harness.controller)
+        let currentBSummaries = try await repository.summaries(for: [currentB.id])
+        let currentBRef = try XCTUnwrap(currentBSummaries.first?.history)
+        try await LocalUsageStore(controller: harness.controller).record(
+            UseReceipt(ref: currentBRef, occurredAt: Date(timeIntervalSince1970: 500), outcome: .success),
+            now: Date(timeIntervalSince1970: 2_100)
+        )
+
+        let activity = try await repository.recentActivity(limit: 2)
+
+        XCTAssertEqual(activity.map(\.item.itemID), [currentB.id, currentA.id])
+        XCTAssertEqual(activity.map(\.date), [
+            Date(timeIntervalSince1970: 500), Date(timeIntervalSince1970: 100),
+        ])
+    }
+
+    func testRecentActivityBreaksEqualActivityTimesByItemID() async throws {
+        let harness = try SearchHarness.make(in: self)
+        let lowerID = try await insertTextClip("lower ID", number: 1, lastCopiedAt: 200, into: harness.controller)
+        let higherID = try await insertTextClip("higher ID", number: 2, lastCopiedAt: 300, into: harness.controller)
+        let repository = ContentRepository(controller: harness.controller)
+        let summaries = try await repository.summaries(for: [lowerID.id, higherID.id])
+        let usedAt = Date(timeIntervalSince1970: 500)
+        let usage = LocalUsageStore(controller: harness.controller)
+        for summary in summaries {
+            try await usage.record(
+                UseReceipt(ref: try XCTUnwrap(summary.history), occurredAt: usedAt, outcome: .success),
+                now: Date(timeIntervalSince1970: 600)
+            )
+        }
+
+        let activity = try await repository.recentActivity(limit: 10)
+
+        XCTAssertEqual(activity.map(\.item.itemID), [lowerID.id, higherID.id])
     }
 
     func testSummariesForItemIDsFollowTheAskedOrderAndLeaveOutWhatCannotShow() async throws {

@@ -48,6 +48,18 @@ final class PasteQueueSessionTests: XCTestCase {
         }
     }
 
+    func testQueueWindowPlacementShrinksThePanelToACompactScreen() {
+        let visible = NSRect(x: 0, y: 0, width: 350, height: 520)
+        let safe = visible.insetBy(dx: QueueWindowPlacement.edgeInset, dy: QueueWindowPlacement.edgeInset)
+
+        let fitted = QueueWindowPlacement.fitted(
+            NSRect(x: -100, y: -100, width: PasteQueuePanelController.regularWidth, height: 600),
+            to: visible
+        )
+
+        XCTAssertEqual(fitted, safe)
+    }
+
     func testInvisibleQueueRejectsEnqueueAndDoesNotBecomeActive() {
         let queue = PasteQueueSession(storeIdentity: identity)
         let observation = queue.startCollecting()
@@ -669,6 +681,8 @@ final class PasteQueueSessionTests: XCTestCase {
         let content = try XCTUnwrap(window.contentView)
 
         content.layoutSubtreeIfNeeded()
+        XCTAssertEqual(window.frame.width, PasteQueuePanelController.regularWidth, accuracy: 0.5)
+        XCTAssertEqual(window.maxSize.width, PasteQueuePanelController.maximumWidth, accuracy: 0.5)
         let scroll = try XCTUnwrap(allViews(in: content).compactMap { $0 as? NSScrollView }.first {
             $0.accessibilityIdentifier() == "PasteQueueEntries"
         })
@@ -707,6 +721,91 @@ final class PasteQueueSessionTests: XCTestCase {
         })
         XCTAssertEqual(count.accessibilityLabel(), "12 items in queue")
         XCTAssertGreaterThanOrEqual(more.menu?.items.count ?? 0, 5)
+    }
+
+    func testQueuePanelKeepsItsCompactWidthWhenLongContentRefreshesAndTheWindowReopens() async throws {
+        let fixture = try PasteFixture(self)
+        let queue = PasteQueueSession(storeIdentity: identity, isWindowVisible: { true })
+        _ = queue.startCollecting()
+        let longTitle =
+            "发布前核对沙箱网络默认值、签名结果、数据迁移和回滚路径，确认每一项都已通过"
+        queue.enqueue(queueEntry(
+            byte: 1,
+            title: longTitle
+        ))
+        let panel = PasteQueuePanelController(
+            coordinator: PasteQueueCoordinator(queue: queue, paste: fixture.service(system: .unavailable))
+        )
+        addTeardownBlock { panel.close() }
+        let window = try XCTUnwrap(panel.window)
+
+        panel.show()
+        let content = try XCTUnwrap(window.contentView)
+        content.layoutSubtreeIfNeeded()
+        window.displayIfNeeded()
+        XCTAssertEqual(window.frame.width, PasteQueuePanelController.regularWidth, accuracy: 0.5)
+        XCTAssertLessThanOrEqual(content.bounds.width, PasteQueuePanelController.maximumWidth)
+        let row = try queueButton(labelPrefix: longTitle, in: panel)
+        let title = try XCTUnwrap(allViews(in: row).compactMap { $0 as? NSTextField }.first {
+            $0.stringValue == longTitle
+        })
+        XCTAssertEqual(title.maximumNumberOfLines, 1)
+        XCTAssertEqual(title.lineBreakMode, .byTruncatingTail)
+        XCTAssertGreaterThan(title.bounds.width, 0)
+        XCTAssertGreaterThan(
+            title.intrinsicContentSize.width, title.bounds.width,
+            "The natural long title must actually take the single-line tail-truncation path."
+        )
+        XCTAssertTrue(row.bounds.contains(title.convert(title.bounds, to: row)))
+        let kindIcon = try XCTUnwrap(row.subviews.compactMap { $0 as? NSImageView }.first)
+        XCTAssertGreaterThan(kindIcon.bounds.width, 0)
+        XCTAssertTrue(
+            content.bounds.contains(kindIcon.convert(kindIcon.bounds, to: content)),
+            "The trailing type icon must remain inside the compact content bounds."
+        )
+        let end = try XCTUnwrap(allViews(in: content).first {
+            $0.accessibilityIdentifier() == "PasteQueueEnd"
+        })
+        XCTAssertGreaterThan(end.bounds.width, 0)
+        XCTAssertTrue(
+            content.bounds.contains(end.convert(end.bounds, to: content)),
+            "The footer End action must remain inside the compact content bounds."
+        )
+        try await attachPanelSnapshot(panel, named: "Queue-Compact-Long-Text")
+
+        queue.enqueue(queueEntry(
+            byte: 2,
+            title: String(repeating: "Another long item that must truncate inside the row ", count: 12)
+        ))
+        try await SearchTestSupport.waitUntil {
+            guard let content = window.contentView else { return false }
+            content.layoutSubtreeIfNeeded()
+            return self.allViews(in: content).filter {
+                $0.accessibilityIdentifier().hasPrefix("PasteQueueEntry-")
+            }.count == 2
+        }
+        XCTAssertEqual(window.frame.width, PasteQueuePanelController.regularWidth, accuracy: 0.5)
+
+        window.orderOut(nil)
+        XCTAssertTrue(queue.entries.isEmpty, "A real close ends this queue before it can be reopened.")
+
+        let nextQueue = PasteQueueSession(storeIdentity: identity, isWindowVisible: { true })
+        _ = nextQueue.startCollecting()
+        nextQueue.enqueue(queueEntry(byte: 3, title: String(repeating: "Restored long content ", count: 20)))
+        let restored = PasteQueuePanelController(
+            coordinator: PasteQueueCoordinator(queue: nextQueue, paste: fixture.service(system: .unavailable))
+        )
+        addTeardownBlock { restored.close() }
+        restored.window?.setFrame(
+            NSRect(x: 0, y: 0, width: 1_200, height: 300),
+            display: false
+        )
+        restored.show()
+        XCTAssertEqual(
+            try XCTUnwrap(restored.window).frame.width,
+            PasteQueuePanelController.regularWidth,
+            accuracy: 0.5
+        )
     }
 
     func testQueuePanelMarksOnlyTheDefaultVisibleItemForFIFOAndLIFO() throws {

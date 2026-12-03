@@ -5143,7 +5143,7 @@ final class AppLaunchTests: XCTestCase {
         let harness = try SearchHarness.make(in: self)
         let board = NSPasteboard.withUniqueName()
         addTeardownBlock { board.releaseGlobally() }
-        try await insertClips(Self.wingTitles, into: harness)
+        try await insertClips(Self.wingTitles, recentTimeline: true, into: harness)
         // clip 3, the fourth newest, is used twice. On `wingScreen` a wing of one card rests at the left end, and
         // beside it the band shows the three newest whole with large cards and the four newest with small ones.
         try await recordUses(of: "clip 3", times: 2, in: harness)
@@ -5266,7 +5266,7 @@ final class AppLaunchTests: XCTestCase {
         let harness = try SearchHarness.make(in: self)
         let board = NSPasteboard.withUniqueName()
         addTeardownBlock { board.releaseGlobally() }
-        try await insertClips(["clip 1", "clip 0"], into: harness)
+        try await insertClips(["clip 1", "clip 0"], recentTimeline: true, into: harness)
         try await recordUses(of: "clip 0", times: 3, in: harness)
         try await recordUses(of: "clip 1", times: 2, in: harness)
         // A visible area 112 pt wide leaves a band 16 pt wide, which shows no card whole: the first screen holds none.
@@ -5292,7 +5292,7 @@ final class AppLaunchTests: XCTestCase {
             let harness = try SearchHarness.make(in: self)
             let board = NSPasteboard.withUniqueName()
             addTeardownBlock { board.releaseGlobally() }
-            try await insertClips(Self.wingTitles, into: harness)
+            try await insertClips(Self.wingTitles, recentTimeline: true, into: harness)
             for (title, times) in uses { try await recordUses(of: title, times: times, in: harness) }
             try await harness.consumer.synchronize()
             let controller = try makePanel(over: harness, pasteboard: board,
@@ -5328,7 +5328,7 @@ final class AppLaunchTests: XCTestCase {
         let harness = try SearchHarness.make(in: self)
         let board = NSPasteboard.withUniqueName()
         addTeardownBlock { board.releaseGlobally() }
-        let items = try await insertClips(Self.wingTitles, into: harness)
+        let items = try await insertClips(Self.wingTitles, recentTimeline: true, into: harness)
         for (title, times) in Self.wingUses { try await recordUses(of: title, times: times, in: harness) }
         let controller = try makePanel(over: harness, pasteboard: board, visibleFrame: Self.wingScreen,
                                        usage: LocalUsageStore(controller: harness.controller),
@@ -7002,17 +7002,23 @@ final class AppLaunchTests: XCTestCase {
         try await ContentStoreFixtures.insert(item, capture, into: harness.controller)
     }
 
-    /// Stores one text clip per title, each copied a second after the one before, so the last is the newest. A clip's
-    /// text is its title unless `bodies` gives it another.
+    /// Stores one text clip per title, each copied after the one before, so the last is the newest. A clip's text is
+    /// its title unless `bodies` gives it another. Frequent-wing fixtures use recent, widely spaced copies so a use
+    /// can follow its own copy without replacing the copy order that those layout tests hold constant.
     @discardableResult
     private func insertClips(_ titles: [String], bodies: [String: String] = [:],
+                             recentTimeline: Bool = false,
                              into harness: SearchHarness) async throws -> [ItemValue] {
         var items: [ItemValue] = []
+        let recentBase = Date().addingTimeInterval(-3_600)
         for (offset, title) in titles.enumerated() {
             let capture = try ContentStoreFixtures.capture([[("public.utf8-plain-text",
                                                               Data((bodies[title] ?? title).utf8))]])
+            let copiedAt = recentTimeline
+                ? recentBase.addingTimeInterval(Double(offset) * 60)
+                : Date(timeIntervalSince1970: 1_000 + Double(offset))
             let item = ItemValue(title: title, captureID: capture.id, historyEligible: true,
-                                 lastCopiedAt: Date(timeIntervalSince1970: 1_000 + Double(offset)), copyCount: 1)
+                                 lastCopiedAt: copiedAt, copyCount: 1)
             try await ContentStoreFixtures.insert(item, capture, into: harness.controller)
             items.append(item)
         }
@@ -7154,7 +7160,7 @@ final class AppLaunchTests: XCTestCase {
     private static let wingScreen = NSRect(x: 0, y: 0, width: 1440, height: 900)
 
     /// A shown panel over a real temporary store holding one text clip per title, the last the newest, in which the
-    /// clips `uses` names were each used that many times, the last a minute ago. It opens as the shortcut opens it, on
+    /// clips `uses` names were each used that many times just after their copy. It opens as the shortcut opens it, on
     /// `wingScreen`, and reads the uses from the store, unless Settings turned the frequent clips off. It returns once
     /// the recent clips are listed; a frequent wing is listed with them, never after them.
     private func showPanelWithFrequentClips(_ titles: [String], uses: [String: Int], showsFrequent: Bool = true)
@@ -7162,7 +7168,7 @@ final class AppLaunchTests: XCTestCase {
         let harness = try SearchHarness.make(in: self)
         let board = NSPasteboard.withUniqueName()
         addTeardownBlock { board.releaseGlobally() }
-        try await insertClips(titles, into: harness)
+        try await insertClips(titles, recentTimeline: true, into: harness)
         for (title, times) in uses { try await recordUses(of: title, times: times, in: harness) }
         try await harness.consumer.synchronize()
         let controller = try makePanel(over: harness, pasteboard: board, visibleFrame: Self.wingScreen,
@@ -7176,13 +7182,14 @@ final class AppLaunchTests: XCTestCase {
         return (controller, harness, board)
     }
 
-    /// Records `times` successful uses of the clip with this title in the harness's store, a second apart, the last a
-    /// minute ago, as copies and pastes record them.
+    /// Records `times` successful uses just after this fixture's copy. Its recent-activity order therefore remains the
+    /// copy order, while the use count still drives the separate frequent wing.
     private func recordUses(of title: String, times: Int, in harness: SearchHarness) async throws {
         let listed = try await ContentRepository(controller: harness.controller).recent(limit: 1000)
-        let ref = try XCTUnwrap(listed.first { $0.title == title }?.history, "\(title) is not listed")
+        let summary = try XCTUnwrap(listed.first { $0.title == title }, "\(title) is not listed")
+        let ref = try XCTUnwrap(summary.history, "\(title) has no history")
         let usage = LocalUsageStore(controller: harness.controller)
-        let last = Date(timeIntervalSinceNow: -60)
+        let last = summary.lastCopiedAt + 10
         for secondsBefore in (0..<times).reversed() {
             try await usage.record(UseReceipt(ref: ref, occurredAt: last - TimeInterval(secondsBefore),
                                               outcome: .success))

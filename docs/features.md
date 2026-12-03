@@ -12,10 +12,11 @@ continue. Each card's header is washed in its accent, the colour of its
 collection or of the app it came from, and a soft light in the same colour lies
 behind the selected card. The panel steps through them with
 the arrow keys or a trackpad swipe, one clip per detent with a haptic tick on a
-Force Touch trackpad. Clips
-copied or pasted from Keeptide more than once, and used in the last 90 days,
-appear to the left of the newest one, apart from the recent clips; Settings can
-turn this off. The panel switches between all content, snippets and each
+Force Touch trackpad. The recent cards use the later of a clip's last capture
+and its last copy or paste from Keeptide. Using an older clip brings it back
+to the front. Clips used from Keeptide more than once in total and at least
+once in the last 90 days also qualify for the frequent section on the left.
+Settings can turn that section off. The panel switches between all content, snippets and each
 collection with the All | Snippets switch and the collection chips at its top
 left, or with ⌘[ and ⌘]. It searches all content in the All list, and within the
 chosen list otherwise, with a local full-text index, from a search that folds
@@ -58,8 +59,9 @@ the card’s hover button or action menu also opens the queue.
 
 While the floating queue is open, each new ⌘C in the source app adds an item.
 Drag the window by its header to keep it next to your work. It stays open
-independently of Quick Access and fits within the available screen area when moved
-or when the queue grows. Pause collection to copy without adding items.
+independently of Quick Access and fits within the available screen area.
+Long entries show a shortened preview in the compact window and paste in full.
+Pause collection to copy without adding items.
 
 Choose first-added-first or last-added-first to set the order. The highlighted
 row is next. Click any row to paste it immediately. Each paste removes that

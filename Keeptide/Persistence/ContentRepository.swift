@@ -11,6 +11,11 @@ struct CollectionMembershipSnapshot: Sendable {
     let fingerprint: Data
 }
 
+struct RecentActivitySummary: Equatable, Sendable {
+    let item: ItemSummary
+    let date: Date
+}
+
 struct ContentRepository: Sendable {
     let controller: PersistenceController
 
@@ -36,6 +41,61 @@ struct ContentRepository: Sendable {
         return try await controller.perform { context in
             context.reset()
             return try StoredRecords.summaries(limit: limit, in: context)
+        }
+    }
+
+    /// Current history ordered by the later of its last capture and its last successful local copy or paste. Both
+    /// stores are read in one context snapshot. Memo-only items and stale usage rows do not consume the limit.
+    func recentActivity(limit: Int) async throws -> [RecentActivitySummary] {
+        guard (0...1000).contains(limit) else { throw StoreError.invalidTransaction }
+        guard limit > 0 else { return [] }
+        return try await controller.perform { context in
+            context.reset()
+            let copied = try StoredRecords.historySummaries(limit: limit, in: context)
+            let copiedCutoff = copied.count == limit ? copied.last?.lastCopiedAt : nil
+            var validItemsByID = Dictionary(uniqueKeysWithValues: copied.map { ($0.itemID, $0) })
+            let request = NSFetchRequest<NSDictionary>(entityName: "UsageSummary")
+            request.resultType = .dictionaryResultType
+            request.propertiesToFetch = ["itemID", "lastUsedAt"]
+            request.predicate = copiedCutoff.map {
+                NSPredicate(format: "facet == %@ AND lastUsedAt >= %@",
+                            ContentFacet.history.rawValue, $0 as NSDate)
+            } ?? NSPredicate(format: "facet == %@", ContentFacet.history.rawValue)
+            request.sortDescriptors = [
+                NSSortDescriptor(key: "lastUsedAt", ascending: false),
+                NSSortDescriptor(key: "itemID", ascending: true)
+            ]
+            request.fetchLimit = 128
+            var usesByID: [ItemID: Date] = [:]
+            while usesByID.count < limit {
+                let rows = try context.fetch(request)
+                var pageUses: [(itemID: ItemID, usedAt: Date)] = []
+                for row in rows {
+                    guard let rawID = row["itemID"] as? UUID,
+                          let usedAt = row["lastUsedAt"] as? Date,
+                          usedAt.timeIntervalSinceReferenceDate.isFinite else { continue }
+                    pageUses.append((ItemID(rawValue: rawID), usedAt))
+                }
+                let unknownIDs = pageUses.map(\.itemID).filter { validItemsByID[$0] == nil }
+                for item in try StoredRecords.summaries(itemIDs: unknownIDs, in: context) where item.history != nil {
+                    validItemsByID[item.itemID] = item
+                }
+                for (itemID, usedAt) in pageUses {
+                    guard validItemsByID[itemID] != nil else { continue }
+                    usesByID[itemID] = max(usesByID[itemID] ?? .distantPast, usedAt)
+                }
+                guard rows.count == request.fetchLimit else { break }
+                request.fetchOffset += rows.count
+            }
+
+            var ranked = validItemsByID.values.map { item in
+                RecentActivitySummary(item: item, date: max(item.lastCopiedAt, usesByID[item.itemID] ?? item.lastCopiedAt))
+            }
+            ranked.sort {
+                if $0.date != $1.date { return $0.date > $1.date }
+                return $0.item.itemID.rawValue.uuidString < $1.item.itemID.rawValue.uuidString
+            }
+            return Array(ranked.prefix(limit))
         }
     }
 

@@ -434,7 +434,11 @@ extension CaptureSession {
             collectionChanges: collectionService,
             lifecycle: maintenance,
             derivedText: derivedText,
-            linkPreviews: linkPreviews
+            linkPreviews: linkPreviews,
+            synchronizeSearch: { [weak self] in
+                guard let self else { return }
+                try await self.synchronizeSearch()
+            }
         )
     }
 }

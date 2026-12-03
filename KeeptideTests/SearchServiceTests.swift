@@ -186,8 +186,8 @@ final class SearchServiceTests: XCTestCase {
                                                 lastCopiedAt: Date(timeIntervalSince1970: 2_000))
         let newest = SearchTestSupport.document(facet: .memo, title: "newest", memoID: UUID(),
                                                 lastCopiedAt: Date(timeIntervalSince1970: 3_000))
-        // The last use stands in for the copy time outright: neither a use count nor a use that
-        // predates the copy ranks a document higher.
+        // The last use stands in for the copy time outright: neither a use count nor a use that predates the copy
+        // ranks a document higher.
         let usage = [
             UsageSummary(itemID: oldest.ref.itemID, facet: .memo,
                          lastUsedAt: Date(timeIntervalSince1970: 5_000), useCount: 1),
@@ -205,6 +205,47 @@ final class SearchServiceTests: XCTestCase {
         XCTAssertEqual(byUse.results.map(\.lastUsedAt), [
             Date(timeIntervalSince1970: 5_000), nil, Date(timeIntervalSince1970: 1_500),
         ])
+    }
+
+    func testBrowseLastActivityUsesTheLaterCopyOrUseWithoutChangingLastUsed() async throws {
+        let usedLater = SearchTestSupport.document(title: "used later",
+                                                   lastCopiedAt: Date(timeIntervalSince1970: 100))
+        let copiedLater = SearchTestSupport.document(title: "copied later",
+                                                     lastCopiedAt: Date(timeIntervalSince1970: 200))
+        let usage = [
+            UsageSummary(itemID: usedLater.ref.itemID, facet: .history,
+                         lastUsedAt: Date(timeIntervalSince1970: 150), useCount: 1),
+            UsageSummary(itemID: copiedLater.ref.itemID, facet: .history,
+                         lastUsedAt: Date(timeIntervalSince1970: 50), useCount: 1),
+        ]
+        let service = try makeService([usedLater, copiedLater], usage: usage)
+
+        let activity = try await lastPage(service, request("", order: .lastActivity))
+        let use = try await lastPage(service, request("", order: .lastUsed))
+
+        XCTAssertEqual(activity.results.map(\.ref), [copiedLater.ref, usedLater.ref])
+        XCTAssertEqual(use.results.map(\.ref), [usedLater.ref, copiedLater.ref])
+    }
+
+    func testBrowseLastActivityBreaksEqualActivityTimesByItemID() async throws {
+        let lowerID = ItemID(rawValue: try XCTUnwrap(UUID(uuidString: "00000000-0000-0000-0000-000000000001")))
+        let higherID = ItemID(rawValue: try XCTUnwrap(UUID(uuidString: "00000000-0000-0000-0000-000000000002")))
+        let lower = SearchTestSupport.document(
+            itemID: lowerID, title: "lower ID", lastCopiedAt: Date(timeIntervalSince1970: 200)
+        )
+        let higher = SearchTestSupport.document(
+            itemID: higherID, title: "higher ID", lastCopiedAt: Date(timeIntervalSince1970: 300)
+        )
+        let usedAt = Date(timeIntervalSince1970: 500)
+        let usage = [
+            UsageSummary(itemID: lowerID, facet: .history, lastUsedAt: usedAt, useCount: 1),
+            UsageSummary(itemID: higherID, facet: .history, lastUsedAt: usedAt, useCount: 1),
+        ]
+        let service = try makeService([higher, lower], usage: usage)
+
+        let activity = try await lastPage(service, request("", order: .lastActivity))
+
+        XCTAssertEqual(activity.results.map(\.ref), [lower.ref, higher.ref])
     }
 
     func testCountsGiveEachListItsRowsInOnePass() async throws {
