@@ -82,6 +82,7 @@ final class AppEnvironment {
         queueCopyShortcut?.onInvoke = { [weak self] in
             defer { copySource = nil }
             guard let self, let source = copySource, queueCopySource == source else { return }
+            showPasteQueue()
             switch source {
             case .card(let target):
                 guard let panel else { return }

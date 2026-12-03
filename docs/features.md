@@ -47,11 +47,11 @@ the template directly from Quick Access to fill it for the target app, or use
 **Fill and Copy…** in the library. A template added to the paste queue asks for
 its values when you use that row.
 
-Press ⇧⌘C in the source app to copy its selection directly into the queue, even
-when the queue window is closed. This shortcut uses the same send-keys
-permission as direct paste and can be changed in Settings. In Quick Access
-the same shortcut adds the selected card. Its hover button and action menu
-also offer **Add to Paste Queue**.
+Press ⇧⌘C to open the floating queue and add the current selection. The source
+app keeps keyboard focus. This shortcut uses the same send-keys permission as
+direct paste and can be changed in Settings. In Quick Access the shortcut opens
+the queue and adds the selected card. Its hover button and action menu also
+offer **Add to Paste Queue**.
 
 Open **Paste Queue** from the menu bar to start collecting ordinary copies.
 Each new ⌘C in the source app adds an item. Drag the floating window by its

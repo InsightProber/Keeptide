@@ -28,7 +28,13 @@ final class CaptureSessionTests: XCTestCase {
         let selected = try XCTUnwrap(panel.state.copyTarget)
         shortcut.onCopyKeyDown?()
         shortcut.onInvoke?()
+        let queueWindow = try XCTUnwrap(NSApp.windows.first {
+            $0.identifier?.rawValue == "KeeptidePasteQueuePanel" && $0.isVisible
+        }, "Using the queue shortcut must show its independent window synchronously.")
+        addTeardownBlock { queueWindow.close() }
         try await SearchTestSupport.waitUntil { queue.entries.first?.ref == selected.ref }
+        XCTAssertFalse(queueWindow.isKeyWindow)
+        XCTAssertTrue(queue.isCollecting)
         XCTAssertEqual(externalCopies, 0)
 
         shortcut.onCopyKeyDown?()
@@ -107,6 +113,79 @@ final class CaptureSessionTests: XCTestCase {
         XCTAssertEqual(queue.entries.map(\.source), [.manual])
         XCTAssertEqual(session.recent.first?.history, queue.entries.first?.ref)
         await session.shutdown()
+    }
+
+    func testCopySelectionShortcutShowsTheIndependentQueueWithoutChangingItsPositionOrCollectionChoice() async throws {
+        let configuration = try makeIsolatedSession()
+        let board = NSPasteboard(name: .init(configuration.pasteboardName))
+        board.clearContents()
+        board.setString("previous clipboard", forType: .string)
+        var selectedText = "first selection"
+        var system = DirectPasteSystem.unavailable
+        system.frontmostTarget = { .testHost }
+        system.canPostEvents = { true }
+        system.copySelection = { _ in
+            board.clearContents()
+            return board.setString(selectedText, forType: .string)
+        }
+        let session = CaptureSession(
+            directPaste: system,
+            sourceApplication: { PasteTarget.testHost.bundleIdentifier }
+        )
+        await session.initialize(testSessionID: configuration.id)
+        addTeardownBlock { await session.shutdown() }
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: configuration.preferencesSuite))
+        let shortcut = GlobalShortcutCoordinator(
+            preferences: GlobalShortcutPreferences(defaults: defaults),
+            shouldInstallHandler: false
+        )
+        let environment = AppEnvironment(captureSession: session, queueCopyShortcut: shortcut)
+        let queue = try XCTUnwrap(session.pasteQueue)
+        XCTAssertFalse(NSApp.windows.contains {
+            $0.identifier?.rawValue == "KeeptidePasteQueuePanel" && $0.isVisible
+        })
+
+        let originalKeyWindow = NSApp.keyWindow
+        let wasActive = NSApp.isActive
+        shortcut.onCopyKeyDown?()
+        shortcut.onInvoke?()
+        let queueWindow = try XCTUnwrap(NSApp.windows.first {
+            $0.identifier?.rawValue == "KeeptidePasteQueuePanel" && $0.isVisible
+        }, "Using the queue shortcut must show its independent window synchronously.")
+        addTeardownBlock { queueWindow.close() }
+        XCTAssertTrue(queue.isCollecting)
+        XCTAssertFalse(queueWindow.isKeyWindow)
+        XCTAssertTrue(NSApp.keyWindow === originalKeyWindow)
+        XCTAssertEqual(NSApp.isActive, wasActive)
+
+        try await SearchTestSupport.waitUntil {
+            queue.entries.map(\.displayTitle) == ["first selection"]
+        }
+        board.clearContents()
+        board.setString("ordinary copy while window open", forType: .string)
+        try await SearchTestSupport.waitUntil {
+            queue.entries.map(\.displayTitle) == ["first selection", "ordinary copy while window open"]
+        }
+
+        let movedOrigin = NSPoint(x: 155, y: 205)
+        queueWindow.setFrameOrigin(movedOrigin)
+        let movedLeft = queueWindow.frame.minX
+        let movedTop = queueWindow.frame.maxY
+        queue.pauseCollecting()
+        selectedText = "second selection"
+        shortcut.onCopyKeyDown?()
+        shortcut.onInvoke?()
+
+        try await SearchTestSupport.waitUntil {
+            queue.entries.map(\.displayTitle) == [
+                "first selection", "ordinary copy while window open", "second selection",
+            ]
+                && queueWindow.isVisible
+        }
+        XCTAssertEqual(queueWindow.frame.minX, movedLeft, accuracy: 1)
+        XCTAssertEqual(queueWindow.frame.maxY, movedTop, accuracy: 1)
+        XCTAssertFalse(queueWindow.isKeyWindow)
+        XCTAssertFalse(queue.isCollecting)
     }
 
     func testInitializedTestSessionBuildsSearchIndex() async throws {

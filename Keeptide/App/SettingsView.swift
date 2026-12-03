@@ -156,8 +156,8 @@ struct SettingsView: View {
                 } header: {
                     Text(WorkflowText.value("Paste Queue", "粘贴队列"))
                 } footer: {
-                    Text(WorkflowText.value("Copy the current selection into the queue from another app, even with the queue closed.",
-                                            "在其他 App 中将当前选区复制到队列，队列窗口关闭时也可使用。"))
+                    Text(WorkflowText.value("Copy the current selection into the queue from another app and show the queue window.",
+                                            "在其他 App 中将当前选区复制到队列，并显示队列浮窗。"))
                 }
             }
         }
