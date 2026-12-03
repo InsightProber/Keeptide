@@ -17,7 +17,23 @@ enum CaptureMonitorState: Equatable {
 @MainActor @Observable
 final class PasteboardMonitor {
     private(set) var state: CaptureMonitorState = .watching
-    private struct CopyObservation { let count: Int; let source: String?; let collectionGeneration: UInt64? }
+    private struct CopyObservation {
+        let count: Int
+        let source: String?
+        let collectionGeneration: UInt64?
+        let requestID: UUID?
+    }
+    private struct RequestedCopy {
+        let id = UUID()
+        let source: String
+        let expectedCount: Int
+        let deadline: ContinuousClock.Instant
+        let isCurrent: () -> Bool
+        let completion: (CaptureResult?) -> Void
+        var observed = false
+    }
+    @ObservationIgnored private var requestedCopy: RequestedCopy?
+    @ObservationIgnored private var samplingRequest: Task<Void, Never>?
     @ObservationIgnored private let reader: any SnapshotReading
     @ObservationIgnored private let service: CaptureService
     @ObservationIgnored private let preferences: CapturePreferences
@@ -54,7 +70,7 @@ final class PasteboardMonitor {
         preferences.onChange = { [weak self] in self?.preferencesChanged() }
     }
 
-    isolated deinit { pollingTask?.cancel(); captureTask?.cancel(); permit?.revoke() }
+    isolated deinit { samplingRequest?.cancel(); pollingTask?.cancel(); captureTask?.cancel(); permit?.revoke() }
 
     /// Watches the clipboard, sampling it four times a second.
     func start() {
@@ -72,6 +88,7 @@ final class PasteboardMonitor {
     /// Stops watching, and lets go of the copy being read: nothing of it is kept.
     func stop() {
         stopping = true
+        finishRequest(requestedCopy?.id, result: nil)
         pollingTask?.cancel(); pollingTask = nil
         permit?.revoke(); captureTask?.cancel()
         state = .stopped
@@ -97,10 +114,58 @@ final class PasteboardMonitor {
         await captureTask?.value
     }
 
+    /// Only a new ownership change from this window, immediately following the posted Copy, can qualify. Its
+    /// payload goes through the same reader, privacy filtering and store transaction as an ordinary copy.
+    func requestQueueCopy(source: String, isCurrent: @escaping () -> Bool, send: () -> Bool,
+                          completion: @escaping (CaptureResult?) -> Void) -> Bool {
+        guard !stopping, requestedCopy == nil, sourceApp() == source, sourceIsAllowed(source), isCurrent() else {
+            return false
+        }
+        if case .failed = state { return false }
+        let request = RequestedCopy(source: source, expectedCount: reader.changeCount &+ 1,
+                                    deadline: .now.advanced(by: .milliseconds(650)),
+                                    isCurrent: isCurrent, completion: completion)
+        requestedCopy = request
+        guard send() else { requestedCopy = nil; return false }
+        samplingRequest = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self, let current = self.requestedCopy, current.id == request.id, !current.observed else { return }
+                if .now >= current.deadline || !current.isCurrent() {
+                    self.finishRequest(current.id, result: nil)
+                    return
+                }
+                self.sampleAndStart()
+                do { try await Task.sleep(for: .milliseconds(20)) } catch { return }
+            }
+        }
+        return true
+    }
+
+    @discardableResult
+    private func finishRequest(_ id: UUID?, result: CaptureResult?) -> Bool {
+        guard let id, let request = requestedCopy, request.id == id else { return false }
+        requestedCopy = nil
+        samplingRequest?.cancel()
+        samplingRequest = nil
+        request.completion(result != nil && request.isCurrent() ? result : nil)
+        return true
+    }
+
     private func observe(count: Int, source: String?) {
         guard count != observedCount else { return }
         observedCount = count
-        pending = CopyObservation(count: count, source: source, collectionGeneration: readCollectionGeneration())
+        var requestID: UUID?
+        if let request = requestedCopy {
+            if source == request.source, count == request.expectedCount, .now < request.deadline,
+               !request.observed, request.isCurrent() {
+                requestedCopy?.observed = true
+                requestID = request.id
+            } else if count != request.expectedCount &- 1 || request.observed {
+                finishRequest(request.id, result: nil)
+            }
+        }
+        pending = CopyObservation(count: count, source: source, collectionGeneration: readCollectionGeneration(),
+                                  requestID: requestID)
         if let active, active.count != count { permit?.revoke(); captureTask?.cancel() }
     }
 
@@ -119,10 +184,16 @@ final class PasteboardMonitor {
         // Keeptide's own copy, from the library or quick access, is not a new copy.
         if let token = ownWrite {
             ownWrite = nil
-            if token.changeCount == observation.count, matchesOwnWrite(token) { return }
+            if token.changeCount == observation.count, matchesOwnWrite(token) {
+                finishRequest(observation.requestID, result: nil)
+                return
+            }
         }
         // A copy from an ignored app, or from an unknown one while apps are ignored, is never read.
-        guard sourceIsAllowed(observation.source) else { return }
+        guard sourceIsAllowed(observation.source) else {
+            finishRequest(observation.requestID, result: nil)
+            return
+        }
         let admission = CapturePermit()
         permit = admission; active = observation
         captureTask = Task { [weak self] in
@@ -155,8 +226,11 @@ final class PasteboardMonitor {
             })
             if !stopping, state != .watching { state = .watching }
             await onCapture?(result)
-            await onCapturedObservation?(result, observation.collectionGeneration)
+            if !finishRequest(observation.requestID, result: result) {
+                await onCapturedObservation?(result, observation.collectionGeneration)
+            }
         } catch {
+            if (error as? StoreError) != .maintenanceInProgress { finishRequest(observation.requestID, result: nil) }
             // A stop and a replacement own the final state, including when a provider reports a late error after its
             // permission was revoked.
             guard admission.isValid, !Task.isCancelled, !stopping else { return }

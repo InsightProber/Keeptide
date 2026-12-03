@@ -136,6 +136,30 @@ struct SettingsView: View {
             } footer: {
                 Text("The shortcut follows the V key in your current keyboard input source. If a choice is unavailable, use the menu bar or choose another preset.")
             }
+            if let shortcut = model.queueCopyShortcut {
+                Section {
+                    Picker(WorkflowText.value("Copy Selection to Queue", "复制选区到队列"),
+                           selection: Binding(get: { shortcut.selection }, set: { _ = shortcut.apply($0) })) {
+                        ForEach(QuickAccessShortcut.allCases, id: \.self) { choice in
+                            Text(choice == .disabled ? WorkflowText.value("Off", "关闭") : choice.copyToQueueDisplayName)
+                                .tag(choice)
+                        }
+                    }
+                    .accessibilityIdentifier("QueueCopyShortcutPicker")
+                    switch shortcut.status {
+                    case .unavailable(let choice), .failed(let choice, _):
+                        Text(WorkflowText.value("\(choice.copyToQueueDisplayName) is unavailable. Choose another shortcut.",
+                                                "\(choice.copyToQueueDisplayName) 不可用，请选择其他快捷键。"))
+                            .foregroundStyle(.red)
+                    case .disabled, .registered: EmptyView()
+                    }
+                } header: {
+                    Text(WorkflowText.value("Paste Queue", "粘贴队列"))
+                } footer: {
+                    Text(WorkflowText.value("Copy the current selection into the queue from another app, even with the queue closed.",
+                                            "在其他 App 中将当前选区复制到队列，队列窗口关闭时也可使用。"))
+                }
+            }
         }
         .formStyle(.grouped)
     }

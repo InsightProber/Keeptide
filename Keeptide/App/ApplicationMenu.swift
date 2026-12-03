@@ -67,7 +67,7 @@ enum ApplicationMenuBuilder {
         find.tag = Int(NSFindPanelAction.showFindPanel.rawValue)
         editMenu.addItem(find)
         editMenu.addItem(item(title: "Search Library…", action: #selector(LibraryWindowController.searchLibrary(_:)), keyEquivalent: "f", modifierMask: [.command, .shift]))
-        editMenu.addItem(item(title: "Copy Entire Item", action: #selector(LibraryWindowController.copyEntireItem(_:)), keyEquivalent: "c", modifierMask: [.command, .shift]))
+        editMenu.addItem(item(title: "Copy Entire Item", action: #selector(LibraryWindowController.copyEntireItem(_:))))
         mainMenu.addItem(menuItem(title: "Edit", submenu: editMenu))
 
         // The library's own sidebar and list commands; validation names Show or Hide Sidebar.

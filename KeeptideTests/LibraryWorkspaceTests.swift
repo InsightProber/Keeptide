@@ -1042,6 +1042,45 @@ final class LibraryWorkspaceTests: XCTestCase {
         XCTAssertNil(workspace.message)
     }
 
+    func testRenamingTheVisibleSelectionKeepsItsSearchFilterAndList() async throws {
+        let harness = try SearchHarness.make(in: self)
+        let prompts = try await CollectionService(controller: harness.controller)
+            .create(CollectionDraft(name: "Prompts", color: "blue"))
+        let library = LibraryService(controller: harness.controller)
+        let visible = try await library.create(MemoDraft(
+            title: "Weekly opening", body: "visible search result", collectionIDs: [prompts.value.id]
+        ))
+        _ = try await library.create(MemoDraft(
+            title: "Weekly ending", body: "excluded by the filter", kind: .promptTemplate,
+            collectionIDs: [prompts.value.id]
+        ))
+        try await harness.consumer.synchronize()
+        let workspace = try await makeWorkspace(harness)
+        await workspace.refreshCollections()
+        await workspace.setScope(.collection(prompts.value.id))
+        await workspace.setSearchScope(.thisView)
+        _ = await workspace.setFavorite([visible], isFavorite: true)
+        workspace.setFilter(LibraryFilter(favoritesOnly: true))
+        try await SearchTestSupport.waitUntil {
+            !workspace.isLoading && workspace.entries.map(\.ref) == [visible]
+        }
+        await workspace.setQuery("weekly")
+        XCTAssertEqual(workspace.entries.map(\.ref), [visible])
+        await workspace.select(visible.itemID)
+
+        await workspace.open(LibraryOpenRequest(
+            ref: visible, showsSnippet: true, focusTitle: true, generation: 1
+        ))
+
+        XCTAssertEqual(workspace.scope, .collection(prompts.value.id))
+        XCTAssertEqual(workspace.searchScope, .thisView)
+        XCTAssertEqual(workspace.query, "weekly")
+        XCTAssertEqual(workspace.filter, LibraryFilter(favoritesOnly: true))
+        XCTAssertEqual(workspace.entries.map(\.ref), [visible])
+        XCTAssertEqual(workspace.selectedEntryID, visible.itemID)
+        XCTAssertEqual(workspace.editor?.ref, visible)
+    }
+
     func testANewSnippetForACollectionThatWentGoesToUnfiledAndSaysSo() async throws {
         let harness = try SearchHarness.make(in: self)
         let service = CollectionService(controller: harness.controller)

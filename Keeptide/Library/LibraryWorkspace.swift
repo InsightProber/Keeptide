@@ -67,23 +67,28 @@ enum LibrarySidebar {
     }
 
     /// The help on the toolbar's scope menu. ⌘L also finds the menu's place in the toolbar by it.
-    static let chooseListHelp = "Choose a List"
+    static var chooseListHelp: String { WorkflowText.value("Choose a List", "选择列表") }
 
     /// The sidebar's sections as the scope menus list them: Recent Clips; All Snippets and Favorites; the
     /// collections and Unfiled, while there is a collection; Recently Deleted.
     static func sections(collections: [(id: CollectionID, name: String)]) -> [[ListEntry]] {
         var sections: [[ListEntry]] = [
-            [ListEntry(scope: .recentClips, title: "Recent Clips", symbolName: "clock")],
-            [ListEntry(scope: .allSnippets, title: "All Snippets", symbolName: "bookmark"),
-             ListEntry(scope: .favorites, title: "Favorites", symbolName: "star")],
+            [ListEntry(scope: .recentClips,
+                       title: WorkflowText.value("Recent Clips", "最近记录"), symbolName: "clock")],
+            [ListEntry(scope: .allSnippets,
+                       title: WorkflowText.value("All Snippets", "全部片段"), symbolName: "bookmark"),
+             ListEntry(scope: .favorites,
+                       title: WorkflowText.value("Favorites", "收藏"), symbolName: "star")],
         ]
         if !collections.isEmpty {
             sections.append(
                 collections.map { ListEntry(scope: .collection($0.id), title: $0.name, symbolName: "circle.fill") }
-                    + [ListEntry(scope: .uncategorized, title: "Unfiled", symbolName: "tray")]
+                    + [ListEntry(scope: .uncategorized,
+                                 title: WorkflowText.value("Unfiled", "未分类"), symbolName: "tray")]
             )
         }
-        sections.append([ListEntry(scope: .recentlyDeleted, title: "Recently Deleted", symbolName: "trash")])
+        sections.append([ListEntry(scope: .recentlyDeleted,
+                                   title: WorkflowText.value("Recently Deleted", "最近删除"), symbolName: "trash")])
         return sections
     }
 
@@ -698,6 +703,12 @@ final class LibraryWorkspace {
         if request.showsSnippet, ref.facet != .memo,
            let memo = try? await repository.currentRef(itemID: ref.itemID, facet: .memo) {
             ref = memo
+        }
+        // Rename is an editor action when its snippet is already the visible selection. Reopening it as a
+        // Show-in-Library request would clear the search and move to a collection merely to focus the title field.
+        if request.focusTitle, editor?.ref == ref, selectedEntryID == ref.itemID,
+           entries.contains(where: { $0.ref == ref }) {
+            return
         }
         var target = LibraryScope.recentClips
         if ref.facet == .memo {

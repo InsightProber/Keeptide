@@ -346,12 +346,19 @@ final class PasteQueueSessionTests: XCTestCase {
         add.performClick(nil)
 
         XCTAssertEqual(addRequests, 1)
-        XCTAssertTrue(allViews(in: content).compactMap { $0 as? NSTextField }.contains {
-            $0.stringValue.contains("choose a clip") && $0.stringValue.contains("Add to Paste Queue")
+        let status = try XCTUnwrap(allViews(in: content).compactMap { $0 as? NSTextField }.first {
+            $0.accessibilityIdentifier() == "PasteQueueStatus"
         })
+        XCTAssertEqual(
+            status.accessibilityValue(),
+            WorkflowText.value(
+                "Choose an item, then add it to the queue",
+                "选择内容后，使用“加入粘贴队列”"
+            )
+        )
     }
 
-    func testQueuePanelLaysOutLongRowsAndActionsInsideAScrollingViewportWithoutShowingTheWindow() throws {
+    func testQueuePanelKeepsLongRowsScrollableAndMovesSecondaryActionsIntoItsMenu() throws {
         let fixture = try PasteFixture(self)
         let queue = PasteQueueSession(storeIdentity: identity)
         let longTitle = String(repeating: "A long queue title that must not squeeze actions ", count: 5)
@@ -374,7 +381,7 @@ final class PasteQueueSessionTests: XCTestCase {
 
         content.layoutSubtreeIfNeeded()
         let scroll = try XCTUnwrap(allViews(in: content).compactMap { $0 as? NSScrollView }.first {
-            $0.documentView is NSStackView
+            $0.accessibilityIdentifier() == "PasteQueueEntries"
         })
         scroll.layoutSubtreeIfNeeded()
         content.layoutSubtreeIfNeeded()
@@ -384,28 +391,256 @@ final class PasteQueueSessionTests: XCTestCase {
         let rowRect = firstRow.convert(firstRow.bounds, to: document)
 
         XCTAssertFalse(window.isVisible, "Layout must not require presenting or focusing the queue panel")
-        XCTAssertGreaterThan(scroll.contentView.bounds.width, 300)
+        XCTAssertGreaterThan(scroll.contentView.bounds.width, 280)
         XCTAssertEqual(document.frame.width, scroll.contentView.bounds.width, accuracy: 1)
         XCTAssertGreaterThan(document.frame.height, scroll.contentView.bounds.height, "Many rows must scroll vertically")
         XCTAssertTrue(visibleRect.intersects(rowRect), "The first queue row must start inside the visible viewport")
 
         let buttons = allViews(in: firstRow).compactMap { $0 as? NSButton }
         let paste = try XCTUnwrap(buttons.first { ($0.accessibilityLabel() ?? "").hasPrefix(longTitle + ",") })
-        let copy = try XCTUnwrap(buttons.first { $0.accessibilityLabel() == "Copy \(longTitle)" })
-        let moveUp = try XCTUnwrap(buttons.first { $0.accessibilityLabel() == "Move \(longTitle) up" })
-        let moveDown = try XCTUnwrap(buttons.first { $0.accessibilityLabel() == "Move \(longTitle) down" })
-        let remove = try XCTUnwrap(buttons.first { $0.accessibilityLabel() == "Remove \(longTitle)" })
+        XCTAssertEqual(buttons.count, 1, "Copy, remove and ordering controls belong in menus, not every row")
+        XCTAssertGreaterThanOrEqual(paste.frame.width, 280)
+        XCTAssertGreaterThanOrEqual(paste.frame.height, 52)
 
-        XCTAssertGreaterThanOrEqual(paste.frame.width, 80)
-        XCTAssertGreaterThanOrEqual(copy.frame.width, 50)
-        for button in [paste, copy, moveUp, moveDown, remove] {
-            XCTAssertGreaterThanOrEqual(button.frame.height, 24)
-            let frameInDocument = button.convert(button.bounds, to: document)
-            XCTAssertGreaterThanOrEqual(frameInDocument.minX, visibleRect.minX - 1)
-            XCTAssertLessThanOrEqual(frameInDocument.maxX, visibleRect.maxX + 1)
+        let next = try XCTUnwrap(allViews(in: content).first {
+            $0.accessibilityIdentifier() == "PasteQueueNext"
+        })
+        let count = try XCTUnwrap(allViews(in: content).compactMap { $0 as? NSTextField }.first {
+            $0.accessibilityIdentifier() == "PasteQueueCount"
+        })
+        let more = try XCTUnwrap(allViews(in: content).compactMap { $0 as? NSButton }.first {
+            $0.accessibilityIdentifier() == "PasteQueueMore"
+        })
+        XCTAssertFalse(next.isHidden)
+        XCTAssertTrue(count.stringValue.hasPrefix("12"))
+        XCTAssertGreaterThanOrEqual(more.menu?.items.count ?? 0, 5)
+    }
+
+    func testQueuePanelTitleDragHandleWinsTheNativeWindowHitTest() throws {
+        let fixture = try PasteFixture(self)
+        let queue = PasteQueueSession(storeIdentity: identity)
+        let coordinator = PasteQueueCoordinator(queue: queue, paste: fixture.service(system: .unavailable))
+        let panel = PasteQueuePanelController(coordinator: coordinator)
+        addTeardownBlock { panel.close() }
+        let window = try XCTUnwrap(panel.window)
+        let content = try XCTUnwrap(window.contentView)
+        panel.show()
+        content.layoutSubtreeIfNeeded()
+
+        let handle = try XCTUnwrap(allViews(in: content).first {
+            $0.accessibilityIdentifier() == "PasteQueueDragHandle"
+        })
+        let frameView = try XCTUnwrap(content.superview)
+        let center = handle.convert(
+            NSPoint(x: handle.bounds.midX, y: handle.bounds.midY),
+            to: frameView
+        )
+
+        XCTAssertTrue(
+            frameView.hitTest(center) === handle,
+            "The full-size transparent title bar must deliver a real pointer down to the explicit queue drag handle."
+        )
+
+        let originalOrigin = window.frame.origin
+        try dragQueueWindow(from: handle, in: window, by: NSPoint(x: 18, y: 12))
+        XCTAssertEqual(window.frame.origin.x, originalOrigin.x + 18, accuracy: 1)
+        XCTAssertEqual(window.frame.origin.y, originalOrigin.y + 12, accuracy: 1)
+
+        window.setFrameOrigin(originalOrigin)
+        let title = try XCTUnwrap(allViews(in: content).first {
+            $0.accessibilityIdentifier() == "PasteQueueWindowTitle"
+        })
+        try dragQueueWindow(from: title, in: window, by: NSPoint(x: -18, y: 12))
+        XCTAssertEqual(window.frame.origin.x, originalOrigin.x - 18, accuracy: 1)
+        XCTAssertEqual(window.frame.origin.y, originalOrigin.y + 12, accuracy: 1)
+    }
+
+    func testQueuePanelCopiedInsteadRetainsTheItemUntilTheRecoveryActionConfirmsItWasPasted() throws {
+        let fixture = try PasteFixture(self)
+        let queue = PasteQueueSession(storeIdentity: identity)
+        let queued = entry(byte: 1)
+        queue.enqueue(queued)
+        let use = try XCTUnwrap(queue.beginUse(entryID: queued.id, action: .paste, target: nil))
+        queue.finish(useID: use.id, outcome: .copiedInstead(.targetChanged))
+        let coordinator = PasteQueueCoordinator(queue: queue, paste: fixture.service(system: .unavailable))
+        let panel = PasteQueuePanelController(coordinator: coordinator)
+        addTeardownBlock { panel.close() }
+        let content = try XCTUnwrap(panel.window?.contentView)
+
+        let alert = try XCTUnwrap(allViews(in: content).first {
+            $0.accessibilityIdentifier() == "PasteQueueRecoveryAlert"
+        })
+        let manual = try XCTUnwrap(allViews(in: content).compactMap { $0 as? NSButton }.first {
+            $0.accessibilityIdentifier() == "PasteQueueManualDone"
+        })
+        let resume = try XCTUnwrap(allViews(in: content).compactMap { $0 as? NSButton }.first {
+            $0.accessibilityIdentifier() == "PasteQueueResume"
+        })
+
+        XCTAssertFalse(alert.isHidden)
+        XCTAssertFalse(manual.isHidden)
+        XCTAssertFalse(resume.isHidden)
+        XCTAssertEqual(queue.entries.map(\.id), [queued.id])
+
+        manual.performClick(nil)
+
+        XCTAssertTrue(queue.entries.isEmpty)
+        XCTAssertEqual(queue.phase, .inactive)
+    }
+
+    func testQueuePanelKeepsItsMovedTopEdgeWhileSizingToContentAndClosingRetainsItems() async throws {
+        let fixture = try PasteFixture(self)
+        let queue = PasteQueueSession(storeIdentity: identity)
+        let queued = entry(byte: 1)
+        queue.enqueue(queued)
+        _ = queue.startCollecting()
+        let coordinator = PasteQueueCoordinator(queue: queue, paste: fixture.service(system: .unavailable))
+        let panel = PasteQueuePanelController(coordinator: coordinator)
+        addTeardownBlock { panel.close() }
+        panel.show()
+        let window = try XCTUnwrap(panel.window)
+        XCTAssertLessThan(window.frame.height, 320, "One queued item should not leave a large empty panel")
+        let movedOrigin = NSPoint(x: 140, y: 180)
+        window.setFrameOrigin(movedOrigin)
+        let movedTop = window.frame.maxY
+
+        panel.show()
+
+        XCTAssertEqual(window.frame.origin.x, movedOrigin.x, accuracy: 1)
+        XCTAssertEqual(window.frame.origin.y, movedOrigin.y, accuracy: 1)
+
+        let second = entry(byte: 2)
+        let third = entry(byte: 3)
+        queue.enqueue(second)
+        queue.enqueue(third)
+        try await SearchTestSupport.waitUntil { window.frame.height > 380 }
+
+        XCTAssertEqual(window.frame.minX, movedOrigin.x, accuracy: 1)
+        XCTAssertEqual(window.frame.maxY, movedTop, accuracy: 1, "Growing the queue must keep the dragged top edge fixed")
+
+        panel.close()
+
+        XCTAssertFalse(queue.isCollecting)
+        XCTAssertEqual(queue.entries.map(\.id), [queued.id, second.id, third.id])
+    }
+
+    func testQueuePanelRendersReferenceStatesFromSyntheticQueueData() async throws {
+        guard ProcessInfo.processInfo.environment["KEEPTIDE_SNAPSHOT_DIR"] != nil else {
+            throw XCTSkip("Set TEST_RUNNER_KEEPTIDE_SNAPSHOT_DIR to render native queue reference states")
         }
-        for button in [moveUp, moveDown, remove] {
-            XCTAssertGreaterThanOrEqual(button.frame.width, 28)
+        let fixture = try PasteFixture(self)
+
+        func sampleEntry(_ byte: UInt8, _ title: String, _ subtitle: String) -> PasteQueueEntry {
+            PasteQueueEntry(
+                storeIdentity: identity,
+                ref: ContentRef(itemID: ItemID(), facet: .history, version: ContentVersion(), digest: Data([byte])),
+                expectedKind: title.contains("链接") ? .url : .text,
+                displayTitle: title,
+                displaySubtitle: subtitle,
+                source: .manual
+            )
+        }
+
+        let three = PasteQueueSession(storeIdentity: identity)
+        _ = three.startCollecting()
+        three.enqueue(sampleEntry(1, "周报开头", "各位好，下面是本周产品进展与下周计划。"))
+        three.enqueue(sampleEntry(2, "项目链接", "https://example.com/review"))
+        three.enqueue(sampleEntry(3, "交付日期", "12 月 18 日（周五）"))
+        let threePanel = PasteQueuePanelController(
+            coordinator: PasteQueueCoordinator(queue: three, paste: fixture.service(system: .unavailable))
+        )
+        try await attachPanelSnapshot(threePanel, named: "Queue-04-Three-Items")
+
+        let two = PasteQueueSession(storeIdentity: identity)
+        _ = two.startCollecting()
+        two.enqueue(sampleEntry(4, "周报开头", "各位好，下面是本周产品进展与下周计划。"))
+        two.enqueue(sampleEntry(5, "交付日期", "12 月 18 日（周五）"))
+        let twoPanel = PasteQueuePanelController(
+            coordinator: PasteQueueCoordinator(queue: two, paste: fixture.service(system: .unavailable))
+        )
+        try await attachPanelSnapshot(twoPanel, named: "Queue-05-Two-Items")
+
+        let empty = PasteQueueSession(storeIdentity: identity)
+        _ = empty.startCollecting()
+        let emptyPanel = PasteQueuePanelController(
+            coordinator: PasteQueueCoordinator(queue: empty, paste: fixture.service(system: .unavailable))
+        )
+        try await attachPanelSnapshot(emptyPanel, named: "Queue-06-Empty")
+
+        let paused = PasteQueueSession(storeIdentity: identity)
+        let pausedEntry = sampleEntry(6, "周报开头", "各位好，下面是本周产品进展与下周计划。")
+        paused.enqueue(pausedEntry)
+        let use = try XCTUnwrap(paused.beginUse(entryID: pausedEntry.id, action: .paste, target: nil))
+        paused.finish(useID: use.id, outcome: .copiedInstead(.targetChanged))
+        let pausedPanel = PasteQueuePanelController(
+            coordinator: PasteQueueCoordinator(queue: paused, paste: fixture.service(system: .unavailable))
+        )
+        try await attachPanelSnapshot(pausedPanel, named: "Queue-10-Target-Changed")
+
+        let terminalText = "记录周报进度\n准备周五评审"
+        let terminalRef = try await fixture.insert([[(("public.utf8-plain-text"), Data(terminalText.utf8))]])
+        let terminalIdentity = try await fixture.controller.identity()
+        let terminal = PasteQueueSession(storeIdentity: terminalIdentity)
+        let terminalEntry = PasteQueueEntry(
+            storeIdentity: terminalIdentity,
+            ref: terminalRef,
+            expectedKind: .text,
+            displayTitle: "测试合成内容",
+            displaySubtitle: terminalText,
+            source: .manual
+        )
+        terminal.enqueue(terminalEntry)
+        let fake = FakeDirectPasteSystem()
+        fake.front = .terminal
+        let terminalCoordinator = PasteQueueCoordinator(queue: terminal, paste: fixture.service(system: fake.system))
+        let terminalPanel = PasteQueuePanelController(coordinator: terminalCoordinator)
+        await terminalCoordinator.take(entryID: terminalEntry.id, action: .paste, target: .terminal)
+        try await attachPanelSnapshot(terminalPanel, named: "Queue-11-Terminal-Confirmation")
+
+        [threePanel, twoPanel, emptyPanel, pausedPanel, terminalPanel].forEach { $0.close() }
+    }
+
+    func testQueuePanelShowsBriefCompletionFeedbackAfterLastSuccessfulPaste() async throws {
+        let fixture = try PasteFixture(self)
+        let ref = try await fixture.insert([[("public.utf8-plain-text", Data("final queued item".utf8))]])
+        let storeIdentity = try await fixture.controller.identity()
+        let fake = FakeDirectPasteSystem()
+        fake.front = .textEdit
+        let queue = PasteQueueSession(storeIdentity: storeIdentity)
+        let entry = PasteQueueEntry(
+            storeIdentity: storeIdentity,
+            ref: ref,
+            expectedKind: .text,
+            displayTitle: "Final item",
+            source: .manual
+        )
+        queue.enqueue(entry)
+        let coordinator = PasteQueueCoordinator(queue: queue, paste: fixture.service(system: fake.system))
+        let panel = PasteQueuePanelController(coordinator: coordinator)
+        addTeardownBlock { panel.close() }
+        panel.show()
+        let row = try XCTUnwrap(allViews(in: try XCTUnwrap(panel.window?.contentView)).compactMap { $0 as? NSButton }.first {
+            $0.accessibilityIdentifier().hasPrefix("PasteQueueEntry-")
+        })
+
+        row.performClick(nil)
+        try await SearchTestSupport.waitUntil {
+            fake.sent.count == 1 && queue.entries.isEmpty && panel.window?.isVisible == false
+                && panel.completionFeedbackWindow?.isVisible == true
+        }
+
+        let toast = try XCTUnwrap(panel.completionFeedbackWindow)
+        XCTAssertEqual(toast.accessibilityLabel(), WorkflowText.value(
+            "Queue complete · System ⌘V restored",
+            "本次队列已完成 · 已恢复系统 ⌘V"
+        ))
+        if ProcessInfo.processInfo.environment["KEEPTIDE_SNAPSHOT_DIR"] != nil {
+            let png = try await WorkflowWindowSnapshot.png(of: toast)
+            let attachment = XCTAttachment(data: png, uniformTypeIdentifier: "public.png")
+            attachment.name = "Queue-06-Completed"
+            attachment.lifetime = .keepAlways
+            add(attachment)
+            XCTAssertGreaterThan(png.count, 1_000)
         }
     }
 
@@ -502,6 +737,40 @@ final class PasteQueueSessionTests: XCTestCase {
         }.first {
             ($0.accessibilityLabel() ?? "").hasPrefix(labelPrefix + ",")
         })
+    }
+
+    private func attachPanelSnapshot(_ controller: PasteQueuePanelController, named name: String) async throws {
+        let window = try XCTUnwrap(controller.window)
+        window.appearance = NSAppearance(named: .darkAqua)
+        controller.show()
+        try await Task.sleep(for: .milliseconds(80))
+        let png = try await WorkflowWindowSnapshot.png(of: window)
+        let attachment = XCTAttachment(data: png, uniformTypeIdentifier: "public.png")
+        attachment.name = name
+        attachment.lifetime = .keepAlways
+        add(attachment)
+        XCTAssertGreaterThan(png.count, 4_000)
+    }
+
+    private func dragQueueWindow(from view: NSView, in window: NSWindow, by delta: NSPoint) throws {
+        let start = view.convert(NSPoint(x: view.bounds.midX, y: view.bounds.midY), to: nil)
+        let end = NSPoint(x: start.x + delta.x, y: start.y + delta.y)
+        func event(_ type: NSEvent.EventType, at location: NSPoint, number: Int) throws -> NSEvent {
+            try XCTUnwrap(NSEvent.mouseEvent(
+                with: type,
+                location: location,
+                modifierFlags: [],
+                timestamp: TimeInterval(number),
+                windowNumber: window.windowNumber,
+                context: nil,
+                eventNumber: number,
+                clickCount: 1,
+                pressure: type == .leftMouseUp ? 0 : 1
+            ))
+        }
+        window.sendEvent(try event(.leftMouseDown, at: start, number: 1))
+        window.sendEvent(try event(.leftMouseDragged, at: end, number: 2))
+        window.sendEvent(try event(.leftMouseUp, at: end, number: 3))
     }
 
     private func allViews(in view: NSView) -> [NSView] {

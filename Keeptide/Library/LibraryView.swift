@@ -121,7 +121,11 @@ struct LibraryView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .inspector(isPresented: $inspectorPresented) {
                         inspector
-                            .inspectorColumnWidth(min: 220, ideal: 250, max: 320)
+                            .inspectorColumnWidth(
+                                min: availableWidth < 1_000 ? 180 : 220,
+                                ideal: availableWidth < 1_000 ? 190 : 250,
+                                max: availableWidth < 1_000 ? 210 : 320
+                            )
                     }
                     .toolbar { detailToolbar }
             }
@@ -462,16 +466,16 @@ struct LibraryView: View {
     /// while there is any: without one it would only repeat All Snippets.
     private var librarySidebar: some View {
         List(selection: $selectedScope) {
-            Section("Clipboard") {
-                Label("Recent Clips", systemImage: "clock")
+            Section(WorkflowText.value("Clipboard", "剪贴板")) {
+                Label(WorkflowText.value("Recent Clips", "最近记录"), systemImage: "clock")
                     .badge(count(of: .recentClips))
                     .tag(LibraryScope.recentClips)
             }
-            Section("Snippets") {
-                Label("All Snippets", systemImage: "bookmark")
+            Section(WorkflowText.value("Snippets", "片段")) {
+                Label(WorkflowText.value("All Snippets", "全部片段"), systemImage: "bookmark")
                     .badge(count(of: .allSnippets))
                     .tag(LibraryScope.allSnippets)
-                Label("Favorites", systemImage: "star")
+                Label(WorkflowText.value("Favorites", "收藏"), systemImage: "star")
                     .badge(count(of: .favorites))
                     .tag(LibraryScope.favorites)
             }
@@ -483,7 +487,7 @@ struct LibraryView: View {
                             .tag(LibraryScope.collection(collection.value.id))
                     }
                     if !workspace.collections.isEmpty {
-                        Label("Unfiled", systemImage: "tray")
+                        Label(WorkflowText.value("Unfiled", "未分类"), systemImage: "tray")
                             .badge(count(of: .uncategorized))
                             .tag(LibraryScope.uncategorized)
                     }
@@ -492,7 +496,7 @@ struct LibraryView: View {
                 collectionsHeader
             }
             Section {
-                Label("Recently Deleted", systemImage: "trash")
+                Label(WorkflowText.value("Recently Deleted", "最近删除"), systemImage: "trash")
                     .badge(count(of: .recentlyDeleted))
                     .tag(LibraryScope.recentlyDeleted)
             }
@@ -510,7 +514,7 @@ struct LibraryView: View {
     /// The Collections heading and its button for a new collection; right-clicking the heading offers the same.
     private var collectionsHeader: some View {
         HStack {
-            Text("Collections")
+            Text(WorkflowText.value("Collections", "集合"))
             Spacer()
             Button {
                 collectionEditorMode = .create
@@ -780,9 +784,11 @@ struct LibraryView: View {
             Button {
                 commands.requestNewSnippet()
             } label: {
-                Label("New Snippet", systemImage: "square.and.pencil")
+                adaptiveToolbarLabel(
+                    WorkflowText.value("New Snippet", "新建片段"), systemImage: "plus"
+                )
             }
-            .help("New Snippet")
+            .help(WorkflowText.value("New Snippet", "新建片段"))
             .accessibilityIdentifier("NewSnippet")
             // From Recently Deleted too: the new snippet goes to Unfiled, and All Snippets shows it.
             .disabled(session.libraryWorkspace == nil)
@@ -838,10 +844,18 @@ struct LibraryView: View {
     @ToolbarContentBuilder
     private func itemToolbar(_ state: LibrarySelectionState) -> some ToolbarContent {
         ToolbarItemGroup {
+            if let editor = session.libraryWorkspace?.editor, !editor.isReadOnly, let ref = editor.ref {
+                Button { commands.requestTitleFocus(for: ref) } label: {
+                    adaptiveToolbarLabel(
+                        WorkflowText.value("Rename", "重命名"), systemImage: "pencil"
+                    )
+                }
+                .accessibilityIdentifier("RenameLibrarySnippet")
+            }
             if session.libraryWorkspace?.editor?.kind == .promptTemplate,
                let ref = session.libraryWorkspace?.editor?.ref {
                 Button { fillTemplate(ref) } label: {
-                    Label("Fill and Copy…", systemImage: "text.badge.plus")
+                    Label(WorkflowText.value("Fill and Copy…", "填写并复制…"), systemImage: "text.badge.plus")
                 }
                 .help(promptTemplateDiagnostic(for: session.libraryWorkspace?.editor)
                       ?? "Fill and Copy Prompt Template…")
@@ -924,12 +938,12 @@ struct LibraryView: View {
     /// The search field's prompt names what an empty search lists, and Recently Deleted says it matches titles.
     private var searchPrompt: String {
         switch selectedScope ?? .recentClips {
-        case .recentClips: "Search Recent Clips"
-        case .allSnippets: "Search Snippets"
-        case .favorites: "Search Favorites"
-        case .uncategorized: "Search Unfiled"
-        case .recentlyDeleted: "Search Recently Deleted by Title"
-        case .collection: "Search “\(currentScopeTitle)”"
+        case .recentClips: WorkflowText.value("Search Recent Clips", "搜索最近记录")
+        case .allSnippets: WorkflowText.value("Search Snippets", "搜索片段")
+        case .favorites: WorkflowText.value("Search Favorites", "搜索收藏")
+        case .uncategorized: WorkflowText.value("Search Unfiled", "搜索未分类")
+        case .recentlyDeleted: WorkflowText.value("Search Recently Deleted by Title", "按标题搜索最近删除")
+        case .collection: WorkflowText.value("Search “\(currentScopeTitle)”", "搜索“\(currentScopeTitle)”")
         }
     }
 
@@ -984,16 +998,16 @@ struct LibraryView: View {
     }
 
     private var currentScopeTitle: String {
-        guard let selectedScope else { return "Library" }
+        guard let selectedScope else { return WorkflowText.value("Library", "资料库") }
         switch selectedScope {
-        case .recentClips: return "Recent Clips"
-        case .favorites: return "Favorites"
-        case .allSnippets: return "All Snippets"
-        case .uncategorized: return "Unfiled"
-        case .recentlyDeleted: return "Recently Deleted"
+        case .recentClips: return WorkflowText.value("Recent Clips", "最近记录")
+        case .favorites: return WorkflowText.value("Favorites", "收藏")
+        case .allSnippets: return WorkflowText.value("All Snippets", "全部片段")
+        case .uncategorized: return WorkflowText.value("Unfiled", "未分类")
+        case .recentlyDeleted: return WorkflowText.value("Recently Deleted", "最近删除")
         case .collection(let id):
             return session.libraryWorkspace?.collections.first(where: { $0.value.id == id })?.value.name
-                ?? "Collection"
+                ?? WorkflowText.value("Collection", "集合")
         }
     }
 
@@ -1054,7 +1068,7 @@ struct LibraryView: View {
         saveSelection()
     }
 
-    /// ⇧⌘C: the open item, saved first.
+    /// Copy Entire Item copies the open item, saved first.
     private func copyCurrentEditor() {
         Task { _ = await session.libraryWorkspace?.copyCurrent(mode: .original) }
     }
@@ -1388,6 +1402,20 @@ struct LibraryView: View {
             if workspace.entries.isEmpty, !workspace.isLoading {
                 emptyList(workspace, recentStyle: recentStyle)
             } else {
+                HStack {
+                    Text(workspace.query.isEmpty
+                         ? currentScopeTitle
+                         : WorkflowText.value("Search Results", "搜索结果"))
+                    Spacer()
+                    Text(WorkflowText.value("\(workspace.entries.count) items", "\(workspace.entries.count) 项"))
+                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 12)
+                .padding(.top, 10)
+                .padding(.bottom, 4)
+                .accessibilityElement(children: .combine)
+                .accessibilityIdentifier("LibraryListSummary")
                 List(selection: entrySelection(workspace)) {
                     ForEach(workspace.entries) { entry in
                         entryRow(entry, workspace: workspace, recentStyle: recentStyle)
@@ -1475,12 +1503,32 @@ struct LibraryView: View {
                 Button("Clear Filter") { updateFilter { $0 = LibraryFilter() } }
             }
         } label: {
-            Label("Filter", systemImage: filter.isActive
-                ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
+            adaptiveToolbarLabel(
+                WorkflowText.value("Filter", "筛选"),
+                systemImage: filter.isActive
+                    ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle"
+            )
         }
-        .help(filter.isActive ? "Filtered by \(filterSummary)" : "Filter")
+        .help(filter.isActive ? WorkflowText.value("Filtered by \(filterSummary)", "筛选条件：\(filterSummary)")
+              : WorkflowText.value("Filter", "筛选"))
         .accessibilityIdentifier("LibraryFilterMenu")
         .disabled(session.libraryWorkspace == nil || scope == .recentlyDeleted)
+    }
+
+    /// The design-size window names its primary toolbar actions. At the minimum supported width the same controls
+    /// keep their stable accessibility names and compact to symbols, leaving the document columns inside the window.
+    @ViewBuilder
+    private func adaptiveToolbarLabel(_ title: String, systemImage: String) -> some View {
+        if availableWidth >= 1_000 {
+            HStack(spacing: 6) {
+                Image(systemName: systemImage)
+                Text(title)
+            }
+            .fixedSize()
+        } else {
+            Image(systemName: systemImage)
+                .accessibilityLabel(title)
+        }
     }
 
     /// Over a filtered list, what it is filtered by, and the way back.
@@ -1794,7 +1842,7 @@ private struct LibraryEntryRow: View {
                 .frame(width: 18)
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
-                Text(shown.title.isEmpty ? "Untitled" : shown.title)
+                Text(shown.title.isEmpty ? WorkflowText.value("Untitled", "未命名") : shown.title)
                     .font(.body.weight(.medium))
                     .lineLimit(1)
                 if let excerpt = LibraryRowText.excerpt(for: entry) ?? shown.address {
@@ -1919,17 +1967,25 @@ enum LibraryRowText {
 
     /// The time the list is ordered by. A clip: when it was last copied. A snippet: when it was last used from
     /// Keeptide; one never used, when it was written, or for a saved clip, when the clip was last copied.
-    static func time(for entry: LibraryEntry, now: Date = Date(), locale: Locale = .current) -> String {
+    static func time(for entry: LibraryEntry, now: Date = Date(), locale: Locale = WorkflowText.locale) -> String {
         let formatter = RelativeDateTimeFormatter()
         formatter.dateTimeStyle = .named
         formatter.unitsStyle = .full
         formatter.locale = locale
+        let isChinese = locale.identifier.lowercased().hasPrefix("zh")
+        func text(_ english: String, _ simplifiedChinese: String) -> String {
+            isChinese ? simplifiedChinese : english
+        }
         func ago(_ date: Date) -> String { formatter.localizedString(for: min(date, now), relativeTo: now) }
         if entry.ref.facet == .memo {
-            if let used = entry.lastUsedAt { return "Used \(ago(used))" }
-            if entry.sourceApp == nil { return "Created \(ago(entry.lastCopiedAt))" }
+            if let used = entry.lastUsedAt {
+                return text("Used \(ago(used))", "使用于\(ago(used))")
+            }
+            if entry.sourceApp == nil {
+                return text("Created \(ago(entry.lastCopiedAt))", "创建于\(ago(entry.lastCopiedAt))")
+            }
         }
-        return "Copied \(ago(entry.lastCopiedAt))"
+        return text("Copied \(ago(entry.lastCopiedAt))", "复制于\(ago(entry.lastCopiedAt))")
     }
 }
 
@@ -1960,6 +2016,7 @@ private struct MemoEditorView: View {
     @State private var markdownMode = MarkdownReadingMode.source
     @State private var showsFieldInsertion = false
     @State private var fieldName = ""
+    @State private var titleHasFocus = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -2010,43 +2067,14 @@ private struct MemoEditorView: View {
                                     && resultColumn.showing == .translation) {
                     VStack(spacing: 0) {
                         if editor.kind == .promptTemplate, canEditSource {
-                            VStack(alignment: .leading, spacing: 6) {
-                                HStack {
-                                    Button("Insert Field…") { showsFieldInsertion = true }
-                                        .disabled(editor.isComposing)
-                                        .popover(isPresented: $showsFieldInsertion) {
-                                            VStack(alignment: .leading, spacing: 12) {
-                                                Text("Field name").font(.headline)
-                                                TextField("For example, audience", text: $fieldName)
-                                                    .frame(width: 260)
-                                                HStack {
-                                                    Button("Cancel", role: .cancel) { showsFieldInsertion = false }
-                                                    Spacer()
-                                                    Button("Insert") { insertTemplateField() }
-                                                        .keyboardShortcut(.defaultAction)
-                                                        .disabled(!isValidTemplateFieldName)
-                                                }
-                                            }
-                                            .padding(16)
-                                        }
-                                    Spacer()
-                                }
-                                if let message = promptTemplateDiagnostic(for: editor) {
-                                    Label(message, systemImage: "exclamationmark.triangle.fill")
-                                        .font(.callout)
-                                        .foregroundStyle(.orange)
-                                        .accessibilityIdentifier("PromptTemplateDiagnostic")
-                                }
-                            }
-                            .padding(.horizontal, 18)
-                            .padding(.vertical, 8)
-                            Divider()
+                            templateControls
                         }
                     ZStack {
                         EditorBridge(
                             documentID: editor.draftID,
                             text: body,
                             isCode: editor.kind == .code,
+                            templateRanges: compiledTemplate?.fieldSourceRanges ?? [],
                             isEditable: canEditSource,
                             focusRequest: bodyFocusRequest,
                             shouldFocus: { canEditSource && shouldFocusBody() },
@@ -2071,6 +2099,34 @@ private struct MemoEditorView: View {
                                 .background(Color(nsColor: .textBackgroundColor))
                         }
                     }
+                    .frame(minHeight: editor.kind == .promptTemplate ? 220 : nil,
+                           idealHeight: editor.kind == .promptTemplate ? 300 : nil,
+                           maxHeight: editor.kind == .promptTemplate ? 360 : .infinity)
+                    .overlay {
+                        if editor.kind == .promptTemplate, canEditSource {
+                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                .stroke(Color(nsColor: .separatorColor), lineWidth: 1)
+                        }
+                    }
+                    .padding(.horizontal, editor.kind == .promptTemplate && canEditSource ? 18 : 0)
+                    if editor.kind == .promptTemplate, canEditSource {
+                        HStack {
+                            if let template = compiledTemplate {
+                                Text(WorkflowText.value("\(template.fieldSourceRanges.count) references · \(template.fields.count) fields · All required",
+                                                        "\(template.fieldSourceRanges.count) 个引用 · \(template.fields.count) 个字段 · 全部必填"))
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button { Task { _ = try? await workspace.flush() } } label: {
+                                Label(WorkflowText.value("Save", "保存"), systemImage: "checkmark")
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(editor.isComposing)
+                            .accessibilityIdentifier("SaveTemplateEditor")
+                        }
+                        .padding(.horizontal, 18).padding(.vertical, 10)
+                        Spacer(minLength: 0)
+                    }
                     }
                 } column: {
                     LibraryResultColumnView(resultColumn: resultColumn, returnFocusToList: returnFocusToList,
@@ -2089,6 +2145,104 @@ private struct MemoEditorView: View {
         .onChange(of: editor.kind) { _, kind in
             if kind != .markdown { markdownMode = .source }
         }
+        .onChange(of: titleFocusRequest, initial: true) { _, request in
+            if request > 0 { titleHasFocus = true }
+        }
+        .overlay(alignment: .bottomTrailing) {
+            if titleHasFocus {
+                HStack(spacing: 8) {
+                    Text("⌘S")
+                        .font(.caption.monospaced().weight(.semibold))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 4)
+                        .background(.quaternary, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    Text(WorkflowText.value("Save title", "保存标题"))
+                    Text("Esc")
+                        .font(.caption.monospaced().weight(.semibold))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 4)
+                        .background(.quaternary, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    Text(WorkflowText.value("Cancel", "取消"))
+                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .padding(16)
+                .accessibilityElement(children: .combine)
+                .accessibilityLabel(WorkflowText.value("Command-S saves the title. Escape cancels.",
+                                                       "按 Command-S 保存标题，按 Escape 取消。"))
+            }
+        }
+    }
+
+    private var compiledTemplate: PromptTemplate? {
+        guard editor.kind == .promptTemplate, let body = editor.body else { return nil }
+        return try? PromptTemplate(source: body)
+    }
+
+    private var templateControls: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Button(action: onShowInspector) {
+                    Label(WorkflowText.value("Prompt Template", "Prompt 模板"), systemImage: "curlybraces")
+                        .foregroundStyle(.purple).padding(.horizontal, 8).padding(.vertical, 4)
+                        .background(.purple.opacity(0.12), in: Capsule())
+                }
+                .buttonStyle(.plain)
+                ForEach(templateCollections.prefix(2), id: \.id) { collection in
+                    HStack(spacing: 5) {
+                        Circle()
+                            .fill(Color.collection(collection.color))
+                            .frame(width: 7, height: 7)
+                        Text(collection.name)
+                    }
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(.quaternary, in: Capsule())
+                    .accessibilityElement(children: .combine)
+                }
+                Spacer()
+                Menu {
+                    Button(WorkflowText.value("New Field…", "新建填写字段…")) { showsFieldInsertion = true }
+                    if let fields = compiledTemplate?.fields, !fields.isEmpty {
+                        Divider()
+                        ForEach(fields, id: \.name) { field in
+                            Button(field.name) { fieldName = field.name; insertTemplateField() }
+                        }
+                    }
+                } label: {
+                    Label(WorkflowText.value("Insert Field…", "插入字段…"), systemImage: "plus")
+                }
+                .fixedSize()
+                .disabled(editor.isComposing)
+                .accessibilityIdentifier("InsertTemplateField")
+                .popover(isPresented: $showsFieldInsertion) {
+                    VStack(alignment: .leading, spacing: 12) {
+                        Text(WorkflowText.value("Field name", "字段名称")).font(.headline)
+                        TextField(WorkflowText.value("For example, audience", "例如：语言"), text: $fieldName)
+                            .frame(width: 240)
+                        HStack {
+                            Button(WorkflowText.value("Cancel", "取消"), role: .cancel) { showsFieldInsertion = false }
+                            Spacer()
+                            Button(WorkflowText.value("Insert", "插入")) { insertTemplateField() }
+                                .keyboardShortcut(.defaultAction).disabled(!isValidTemplateFieldName)
+                        }
+                    }.padding(16)
+                }
+            }
+            if let message = promptTemplateDiagnostic(for: editor) {
+                Label(message, systemImage: "exclamationmark.triangle.fill")
+                    .font(.callout).foregroundStyle(.orange)
+                    .accessibilityIdentifier("PromptTemplateDiagnostic")
+            }
+        }
+        .padding(.horizontal, 18).padding(.vertical, 8)
+    }
+
+    private var templateCollections: [CollectionValue] {
+        let ids = editor.ref == nil ? editor.collectionIDs : editor.details?.collectionIDs ?? []
+        return CollectionBadge.collections(ids, in: workspace.collections.map(\.value))
     }
 
     private var isValidTemplateFieldName: Bool {
@@ -2114,17 +2268,39 @@ private struct MemoEditorView: View {
                 isEditable: !editor.isReadOnly,
                 font: .systemFont(ofSize: NSFont.preferredFont(forTextStyle: .title2).pointSize, weight: .semibold),
                 focusRequest: titleFocusRequest,
+                showsActiveOutline: true,
+                fieldAccessibilityIdentifier: "SnippetTitleEditor",
+                onFocusChange: { titleHasFocus = $0 },
                 onChange: editor.setTitle
             )
-            .frame(height: 30)
+            .frame(minWidth: 160, idealWidth: titleFieldWidth, maxWidth: titleFieldWidth,
+                   minHeight: 34, idealHeight: 34, maxHeight: 34, alignment: .leading)
+            .background(
+                titleHasFocus ? Color.accentColor.opacity(0.08) : Color.clear,
+                in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+            )
+            .overlay {
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .stroke(Color.accentColor, lineWidth: titleHasFocus ? 2 : 0)
+            }
             .accessibilityIdentifier("SnippetTitleEditor")
 
-            metadataLine
+            if editor.kind != .promptTemplate {
+                metadataLine
+            }
         }
         .padding(.horizontal, 24)
         .padding(.top, 20)
         .padding(.bottom, 12)
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var titleFieldWidth: CGFloat {
+        let pointSize = NSFont.preferredFont(forTextStyle: .title2).pointSize
+        let units = editor.title.reduce(CGFloat.zero) { count, character in
+            count + (character.isASCII ? 0.62 : 1)
+        }
+        return min(440, max(160, (units * pointSize + 28).rounded(.up)))
     }
 
     /// A clip: "Text · Safari · 3 formats · Copied 2 hours ago", and Show Snippet once it is saved. A snippet:
@@ -2179,7 +2355,10 @@ private struct MemoEditorView: View {
             parts.append(details.integrity == .complete
                 ? LibraryItemText.formats(details.formatCount)
                 : LibraryItemText.integritySummary(details.integrity))
-            parts.append("Copied \(details.lastCopiedAt.formatted(.relative(presentation: .named)))")
+            let relative = details.lastCopiedAt.formatted(
+                .relative(presentation: .named).locale(WorkflowText.locale)
+            )
+            parts.append(WorkflowText.value("Copied \(relative)", "复制于\(relative)"))
         }
         return parts.joined(separator: " · ")
     }
@@ -2190,7 +2369,8 @@ private struct MemoEditorView: View {
         let ids = editor.ref == nil ? editor.collectionIDs : details?.collectionIDs ?? []
         line += CollectionBadge.attributed(CollectionBadge.collections(ids, in: workspace.collections.map(\.value)))
         if let created = details?.createdAt {
-            line += AttributedString(" · Created \(created.formatted(.relative(presentation: .named)))")
+            let relative = created.formatted(.relative(presentation: .named).locale(WorkflowText.locale))
+            line += AttributedString(WorkflowText.value(" · Created \(relative)", " · 创建于\(relative)"))
         }
         return line
     }
@@ -2341,7 +2521,7 @@ private struct LibraryInspector: View {
             Picker("Type", selection: Binding(get: { editor.kind }, set: { requestKind($0, for: editor) })) {
                 Text("Text").tag(MemoKind.plainText)
                 Text("Prompt").tag(MemoKind.prompt)
-                Text("Prompt Template").tag(MemoKind.promptTemplate)
+                Text(WorkflowText.value("Prompt Template", "Prompt 模板")).tag(MemoKind.promptTemplate)
                 Text("Code").tag(MemoKind.code)
                 Text("Markdown").tag(MemoKind.markdown)
             }
@@ -2387,6 +2567,7 @@ private struct LibraryInspector: View {
                     isEditable: true,
                     font: .preferredFont(forTextStyle: .body),
                     isBezeled: true,
+                    fieldAccessibilityIdentifier: "SnippetNoteEditor",
                     onChange: editor.setNote
                 )
                 .frame(height: 22)
@@ -2498,11 +2679,11 @@ enum LibraryItemText {
 
     static func snippetName(_ kind: MemoKind) -> String {
         switch kind {
-        case .plainText: "Text snippet"
-        case .prompt: "Prompt snippet"
-        case .promptTemplate: "Prompt template"
-        case .code: "Code snippet"
-        case .markdown: "Markdown snippet"
+        case .plainText: WorkflowText.value("Text snippet", "文本片段")
+        case .prompt: WorkflowText.value("Prompt snippet", "Prompt 片段")
+        case .promptTemplate: WorkflowText.value("Prompt template", "Prompt 模板")
+        case .code: WorkflowText.value("Code snippet", "代码片段")
+        case .markdown: WorkflowText.value("Markdown snippet", "Markdown 片段")
         }
     }
 
@@ -2646,9 +2827,14 @@ private struct ComposingTextField: NSViewRepresentable {
     /// A bordered field, as the inspector's rows have; the header's title is plain text that can be edited.
     var isBezeled = false
     var focusRequest = 0
+    var showsActiveOutline = false
+    var fieldAccessibilityIdentifier: String?
+    var onFocusChange: @MainActor (Bool) -> Void = { _ in }
     let onChange: @MainActor (String, Bool) -> Void
 
-    func makeCoordinator() -> Coordinator { Coordinator(onChange: onChange) }
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onChange: onChange, onFocusChange: onFocusChange, showsActiveOutline: showsActiveOutline)
+    }
 
     func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSTextField, context: Context) -> CGSize? {
         guard let width = proposal.width, width.isFinite else { return nil }
@@ -2666,7 +2852,12 @@ private struct ComposingTextField: NSViewRepresentable {
         field.focusRingType = isBezeled ? .default : .none
         field.placeholderString = placeholder
         field.font = font
+        field.setAccessibilityIdentifier(fieldAccessibilityIdentifier)
         field.delegate = context.coordinator
+        if showsActiveOutline {
+            field.wantsLayer = true
+            field.layer?.cornerRadius = 7
+        }
         return field
     }
 
@@ -2674,6 +2865,7 @@ private struct ComposingTextField: NSViewRepresentable {
         field.isEditable = isEditable
         field.isSelectable = true
         field.font = font
+        field.setAccessibilityIdentifier(fieldAccessibilityIdentifier)
         if isEditable, focusRequest > context.coordinator.acceptedFocusRequest {
             context.coordinator.acceptedFocusRequest = focusRequest
             DispatchQueue.main.async {
@@ -2689,10 +2881,28 @@ private struct ComposingTextField: NSViewRepresentable {
     @MainActor
     final class Coordinator: NSObject, NSTextFieldDelegate {
         let onChange: @MainActor (String, Bool) -> Void
+        let onFocusChange: @MainActor (Bool) -> Void
+        let showsActiveOutline: Bool
         var acceptedFocusRequest = 0
+        var valueAtFocus: String?
 
-        init(onChange: @escaping @MainActor (String, Bool) -> Void) {
+        init(onChange: @escaping @MainActor (String, Bool) -> Void,
+             onFocusChange: @escaping @MainActor (Bool) -> Void,
+             showsActiveOutline: Bool) {
             self.onChange = onChange
+            self.onFocusChange = onFocusChange
+            self.showsActiveOutline = showsActiveOutline
+        }
+
+        func controlTextDidBeginEditing(_ notification: Notification) {
+            guard let field = notification.object as? NSTextField else { return }
+            valueAtFocus = field.stringValue
+            if showsActiveOutline {
+                field.layer?.borderColor = NSColor.controlAccentColor.cgColor
+                field.layer?.borderWidth = 2
+                field.layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.06).cgColor
+            }
+            DispatchQueue.main.async { [onFocusChange] in onFocusChange(true) }
         }
 
         func controlTextDidChange(_ notification: Notification) {
@@ -2703,6 +2913,24 @@ private struct ComposingTextField: NSViewRepresentable {
         func controlTextDidEndEditing(_ notification: Notification) {
             guard let field = notification.object as? NSTextField else { return }
             onChange(field.stringValue, false)
+            valueAtFocus = nil
+            if showsActiveOutline {
+                field.layer?.borderWidth = 0
+                field.layer?.backgroundColor = NSColor.clear.cgColor
+            }
+            DispatchQueue.main.async { [onFocusChange] in onFocusChange(false) }
+        }
+
+        func control(_ control: NSControl, textView: NSTextView,
+                     doCommandBy commandSelector: Selector) -> Bool {
+            guard commandSelector == #selector(NSResponder.cancelOperation(_:)),
+                  let field = control as? NSTextField else { return false }
+            if let valueAtFocus {
+                field.stringValue = valueAtFocus
+                onChange(valueAtFocus, false)
+            }
+            field.window?.makeFirstResponder(nil)
+            return true
         }
     }
 }

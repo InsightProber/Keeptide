@@ -17,6 +17,10 @@ enum QuickAccessShortcut: String, CaseIterable, Codable, Sendable {
         }
     }
 
+    var copyToQueueDisplayName: String {
+        displayName.replacingOccurrences(of: "V", with: "C")
+    }
+
     var carbonModifiers: UInt32? {
         switch self {
         case .commandShiftV: UInt32(cmdKey | shiftKey)
@@ -30,18 +34,21 @@ enum QuickAccessShortcut: String, CaseIterable, Codable, Sendable {
 @MainActor @Observable
 final class GlobalShortcutPreferences {
     static let selectionKey = "quickAccess.globalShortcut"
+    static let queueCopyKey = "pasteQueue.copyShortcut"
 
     @ObservationIgnored private let defaults: UserDefaults
+    @ObservationIgnored private let key: String
     private(set) var selection: QuickAccessShortcut
 
-    init(defaults: UserDefaults = .standard) {
+    init(defaults: UserDefaults = .standard, key: String = GlobalShortcutPreferences.selectionKey) {
         self.defaults = defaults
-        selection = defaults.string(forKey: Self.selectionKey)
+        self.key = key
+        selection = defaults.string(forKey: key)
             .flatMap(QuickAccessShortcut.init(rawValue:)) ?? .commandShiftV
     }
 
     func store(_ selection: QuickAccessShortcut) {
         self.selection = selection
-        defaults.set(selection.rawValue, forKey: Self.selectionKey)
+        defaults.set(selection.rawValue, forKey: key)
     }
 }

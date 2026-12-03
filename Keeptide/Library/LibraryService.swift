@@ -248,7 +248,10 @@ struct LibraryService: Sendable {
                 }
                 let currentRef = ContentRef(itemID: item.id, facet: .memo, version: version, digest: digest)
                 guard currentRef == ref else { throw StoreError.staleReference }
-                return AtomicTemplateRead(source: source, fingerprint: record.fingerprint)
+                let title = memo.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    ? item.title
+                    : memo.title
+                return AtomicTemplateRead(title: title, source: source, fingerprint: record.fingerprint)
             }
         } catch StoreError.notFound {
             throw StoreError.staleReference
@@ -259,7 +262,8 @@ struct LibraryService: Sendable {
         let template = try PromptTemplate(source: source)
         return PromptTemplateSnapshot(
             ref: ref, storeIdentity: identity, memoFingerprint: fingerprint,
-            source: source, template: template, syntaxVersion: PromptTemplate.syntaxVersion
+            title: read.title ?? "", source: source, template: template,
+            syntaxVersion: PromptTemplate.syntaxVersion
         )
     }
 
@@ -552,7 +556,8 @@ struct LibraryService: Sendable {
 }
 
 private struct AtomicTemplateRead: Sendable {
-    static let notTemplate = AtomicTemplateRead(source: nil, fingerprint: nil)
+    static let notTemplate = AtomicTemplateRead(title: nil, source: nil, fingerprint: nil)
+    let title: String?
     let source: String?
     let fingerprint: Data?
 }

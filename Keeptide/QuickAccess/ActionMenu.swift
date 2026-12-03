@@ -88,6 +88,43 @@ enum ActionMenu {
     /// The undo's action name, which Undo Move to Recently Deleted names.
     static let moveToRecentlyDeletedName = "Move to Recently Deleted"
 
+    /// The toolbar offers the common actions directly and keeps the rest in its details submenu.
+    /// Each item retains the selected card, target, modifier keys and enabled state of the full card menu.
+    static func toolbarMenu(actions: NSMenu, applicationItems: NSMenu) -> NSMenu {
+        let compact = NSMenu()
+        compact.autoenablesItems = false
+        func take(_ id: String, title: String? = nil, symbol: String? = nil) {
+            guard let item = actions.items.first(where: { $0.identifier?.rawValue == id }) else { return }
+            actions.removeItem(item)
+            if let title { item.title = title }
+            if let symbol { item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil) }
+            compact.addItem(item)
+        }
+        let copy = actions.items.first { $0.identifier?.rawValue == "QuickAccessCopyOnly" }
+            ?? actions.items.first { $0.identifier?.rawValue == "QuickAccessPrimary" }
+        if let id = copy?.identifier?.rawValue {
+            take(id, title: copy?.title == "Copy" ? WorkflowText.value("Copy", "复制") : nil, symbol: "document.on.document")
+        }
+        take("QuickAccessSaveSnippet")
+        take("QuickAccessNameSnippet")
+        take("QuickAccessAddToPasteQueue")
+        compact.addItem(.separator())
+        take("QuickAccessFileSnippet", symbol: "folder")
+        take("QuickAccessFavorite", symbol: "star")
+        compact.addItem(.separator())
+        actions.addItem(.separator())
+        for item in applicationItems.items {
+            applicationItems.removeItem(item)
+            actions.addItem(item)
+        }
+        let details = NSMenuItem(title: WorkflowText.value("More Actions", "更多操作"), action: nil, keyEquivalent: "")
+        details.identifier = .init("QuickAccessMoreActions")
+        details.image = NSImage(systemSymbolName: "info.circle", accessibilityDescription: nil)
+        details.submenu = actions
+        compact.addItem(details)
+        return compact
+    }
+
     static func make(actions: QuickAccessActions, row: QuickAccessRow?, canAct: Bool, isReviewing: Bool = false,
                      isPreviewExpanded: Bool, canUndoSave: Bool = false, collections: [CollectionSummary] = [],
                      canMoveToRecentlyDeleted: Bool = false, listedCollection: CollectionSummary? = nil,
@@ -103,6 +140,7 @@ enum ActionMenu {
                                 to: menu, perform: perform)
         } else {
             let primary = ActionMenuItem(actions.primaryTitle, key: "\r", modifiers: []) { perform(.primary) }
+            primary.identifier = .init("QuickAccessPrimary")
             primary.isEnabled = canAct && !isReviewing
             menu.addItem(primary)
             if let title = actions.plainTextTitle {
@@ -113,6 +151,7 @@ enum ActionMenu {
             }
             if let title = actions.copyOnlyTitle {
                 let copyOnly = ActionMenuItem(title, key: "", modifiers: []) { perform(.copyOnly) }
+                copyOnly.identifier = .init("QuickAccessCopyOnly")
                 copyOnly.isEnabled = canAct
                 menu.addItem(copyOnly)
             }
@@ -142,31 +181,40 @@ enum ActionMenu {
         menu.addItem(.separator())
         // While the text or a translation shows, ⌘S keeps it; this item still keeps the clip.
         let showsResult = textInImage.column != nil || translation.column != nil
-        let save = ActionMenuItem("Save as Snippet", key: showsResult ? "" : "s", modifiers: .command) {
+        let save = ActionMenuItem(WorkflowText.value("Save as Snippet", "存为片段"), key: showsResult ? "" : "s", modifiers: .command) {
             perform(.saveSnippet)
         }
         let isSnippet = row?.facet == .memo
         // A snippet is in Snippets already: the item stays, disabled.
         save.isEnabled = canAct && !isSnippet
+        save.identifier = .init("QuickAccessSaveSnippet")
+        save.image = NSImage(systemSymbolName: "bookmark", accessibilityDescription: nil)
         menu.addItem(save)
-        let namingTitle = isSnippet || row?.savedAsMemo == true ? "Rename Snippet…" : "Save and Name Snippet…"
+        let namingTitle = isSnippet || row?.savedAsMemo == true
+            ? WorkflowText.value("Rename Snippet…", "重命名片段…")
+            : WorkflowText.value("Save and Name Snippet…", "保存并命名…")
         let name = ActionMenuItem(namingTitle, key: "", modifiers: []) { perform(.nameSnippet) }
+        name.identifier = .init("QuickAccessNameSnippet")
+        name.image = NSImage(systemSymbolName: "pencil", accessibilityDescription: nil)
         name.isEnabled = canAct
         menu.addItem(name)
-        let enqueue = ActionMenuItem("Add to Paste Queue", key: "", modifiers: []) {
+        let enqueue = ActionMenuItem(WorkflowText.value("Add to Paste Queue", "加入粘贴队列"), key: "", modifiers: []) {
             perform(.addToPasteQueue)
         }
         enqueue.identifier = NSUserInterfaceItemIdentifier("QuickAccessAddToPasteQueue")
+        enqueue.image = NSImage(systemSymbolName: "square.3.layers.3d", accessibilityDescription: nil)
         enqueue.isEnabled = canAct
         menu.addItem(enqueue)
-        let place = NSMenuItem(title: isSnippet ? "Add to Collection" : "Save to Collection", action: nil,
-                               keyEquivalent: "")
+        let collectionTitle = isSnippet ? WorkflowText.value("Add to Collection", "加入集合")
+            : WorkflowText.value("Save to Collection", "存到集合")
+        let place = NSMenuItem(title: collectionTitle, action: nil, keyEquivalent: "")
         let choices = NSMenu(title: place.title)
         choices.autoenablesItems = false
         for item in collectionItems(collections: collections, row: row, perform: { perform(.saveToCollection($0)) }) {
             choices.addItem(item)
         }
         // AppKit shows no key on an item with a submenu, and keeps none; the panel handles ⇧⌘M itself.
+        place.identifier = .init("QuickAccessFileSnippet")
         place.submenu = choices
         place.isEnabled = canAct && !collections.isEmpty
         if collections.isEmpty { place.toolTip = noCollectionsHelp }
@@ -176,8 +224,10 @@ enum ActionMenu {
         }
         // A snippet's card knows its mark; a clip's card adds it to the snippet it is or becomes.
         let removes = isSnippet && row?.isFavorite == true
-        let favorite = ActionMenuItem(removes ? "Remove from Favorites" : "Add to Favorites", key: "d",
-                                      modifiers: .command) { perform(.toggleFavorite) }
+        let favoriteTitle = removes ? WorkflowText.value("Remove from Favorites", "取消收藏")
+            : WorkflowText.value("Add to Favorites", "收藏")
+        let favorite = ActionMenuItem(favoriteTitle, key: "d", modifiers: .command) { perform(.toggleFavorite) }
+        favorite.identifier = .init("QuickAccessFavorite")
         favorite.isEnabled = canAct
         menu.addItem(favorite)
         menu.addItem(.separator())

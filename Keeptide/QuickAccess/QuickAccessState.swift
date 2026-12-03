@@ -1804,6 +1804,8 @@ final class QuickAccessState {
         await copy(target, mode: mode)
     }
 
+    var pasteQueue: PasteQueueSession? { services()?.pasteQueue }
+
     /// Adds the row selected when the command was chosen. The store is read for the memo metadata that a search row
     /// cannot safely authorize, and no content is copied or pasted by this operation.
     func enqueueSelection(_ target: CopyTarget) async {
@@ -1812,6 +1814,7 @@ final class QuickAccessState {
         do {
             let identity = try await services.repository.controller.identity()
             guard identity == queue.storeIdentity, isOpen, copyTarget == target else { return }
+            var subtitle = row.snippet?.text
             var memoKind: MemoKind?
             var memoFingerprint: Data?
             if target.ref.facet == .memo {
@@ -1819,15 +1822,16 @@ final class QuickAccessState {
                     saveMessage = "This snippet is no longer available."
                     return
                 }
+                subtitle = snapshot.body ?? subtitle
                 memoKind = snapshot.kind
                 memoFingerprint = snapshot.memoFingerprint
             }
             guard isOpen, copyTarget == target, queue.storeIdentity == identity else { return }
             queue.enqueue(PasteQueueEntry(storeIdentity: identity, ref: target.ref, expectedKind: row.kind,
                                            expectedMemoKind: memoKind, memoFingerprint: memoFingerprint,
-                                           displayTitle: row.title,
+                                           displayTitle: row.title, displaySubtitle: subtitle,
                                            source: .manual))
-            saveMessage = "Added to Paste Queue"
+            saveMessage = WorkflowText.value("Added to Paste Queue", "已加入粘贴队列")
         } catch {
             guard isOpen, copyTarget == target else { return }
             saveMessage = "This item could not be added to the Paste Queue."

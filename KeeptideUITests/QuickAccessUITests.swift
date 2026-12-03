@@ -23,6 +23,25 @@ final class QuickAccessUITests: XCTestCase {
         try await super.tearDown()
     }
 
+    func testNamingFromTheCompactToolbarMenuOpensTheSelectedSnippetTitle() throws {
+        let app = launchKeeptide()
+        let frames = try openPanel(app)
+        XCTAssertTrue(clip("Synthetic alpha note", in: frames).waitForExistence(timeout: 8))
+        app.buttons["QuickAccessMoreButton"].click()
+        let name = app.menuItems["QuickAccessNameSnippet"]
+        XCTAssertTrue(name.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.menuItems["QuickAccessAddToPasteQueue"].exists)
+        let compact = app.menus.containing(.menuItem, identifier: "QuickAccessNameSnippet").firstMatch
+        if compact.exists {
+            let attachment = XCTAttachment(screenshot: compact.screenshot())
+            attachment.name = "01-quick-naming-menu"
+            attachment.lifetime = .keepAlways
+            add(attachment)
+        }
+        name.click()
+        XCTAssertTrue(app.textFields["SnippetTitleEditor"].waitForExistence(timeout: 8), app.debugDescription)
+    }
+
     func testRecentClipsAppearNewestFirst() throws {
         let app = launchKeeptide()
         let frames = try openPanel(app)
@@ -388,14 +407,35 @@ final class QuickAccessUITests: XCTestCase {
         let panel = app.descendants(matching: .any)["KeeptidePasteQueuePanel"].firstMatch
         XCTAssertTrue(panel.waitForExistence(timeout: 8), app.debugDescription)
         XCTAssertTrue(panel.buttons["PasteQueueAddItem"].exists, panel.debugDescription)
-        XCTAssertTrue(panel.buttons["Copy Synthetic alpha note"].exists, panel.debugDescription)
-        let remove = panel.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Remove Synthetic alpha note")).firstMatch
-        XCTAssertTrue(remove.waitForExistence(timeout: 5), panel.debugDescription)
+        let queued = panel.buttons.matching(
+            NSPredicate(format: "label BEGINSWITH %@", "Synthetic alpha note")
+        ).firstMatch
+        XCTAssertTrue(queued.waitForExistence(timeout: 5), panel.debugDescription)
+
+        let originalFrame = panel.frame
+        let quickAccess = app.dialogs["KeeptideQuickAccessPanel"]
+        if quickAccess.exists {
+            app.typeKey(.escape, modifierFlags: [])
+            XCTAssertTrue(quickAccess.waitForNonExistence(timeout: 5), app.debugDescription)
+        }
+        XCTAssertTrue(panel.exists, "The independent queue must remain after Quick Access is dismissed.")
+        XCTAssertEqual(panel.frame.minX, originalFrame.minX, accuracy: 2)
+        XCTAssertEqual(panel.frame.minY, originalFrame.minY, accuracy: 2)
+
+        let actions = panel.descendants(matching: .any)["PasteQueueMore"]
+        XCTAssertTrue(actions.waitForExistence(timeout: 5), panel.debugDescription)
+        actions.click()
+        let remove = app.menuItems["PasteQueueRemoveNext"]
+        XCTAssertTrue(remove.waitForExistence(timeout: 5), app.debugDescription)
         remove.click()
-        XCTAssertTrue(remove.waitForNonExistence(timeout: 5))
-        panel.buttons["Undo Remove"].click()
-        XCTAssertTrue(remove.waitForExistence(timeout: 5))
-        panel.buttons["End"].click()
+        XCTAssertTrue(queued.waitForNonExistence(timeout: 5))
+
+        actions.click()
+        let undo = app.menuItems["PasteQueueUndoRemoval"]
+        XCTAssertTrue(undo.waitForExistence(timeout: 5), app.debugDescription)
+        undo.click()
+        XCTAssertTrue(queued.waitForExistence(timeout: 5), panel.debugDescription)
+        panel.buttons["PasteQueueEnd"].click()
         XCTAssertTrue(panel.waitForNonExistence(timeout: 5))
     }
 
@@ -410,13 +450,20 @@ final class QuickAccessUITests: XCTestCase {
         add.click()
         let panel = app.descendants(matching: .any)["KeeptidePasteQueuePanel"].firstMatch
         XCTAssertTrue(panel.waitForExistence(timeout: 8), app.debugDescription)
-        let copy = panel.buttons["Copy Synthetic alpha note"]
-        XCTAssertTrue(copy.waitForExistence(timeout: 5), panel.debugDescription)
+        let queued = panel.buttons.matching(
+            NSPredicate(format: "label BEGINSWITH %@", "Synthetic alpha note")
+        ).firstMatch
+        XCTAssertTrue(queued.waitForExistence(timeout: 5), panel.debugDescription)
+        let actions = panel.descendants(matching: .any)["PasteQueueMore"]
+        XCTAssertTrue(actions.waitForExistence(timeout: 5), panel.debugDescription)
+        actions.click()
+        let copy = app.menuItems["PasteQueueCopyNext"]
+        XCTAssertTrue(copy.waitForExistence(timeout: 5), app.debugDescription)
 
         copy.click()
 
         XCTAssertEqual(copiedText(host: host), "Synthetic alpha note")
-        XCTAssertTrue(copy.waitForNonExistence(timeout: 5), panel.debugDescription)
+        XCTAssertTrue(queued.waitForNonExistence(timeout: 5), panel.debugDescription)
     }
 
     func testSaveToCollectionFromTheActionsMenuPutsTheClipThere() throws {

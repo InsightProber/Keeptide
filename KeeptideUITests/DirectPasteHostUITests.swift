@@ -116,9 +116,10 @@ final class DirectPasteHostUITests: XCTestCase {
         receiver.click()
         XCTAssertEqual(NSWorkspace.shared.frontmostApplication?.bundleIdentifier, Self.hostBundleIdentifier)
         let queued = queue.buttons.matching(
-            NSPredicate(format: "label BEGINSWITH %@", "Synthetic alpha note")
+            NSPredicate(format: "identifier BEGINSWITH %@", "PasteQueueEntry-")
         ).firstMatch
         XCTAssertTrue(queued.waitForExistence(timeout: 5), queue.debugDescription)
+        XCTAssertTrue(queued.label.hasPrefix("Synthetic alpha note"), queue.debugDescription)
 
         clickNonactivatingQueueRow(queued, through: host)
 

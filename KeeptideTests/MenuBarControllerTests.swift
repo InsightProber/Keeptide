@@ -198,6 +198,29 @@ final class MenuBarControllerTests: XCTestCase {
         XCTAssertNil(cloud.action)
     }
 
+    func testTheQueueMenuChangesOrderAndReflectsLiveCollectionState() throws {
+        let queue = PasteQueueSession(storeIdentity: StoreIdentity(storeID: UUID(), generation: UUID()))
+        var shown = false
+        let controller = MenuBarController(showQuickAccess: {}, toggleQuickAccess: {}, showLibrary: {},
+                                           showPasteQueue: { shown = true }, pasteQueueState: { queue },
+                                           shouldRegisterHotKey: false)
+        let menu = try XCTUnwrap(controller.menu)
+        let order = try XCTUnwrap(menu.items.first { $0.identifier?.rawValue == "PasteQueueOrder" }?.submenu)
+        let lastFirst = try XCTUnwrap(order.item(withTag: 1))
+        XCTAssertTrue(NSApp.sendAction(try XCTUnwrap(lastFirst.action), to: lastFirst.target, from: lastFirst))
+        XCTAssertEqual(queue.order, .lastInFirstOut)
+        _ = queue.startCollecting()
+        controller.menuWillOpen(menu)
+        XCTAssertEqual(menu.items.first { $0.identifier?.rawValue == "CollectNewCopies" }?.state, .on)
+        XCTAssertTrue(controller.statusButton?.title.contains("0") == true)
+        let show = try XCTUnwrap(menu.items.first { $0.identifier?.rawValue == "ShowPasteQueue" })
+        XCTAssertTrue(NSApp.sendAction(try XCTUnwrap(show.action), to: show.target, from: show))
+        XCTAssertTrue(shown)
+        queue.stopAndClear()
+        controller.menuWillOpen(menu)
+        XCTAssertEqual(controller.statusButton?.title, "")
+    }
+
     private func makeController(shortcutCoordinator: GlobalShortcutCoordinator) -> MenuBarController {
         MenuBarController(
             showQuickAccess: {},

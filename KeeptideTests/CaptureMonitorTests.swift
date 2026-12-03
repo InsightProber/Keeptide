@@ -4,6 +4,91 @@ import XCTest
 
 @MainActor
 final class CaptureMonitorTests: XCTestCase {
+    func testRequestedCopyRequiresANewChangeAndIsEnqueuedOnlyOnceDuringContinuousCollection() async throws {
+        try await withMonitor(clipboardChangeCount: 7) { monitor, reader, _, _ in
+            var results = [Bool]()
+            var continuousCount = 0
+            monitor.readCollectionGeneration = { 10 }
+            monitor.onCapturedObservation = { _, _ in continuousCount += 1 }
+            XCTAssertTrue(monitor.requestQueueCopy(source: "test.source", isCurrent: { true }, send: { true }) {
+                results.append($0 != nil)
+            })
+            await monitor.poll()
+            XCTAssertEqual(reader.readCount, 0)
+            reader.changeCount = 8
+            await monitor.poll()
+            XCTAssertEqual(results, [true])
+            XCTAssertEqual(continuousCount, 0)
+            reader.changeCount = 9
+            await monitor.poll()
+            XCTAssertEqual(continuousCount, 1)
+            XCTAssertEqual(results, [true])
+        }
+    }
+
+    func testRequestedCopyFailsClosedForIgnoredSourceOrChangedWindow() async throws {
+        try await withMonitor { monitor, reader, preferences, _ in
+            var completions = [Bool]()
+            preferences.addExclusion("test.source")
+            XCTAssertFalse(monitor.requestQueueCopy(source: "test.source", isCurrent: { true }, send: {
+                XCTFail("An ignored application cannot receive a copy request"); return true
+            }) { _ in XCTFail("The request was never started") })
+            preferences.removeExclusion("test.source")
+            var current = true
+            XCTAssertTrue(monitor.requestQueueCopy(source: "test.source", isCurrent: { current }, send: { true }) {
+                completions.append($0 != nil)
+            })
+            current = false
+            reader.changeCount = 1
+            await monitor.poll()
+            XCTAssertEqual(completions, [false])
+        }
+    }
+
+    func testRequestedCopyCannotEnterTheQueueAfterFocusChangesDuringStorage() async throws {
+        try await withMonitor { monitor, reader, _, _ in
+            var sameWindow = true
+            var outcomes = [Bool]()
+            monitor.onCapture = { _ in sameWindow = false }
+            monitor.onCapturedObservation = { _, _ in XCTFail("A one-shot request must not also enqueue via collection") }
+            XCTAssertTrue(monitor.requestQueueCopy(source: "test.source", isCurrent: { sameWindow }, send: { true }) {
+                outcomes.append($0 != nil)
+            })
+            reader.changeCount = 1
+            await monitor.poll()
+            XCTAssertEqual(outcomes, [false])
+        }
+    }
+
+    func testAnEmptySelectionTimesOutWithoutTakingTheClipboardOrALaterCopy() async throws {
+        try await withMonitor(clipboardChangeCount: 13) { monitor, reader, _, _ in
+            let expired = expectation(description: "unchanged clipboard expired")
+            var results = [Bool]()
+            XCTAssertTrue(monitor.requestQueueCopy(source: "test.source", isCurrent: { true }, send: { true }) {
+                results.append($0 != nil)
+                expired.fulfill()
+            })
+            await fulfillment(of: [expired], timeout: 3)
+            XCTAssertEqual(reader.readCount, 0)
+            reader.changeCount = 14
+            await monitor.poll()
+            XCTAssertEqual(results, [false])
+        }
+    }
+
+    func testARequestedPrivateCopyNeverReachesTheQueue() async throws {
+        try await withMonitor { monitor, reader, _, _ in
+            reader.failure = .privacyRestricted
+            var results = [Bool]()
+            XCTAssertTrue(monitor.requestQueueCopy(source: "test.source", isCurrent: { true }, send: { true }) {
+                results.append($0 != nil)
+            })
+            reader.changeCount = 1
+            await monitor.poll()
+            XCTAssertEqual(results, [false])
+        }
+    }
+
     private let denied = "Clipboard access is denied. Allow Keeptide in System Settings to keep new copies."
     private let full = "Storage is full. Free some space to keep new copies."
 

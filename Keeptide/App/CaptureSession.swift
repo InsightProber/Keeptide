@@ -17,6 +17,8 @@ final class CaptureSession {
     private(set) var actionMessage: String?
     private var message: String?
     private var monitor: PasteboardMonitor?
+    @ObservationIgnored private var queueCopyAllowedTarget: String?
+    @ObservationIgnored var onQueueCopyNotice: ((String) -> Void)?
     @ObservationIgnored private var controller: PersistenceController?
     @ObservationIgnored private var pasteboard: NSPasteboard?
     @ObservationIgnored private var refreshGeneration = 0
@@ -24,7 +26,7 @@ final class CaptureSession {
     @ObservationIgnored private var foregroundObserver: NSObjectProtocol?
     /// Every copy goes through this service; nil until the store opens.
     @ObservationIgnored private(set) var pasteService: PasteService?
-    @ObservationIgnored private(set) var pasteQueue: PasteQueueSession?
+    private(set) var pasteQueue: PasteQueueSession?
     @ObservationIgnored private(set) var pasteQueueCoordinator: PasteQueueCoordinator?
     private(set) var templateUseCoordinator: TemplateUseCoordinator?
     var onTemplateUseRequested: (@MainActor (TemplateUseCoordinator) -> Void)?
@@ -57,6 +59,7 @@ final class CaptureSession {
     /// A clipboard a test gives in place of the real one. Without it, the session reads the clipboard its library
     /// records.
     @ObservationIgnored private let clipboardReader: (any SnapshotReading)?
+    @ObservationIgnored private let sourceApplication: () -> String?
     /// What translates on this Mac; the system's own unless a test gives one.
     @ObservationIgnored private let translator: (any TranslationEngine)?
     /// An app-level preference object is injected before asynchronous store initialization so Settings, onboarding,
@@ -92,12 +95,14 @@ final class CaptureSession {
          pasteboard: NSPasteboard? = nil,
          directPaste: DirectPasteSystem = .unavailable,
          clipboardReader: (any SnapshotReading)? = nil,
+         sourceApplication: @escaping () -> String? = { NSWorkspace.shared.frontmostApplication?.bundleIdentifier },
          translator: (any TranslationEngine)? = nil) {
         self.preferences = preferences ?? CapturePreferences()
         keepsPreferenceIdentity = preferences != nil
         self.pasteboard = pasteboard
         self.directPaste = directPaste
         self.clipboardReader = clipboardReader
+        self.sourceApplication = sourceApplication
         self.translator = translator
     }
 
@@ -241,10 +246,11 @@ final class CaptureSession {
                 return try await ContentRepository(controller: store).read(ref)
             }
             pasteboard = board
+            queueCopyAllowedTarget = library.directPasteOnlyTo
             let monitor = library.recordsClipboard
                 ? PasteboardMonitor(reader: clipboardReader ?? SnapshotReader(pasteboard: board),
                                     service: CaptureService(controller: store), preferences: preferences,
-                                    sourceApp: { NSWorkspace.shared.frontmostApplication?.bundleIdentifier },
+                                    sourceApp: sourceApplication,
                                     matchesOwnWrite: { $0.matches(pasteboard: board) },
                                     collectionGeneration: { [weak pasteQueue] in
                                         pasteQueue?.captureObservationGeneration
@@ -465,13 +471,43 @@ final class CaptureSession {
 
     private func enqueueCaptured(_ result: CaptureResult, observationGeneration: UInt64?) async {
         guard let observationGeneration, let pasteQueue,
-              pasteQueue.acceptsCapture(observationGeneration: observationGeneration),
-              let kind = recent.first(where: { $0.history == result.ref })?.kind else { return }
+              pasteQueue.acceptsCapture(observationGeneration: observationGeneration) else { return }
+        _ = enqueueCaptured(result, source: .captured(observationGeneration: observationGeneration))
+    }
+
+    private func enqueueCaptured(_ result: CaptureResult, source: PasteQueueEntrySource) -> Bool {
+        guard let pasteQueue, let item = recent.first(where: { $0.history == result.ref }) else { return false }
         pasteQueue.enqueue(PasteQueueEntry(storeIdentity: pasteQueue.storeIdentity, ref: result.ref,
-                                           expectedKind: kind,
-                                           displayTitle: recent.first(where: { $0.history == result.ref })?.title
-                                               ?? "New Copy",
-                                           source: .captured(observationGeneration: observationGeneration)))
+                                           expectedKind: item.kind, displayTitle: item.memoTitle ?? item.title,
+                                           displaySubtitle: item.memoTitle == nil ? nil : item.title, source: source))
+        return true
+    }
+
+    var queueCopyTarget: PasteTarget? { directPaste.frontmostTarget() }
+
+    func copySelectionToQueue(from pressedTarget: PasteTarget?, while isCurrentSource: @escaping () -> Bool = { true }) {
+        let unavailable = WorkflowText.value("No new selection was added to the queue.", "未将新选区加入队列。")
+        guard isCurrentSource(), isReady, let monitor, let queue = pasteQueue, let target = pressedTarget, queueCopyTarget == target,
+              let source = target.bundleIdentifier, queueCopyAllowedTarget == nil || queueCopyAllowedTarget == source,
+              !directPaste.isSecureInputEnabled() else {
+            onQueueCopyNotice?(unavailable)
+            return
+        }
+        guard directPaste.canPostEvents() else {
+            onQueueCopyNotice?(WorkflowText.value("Allow Direct Paste in Keeptide Settings to copy a selection.",
+                                                "请在 Keeptide 设置中启用直接粘贴，以复制外部选区。"))
+            return
+        }
+        let generation = queue.generation
+        let requested = monitor.requestQueueCopy(source: source, isCurrent: { [weak self, weak queue] in
+            guard let self, let queue, pasteQueue === queue, queue.generation == generation, isCurrentSource() else { return false }
+            return directPaste.frontmostTarget() == target && directPaste.canPostEvents() && !directPaste.isSecureInputEnabled()
+        }, send: { directPaste.copySelection(target.processIdentifier) }) { [weak self, weak queue] result in
+            guard let self, let queue, pasteQueue === queue, queue.generation == generation else { return }
+            let added = result.map { enqueueCaptured($0, source: .manual) } ?? false
+            onQueueCopyNotice?(added ? WorkflowText.value("Added to Paste Queue", "已加入粘贴队列") : unavailable)
+        }
+        if !requested { onQueueCopyNotice?(unavailable) }
     }
 
     /// A copied link's page is loaded for its preview at once, where loading previews is on, so that its card has it

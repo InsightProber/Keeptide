@@ -451,26 +451,26 @@ final class StripFrameContentTests: XCTestCase {
         let content = StripFrameContent.make(row: filed, detail: nil, cardSize: .medium, collections: [prompts.id: prompts])
 
         // The band calls a memo a snippet, and after the time names where it is filed and that it is a favorite.
-        XCTAssertEqual(content.bandName, "Snippet")
-        XCTAssertEqual(content.headerLine,
-                       [.time(content.time), .collection(name: "Prompts", color: "blue"), .marker(.favorite)])
+        XCTAssertEqual(content.bandName, "\(WorkflowText.value("Snippet", "片段")) · Prompts")
+        XCTAssertEqual(content.headerLine, [.marker(.favorite)])
         XCTAssertEqual(content.facet, .memo)
         XCTAssertEqual(content.collection, prompts)
         XCTAssertTrue(content.isFavorite)
         // In that collection's own list the name is left off, so the caller passes no collections.
         let listed = StripFrameContent.make(row: filed, detail: nil, cardSize: .medium)
-        XCTAssertEqual(listed.headerLine, [.time(listed.time), .marker(.favorite)])
+        XCTAssertEqual(listed.headerLine, [.marker(.favorite)])
         // An unfiled memo has no collection to name.
         let unfiled = StripFrameContent.make(row: makeRow(facet: .memo, title: "Loose"), detail: nil,
                                              cardSize: .medium, collections: [prompts.id: prompts])
-        XCTAssertEqual(unfiled.bandName, "Snippet")
-        XCTAssertEqual(unfiled.headerLine, [.time(unfiled.time)])
+        XCTAssertEqual(unfiled.bandName, WorkflowText.value("Snippet", "片段"))
+        XCTAssertEqual(unfiled.headerLine, [])
         // A memo in several collections names the first, in the order its row lists them, and counts the rest.
         let shell = CollectionSummary(id: CollectionID(), name: "Shell", color: "green", sortOrder: 1)
         let twice = makeRow(facet: .memo, title: "Deploy", collectionIDs: [prompts.id, shell.id])
         let both = StripFrameContent.make(row: twice, detail: nil, cardSize: .medium,
                                           collections: [prompts.id: prompts, shell.id: shell])
-        XCTAssertEqual(both.headerLine, [.time(both.time), .collection(name: "Prompts +1", color: "blue")])
+        XCTAssertEqual(both.bandName, "\(WorkflowText.value("Snippet", "片段")) · Prompts +1")
+        XCTAssertEqual(both.headerLine, [])
         XCTAssertEqual(CardAccent(row: twice, collectionColors: [shell.id: "green", prompts.id: "blue"], tint: nil),
                        .collection("blue"))
         // A clip's card keeps the kind's name and its saved mark, and says nothing of collections.

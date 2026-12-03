@@ -140,6 +140,57 @@ final class QuickAccessSnapshotTests: XCTestCase {
         XCTAssertFalse(strip.isHidden)
     }
 
+    func testRenderQueueInQuickAccess() async throws {
+        guard let path = ProcessInfo.processInfo.environment["KEEPTIDE_SNAPSHOT_DIR"] else {
+            throw XCTSkip("Set TEST_RUNNER_KEEPTIDE_SNAPSHOT_DIR to render the queue in Quick Access")
+        }
+        let harness = try SearchHarness.make(in: self)
+        let library = LibraryService(controller: harness.controller)
+        let suite = "QuickQueueSnapshots." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let board = NSPasteboard.withUniqueName()
+        addTeardownBlock { defaults.removePersistentDomain(forName: suite); board.releaseGlobally() }
+        let collections = CollectionService(controller: harness.controller)
+        let writing = try await collections.create(CollectionDraft(name: "写作", color: "orange")).value.id
+        let project = try await collections.create(CollectionDraft(name: "项目", color: "blue")).value.id
+        for (title, body) in [("风险说明", "目前没有阻塞项，接口变更已同步。"), ("交付日期", "12 月 18 日（周五）"),
+                              ("项目链接", "https://example.com/review"), ("周报开头", "各位好，下面是本周产品进展与下周计划。")] {
+            _ = try await library.create(MemoDraft(title: title, body: body,
+                                                   collectionIDs: [title == "项目链接" ? project : writing]))
+        }
+        try await harness.consumer.synchronize()
+        let repository = ContentRepository(controller: harness.controller)
+        let paste = PasteService(pasteboard: board, read: { try await repository.read($0) }, recordUse: { _ in }, didWrite: { _ in })
+        let queue = PasteQueueSession(storeIdentity: try await harness.controller.identity())
+        let services = QuickAccessServices(repository: repository, search: harness.service, paste: paste, pasteQueue: queue,
+                                          preview: PreviewService(read: { try await repository.read($0) }), library: library,
+                                          collections: collections, collectionChanges: collections)
+        let preferences = QuickAccessPreferences(defaults: defaults)
+        preferences.showsFrequentClips = false
+        let controller = PanelController(state: QuickAccessState(services: { services }),
+                                         preferences: preferences, visibleFrame: NSRect(x: 0, y: 0, width: 1440, height: 875))
+        controller.state.open()
+        defer { controller.state.close() }
+        controller.state.setList(.snippets)
+        try await SearchTestSupport.waitUntil { controller.state.selection.rows.count == 4 && controller.state.copyTarget != nil }
+        let row = try XCTUnwrap(controller.state.selection.rows.first { $0.title == "周报开头" })
+        controller.state.select(row.id)
+        let target = try XCTUnwrap(controller.state.copyTarget)
+        await controller.state.enqueueSelection(target)
+        try await SearchTestSupport.waitUntil { controller.state.pasteQueue?.nextEntry?.displayTitle == "周报开头" }
+        let window = try XCTUnwrap(controller.window)
+        let strip = try XCTUnwrap(window.contentView.flatMap { views(QuickAccessStripView.self, in: $0).first })
+        if let card = (strip.accessibilityChildren() as? [NSView])?.first(where: {
+            $0.accessibilityLabel()?.contains("项目链接") == true
+        }) {
+            let point = card.convert(NSPoint(x: card.bounds.midX, y: card.bounds.midY), to: nil)
+            strip.mouseMoved(with: try XCTUnwrap(NSEvent.mouseEvent(with: .mouseMoved, location: point,
+                modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil,
+                eventNumber: 0, clickCount: 0, pressure: 0)))
+        }
+        try await write(window, as: "03-quick-queue", into: SnapshotFolder(requested: URL(fileURLWithPath: path)))
+    }
+
     func testRenderPanel() async throws {
         guard let folder = ProcessInfo.processInfo.environment["KEEPTIDE_SNAPSHOT_DIR"], !folder.isEmpty else {
             throw XCTSkip("Set TEST_RUNNER_KEEPTIDE_SNAPSHOT_DIR to render the panel")

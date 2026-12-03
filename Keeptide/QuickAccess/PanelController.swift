@@ -354,6 +354,13 @@ final class PanelController: NSWindowController, NSWindowDelegate {
     /// Lays the panel out for the state, then brings the AppKit views up to date: what they show and what
     /// their keys mean.
     private func update() {
+        strip.onEnqueue = state.pasteQueue == nil ? nil : { [weak self] id in
+            guard let self else { return }
+            self.state.select(id)
+            guard let target = self.state.copyTarget, target.ref == id.ref else { return }
+            Task { [weak self] in await self?.state.enqueueSelection(target) }
+        }
+        strip.queuedRefs = Set(state.pasteQueue?.entries.map(\.ref) ?? [])
         layoutPanel()
         let wasExpanded = toolbar.search.isExpanded
         toolbar.setSearchExpanded(state.isSearchExpanded)
@@ -498,12 +505,16 @@ final class PanelController: NSWindowController, NSWindowDelegate {
             preview = StripLayout.previewOverlayFrame(band: band, in: visibleFrame)
         }
         // On whole points, which are whole pixels on every screen; AppKit would cut a window's frame to them anyway.
-        let frame = NSIntegralRectWithOptions(StripLayout.panelFrame(band: band, preview: preview, in: visibleFrame),
-                                              .alignAllEdgesNearest)
+        let showQueue = !hasCard && state.pasteQueue.map { !$0.entries.isEmpty || $0.isCollecting } == true
+        let rail = NSRect(x: band.minX + 10, y: band.minY - 90, width: band.width - 20, height: 64)
+        let queueBar = showQueue && visibleFrame.contains(rail) ? rail : nil
+        var panelFrame = StripLayout.panelFrame(band: band, preview: preview, in: visibleFrame)
+        if let queueBar { panelFrame = panelFrame.union(queueBar.insetBy(dx: -6, dy: -8)) }
+        let frame = NSIntegralRectWithOptions(panelFrame, .alignAllEdgesNearest)
         let roomBelow = (band.minY - frame.minY).rounded()
         let previewGap = preview.map { $0.minY - band.maxY } ?? StripLayout.previewGap
         let layout = QuickAccessBandView.Layout(metrics: metrics, previewSize: preview?.size, previewGap: previewGap,
-                                                roomBelow: roomBelow)
+                                                roomBelow: roomBelow, queueBarBottom: queueBar.map { $0.minY - frame.minY })
         if hosting.rootView.layout != layout { hosting.rootView = bandView(layout) }
         if window.frame != frame { window.setFrame(frame, display: window.isVisible) }
         let bandInWindow = NSRect(x: StripLayout.sideMargin, y: roomBelow, width: band.width, height: band.height)
@@ -513,6 +524,7 @@ final class PanelController: NSWindowController, NSWindowDelegate {
             height: $0.height
         ) }
         contentFrames = [bandInWindow] + (previewFrameInWindow.map { [$0] } ?? [])
+        if let queueBar { contentFrames.append(queueBar.offsetBy(dx: -frame.minX, dy: -frame.minY)) }
     }
 
     private func bandView(_ layout: QuickAccessBandView.Layout) -> QuickAccessBandView {
@@ -522,7 +534,8 @@ final class PanelController: NSWindowController, NSWindowDelegate {
                                                  confirmCommand: { [weak self] in self?.confirmFromCard() },
                                                  cancelCommandReview: { [weak self] in self?.cancelFromCard() },
                                                  copyText: { [weak self] in self?.copyShownText($0) },
-                                                 languageTitleMoved: { [weak self] in self?.languageTitleFrame = $0 })
+                                                 languageTitleMoved: { [weak self] in self?.languageTitleFrame = $0 },
+                                                 openQueue: { [weak self] in self?.onShowPasteQueue?() })
         )
     }
 
@@ -1060,8 +1073,14 @@ final class PanelController: NSWindowController, NSWindowDelegate {
             self?.close()
             self?.onOpenSettings?()
         })
+        let presented: NSMenu
+        if state.selection.executableSelection != nil, state.resultColumn == nil, state.commandReview == nil {
+            presented = ActionMenu.toolbarMenu(actions: actionMenu(for: state.selection.selectedID), applicationItems: menu)
+        } else {
+            presented = menu
+        }
         let button = toolbar.moreButton
-        presentMoreMenu(menu, NSPoint(x: 0, y: button.isFlipped ? button.bounds.maxY + 4 : -4), button)
+        presentMoreMenu(presented, NSPoint(x: 0, y: button.isFlipped ? button.bounds.maxY + 4 : -4), button)
     }
 
     /// ⌥⌘T, or a click on the translation's title: the languages to translate the selected clip into, below that title
@@ -1751,7 +1770,7 @@ final class PanelController: NSWindowController, NSWindowDelegate {
         // File: New Snippet, New Collection… and Save.
         ("n", .command), ("n", [.command, .shift]), ("s", .command),
         // Edit: Find in Note…, Search Library… and Copy Entire Item.
-        ("f", .command), ("f", [.command, .shift]), ("c", [.command, .shift]),
+        ("f", .command), ("f", [.command, .shift]),
         // View: Show Sidebar, Show Inspector, Previous List, Next List and Choose List….
         ("s", [.control, .command]), ("i", [.control, .command]), ("[", .command), ("]", .command), ("l", .command),
         // Item: Add to Favorites, Add to Collection…, Extract Text, Translate and Move to Recently Deleted, ⌘⌫, which

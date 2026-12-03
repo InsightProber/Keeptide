@@ -208,6 +208,7 @@ final class SettingsModel {
     let capture: CapturePreferences
     private(set) var lifecycle: LifecycleSettingsModel?
     let shortcut: GlobalShortcutCoordinator
+    let queueCopyShortcut: GlobalShortcutCoordinator?
     let launchAtLogin: any LaunchAtLoginControlling
     let directPaste: DirectPasteSettingsModel
     let ai: AISettingsModel
@@ -227,6 +228,7 @@ final class SettingsModel {
         capture: CapturePreferences,
         lifecycle: LifecycleSettingsModel?,
         shortcut: GlobalShortcutCoordinator,
+        queueCopyShortcut: GlobalShortcutCoordinator? = nil,
         launchAtLogin: any LaunchAtLoginControlling,
         directPaste: DirectPasteSettingsModel = DirectPasteSettingsModel(),
         ai: AISettingsModel? = nil,
@@ -238,6 +240,7 @@ final class SettingsModel {
         self.capture = capture
         self.lifecycle = lifecycle
         self.shortcut = shortcut
+        self.queueCopyShortcut = queueCopyShortcut
         self.launchAtLogin = launchAtLogin
         self.directPaste = directPaste
         self.ai = ai ?? AISettingsModel(preferences: quickAccess, translator: OnDeviceTranslationEngine())

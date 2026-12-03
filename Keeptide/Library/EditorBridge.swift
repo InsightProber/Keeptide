@@ -10,6 +10,7 @@ struct EditorBridge: NSViewRepresentable {
     let documentID: UUID
     let text: String
     let isCode: Bool
+    var templateRanges: [NSRange] = []
     let isEditable: Bool
     let focusRequest: Int
     var shouldFocus: @MainActor () -> Bool = { true }
@@ -34,6 +35,7 @@ struct EditorBridge: NSViewRepresentable {
             documentID: documentID,
             text: text,
             isCode: isCode,
+            templateRanges: templateRanges,
             isEditable: isEditable,
             focusRequest: focusRequest,
             shouldFocus: shouldFocus
@@ -54,6 +56,7 @@ final class EditorTextController: NSObject, NSTextViewDelegate {
     private var currentFocusRequest = 0
     private var pendingFocus: FocusTarget?
     private var deferredFocusTask: Task<Void, Never>?
+    private var hasTemplateHighlights = false
     private var isCode = false
     private var suppressesChanges = false
     private var lastReportedChange: ReportedChange?
@@ -111,6 +114,7 @@ final class EditorTextController: NSObject, NSTextViewDelegate {
         documentID: UUID,
         text: String,
         isCode: Bool,
+        templateRanges: [NSRange] = [],
         isEditable: Bool,
         focusRequest: Int,
         shouldFocus: @escaping @MainActor () -> Bool = { true }
@@ -131,6 +135,18 @@ final class EditorTextController: NSObject, NSTextViewDelegate {
             replaceText(text, selection: textView.selectedRange())
         }
         applyTypography(isCode: isCode)
+        if !textView.hasMarkedText(), hasTemplateHighlights || !templateRanges.isEmpty,
+           let layout = textView.layoutManager {
+            let length = textView.string.utf16.count
+            let all = NSRange(location: 0, length: length)
+            layout.removeTemporaryAttribute(.backgroundColor, forCharacterRange: all)
+            layout.removeTemporaryAttribute(.foregroundColor, forCharacterRange: all)
+            for range in templateRanges where NSMaxRange(range) <= length {
+                layout.addTemporaryAttributes([.backgroundColor: NSColor.systemPurple.withAlphaComponent(0.20),
+                                               .foregroundColor: NSColor.systemPurple], forCharacterRange: range)
+            }
+            hasTemplateHighlights = !templateRanges.isEmpty
+        }
 
         if focusRequest != currentFocusRequest {
             currentFocusRequest = focusRequest

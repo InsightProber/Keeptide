@@ -5,6 +5,8 @@ final class AppEnvironment {
     let captureSession: CaptureSession
     let quickAccessPreferences: QuickAccessPreferences
     let shortcutCoordinator: GlobalShortcutCoordinator
+    let queueCopyShortcut: GlobalShortcutCoordinator?
+    private let queueCopyToast = CopyToastController(duration: .seconds(2))
     let launchAtLogin: any LaunchAtLoginControlling
     let onboardingPreferences: OnboardingPreferences
     private(set) var ephemeralPreferencesSuiteName: String?
@@ -29,6 +31,7 @@ final class AppEnvironment {
     init(captureSession: CaptureSession? = nil,
          quickAccessPreferences: QuickAccessPreferences? = nil,
          shortcutCoordinator: GlobalShortcutCoordinator? = nil,
+         queueCopyShortcut: GlobalShortcutCoordinator? = nil,
          launchAtLogin: (any LaunchAtLoginControlling)? = nil,
          onboardingPreferences: OnboardingPreferences? = nil,
          linkPreviews: LinkPreviewCenter? = nil,
@@ -70,9 +73,30 @@ final class AppEnvironment {
                     ? nil : "KeeptideLibraryWindow"
             )
         }
+        self.queueCopyShortcut = queueCopyShortcut
         settingsFactory = makeSettings
         onboardingFactory = makeOnboarding
         showLibraryOverride = showLibrary
+        var copySource: QueueCopySource?
+        queueCopyShortcut?.onCopyKeyDown = { [weak self] in copySource = self?.queueCopySource }
+        queueCopyShortcut?.onInvoke = { [weak self] in
+            defer { copySource = nil }
+            guard let self, let source = copySource, queueCopySource == source else { return }
+            switch source {
+            case .card(let target):
+                guard let panel else { return }
+                Task { @MainActor [weak self, weak panel] in
+                    guard self?.queueCopySource == source else { return }
+                    await panel?.state.enqueueSelection(target)
+                }
+            case .external(let target):
+                captureSession.copySelectionToQueue(from: target, while: { [weak self] in self?.queueCopySource == source })
+            }
+        }
+        captureSession.onQueueCopyNotice = { [weak self] message in
+            guard let screen = NSScreen.main else { return }
+            self?.queueCopyToast.show(message, centeredOn: screen.visibleFrame)
+        }
         // New text is translated in the background where Translate automatically is on, into the language quick access
         // would translate it into.
         captureSession.automaticTranslation = { [weak self] in
@@ -119,6 +143,7 @@ final class AppEnvironment {
         capture: captureSession.preferences,
         lifecycle: captureSession.maintenance?.settings,
         shortcut: shortcutCoordinator,
+        queueCopyShortcut: queueCopyShortcut,
         launchAtLogin: launchAtLogin,
         directPaste: DirectPasteSettingsModel(
             read: { [weak self] in self?.directPasteAccessState() },
@@ -241,8 +266,28 @@ final class AppEnvironment {
 
     var queueShortcutBindingStatus: PasteQueueShortcut.BindingStatus? { pasteQueueShortcut?.bindingStatus }
 
-    func showPasteQueue() {
+    private enum QueueCopySource: Equatable {
+        case card(QuickAccessState.CopyTarget)
+        case external(PasteTarget)
+    }
+
+    /// Nonactivating windows can have keyboard focus while macOS still calls the previous app frontmost.
+    private var queueCopySource: QueueCopySource? {
+        if let panel, panel.isSessionOpen {
+            guard let window = panel.window, window.isVisible, !panel.isHiddenForPaste, window.attachedSheet == nil,
+                  panel.state.commandReview == nil, panel.state.resultColumn == nil else { return nil }
+            if let keyWindow = NSApp.keyWindow, keyWindow.isVisible, keyWindow !== window { return nil }
+            return panel.state.copyTarget.map(QueueCopySource.card)
+        }
+        guard !NSApp.isActive, NSApp.keyWindow?.isVisible != true else { return nil }
+        return captureSession.queueCopyTarget.map(QueueCopySource.external)
+    }
+
+    func showPasteQueue(startCollectingIfOpening: Bool = true) {
         guard let coordinator = captureSession.pasteQueueCoordinator else { return }
+        if startCollectingIfOpening, pasteQueueWindow?.window?.isVisible != true, !coordinator.queue.isCollecting {
+            _ = coordinator.queue.startCollecting()
+        }
         if pasteQueueWindow == nil {
             pasteQueueWindow = PasteQueuePanelController(coordinator: coordinator) { [weak self] in
                 self?.panelController.show()
@@ -254,17 +299,14 @@ final class AppEnvironment {
     private func showPromptTemplate(_ coordinator: TemplateUseCoordinator) {
         let window = promptTemplateWindow ?? PromptTemplateWindowController()
         promptTemplateWindow = window
-        window.show(coordinator)
+        let queueWindow = coordinator.formPresentation == .queueCompact ? pasteQueueWindow?.window : nil
+        window.show(coordinator, adjacentTo: queueWindow)
     }
 
     func togglePasteQueueCollection() {
         guard let queue = captureSession.pasteQueue else { return }
         if queue.isCollecting { queue.pauseCollecting() } else { _ = queue.startCollecting() }
-        showPasteQueue()
-    }
-
-    var pasteQueueMenuState: (count: Int, collecting: Bool)? {
-        captureSession.pasteQueue.map { ($0.entries.count, $0.isCollecting) }
+        showPasteQueue(startCollectingIfOpening: false)
     }
 
     var canExportLibrary: Bool {

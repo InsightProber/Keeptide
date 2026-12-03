@@ -80,7 +80,9 @@ final class LibraryUITests: XCTestCase {
         if !picker.exists { library.buttons["ToggleInspector"].click() }
         XCTAssertTrue(picker.waitForExistence(timeout: 5), app.debugDescription)
         picker.click()
-        let templateKind = picker.menuItems["Prompt Template"]
+        let englishTemplateKind = picker.menuItems["Prompt Template"]
+        let chineseTemplateKind = picker.menuItems["Prompt 模板"]
+        let templateKind = englishTemplateKind.exists ? englishTemplateKind : chineseTemplateKind
         XCTAssertTrue(templateKind.waitForExistence(timeout: 5), app.debugDescription)
         templateKind.click()
         app.typeKey("s", modifierFlags: .command)
@@ -93,9 +95,12 @@ final class LibraryUITests: XCTestCase {
         XCTAssertTrue(field.waitForExistence(timeout: 8), app.debugDescription)
         field.click()
         field.typeText("Ada")
+        let preview = form.textViews["PromptTemplatePreview"].firstMatch
+        XCTAssertTrue(preview.waitForExistence(timeout: 5), app.debugDescription)
+        XCTAssertEqual(preview.value as? String, "Ada / Ada")
         let copy = form.buttons["PromptTemplatePrimaryAction"]
         XCTAssertTrue(copy.waitForExistence(timeout: 5), app.debugDescription)
-        XCTAssertEqual(copy.label, "Copy")
+        XCTAssertTrue(["Copy", "复制"].contains(copy.label), copy.label)
         copy.click()
 
         host.activate()

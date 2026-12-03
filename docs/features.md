@@ -47,11 +47,21 @@ the template directly from Quick Access to fill it for the target app, or use
 **Fill and Copy…** in the library. A template added to the paste queue asks for
 its values when you use that row.
 
-Choose **Add to Paste Queue** for individual items, or turn on **Collect new
-copies** in the queue panel while copying a sequence. Choose **First added
-first** or **Last added first** to set the order. Click any row to paste it
-ahead of the others. When Keeptide can only copy, the row stays available for
-a manual paste. Ending the queue clears the session.
+Press ⇧⌘C in the source app to copy its selection directly into the queue, even
+when the queue window is closed. This shortcut uses the same send-keys
+permission as direct paste and can be changed in Settings. In Quick Access
+the same shortcut adds the selected card. Its hover button and action menu
+also offer **Add to Paste Queue**.
+
+Open **Paste Queue** from the menu bar to start collecting ordinary copies.
+Each new ⌘C in the source app adds an item. Drag the floating window by its
+header to keep it next to your work. It stays open independently of Quick
+Access. Pause collection to copy normally without adding more items, or close
+the window to pause and keep the queue for later.
+
+Choose first-added-first or last-added-first to set the order. Click any row
+to paste it ahead of the others. When Keeptide can only copy, the row stays
+available for a manual paste. Ending the queue clears the session.
 
 Space opens a preview over the stationary quick-access band, with a brief zoom
 that respects Reduce Motion. Its close button, a click on the exposed band, or

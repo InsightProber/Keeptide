@@ -1058,7 +1058,11 @@ final class AppLaunchTests: XCTestCase {
         let notice = toolbar.captureNoticeLabel
         func moreMenu() throws -> [String] {
             toolbar.moreButton.performClick(nil)
-            return try XCTUnwrap(menus.last).items.map { $0.isSeparatorItem ? "—" : $0.title }
+            let menu = try XCTUnwrap(menus.last)
+            if let details = menu.items.first(where: { $0.identifier?.rawValue == "QuickAccessMoreActions" })?.submenu {
+                return details.items.suffix(2).map(\.title)
+            }
+            return menu.items.map { $0.isSeparatorItem ? "—" : $0.title }
         }
 
         // While new copies are kept, the toolbar says nothing about them, and ⋯ has nothing to turn on.
@@ -1184,7 +1188,7 @@ final class AppLaunchTests: XCTestCase {
         // While new copies are kept, the menu has no switch and says nothing about them.
         func items(saying line: String) -> [String] {
             ["Open Quick Access", "Open Library", "Settings…", "Show Welcome", "—",
-             "Show Paste Queue (0)", "Collect New Copies", "—", line,
+             "Paste Queue · 0", "Collect new copies", "Use order", "Show Queue Window", "—", line,
              "iCloud: Not available in this build", "—",
              "Global shortcut disabled for this test run — open Quick Access here", "—", "Quit Keeptide"]
         }
@@ -1470,7 +1474,7 @@ final class AppLaunchTests: XCTestCase {
         }
         // Every item that acts on the library window is kept from it, those the panel has commands of its own for too.
         XCTAssertEqual(taken, ["New Snippet", "New Collection…", "Save", "Find in Note…", "Search Library…",
-                               "Copy Entire Item", "Show Sidebar", "Show Inspector", "Previous List", "Next List",
+                               "Show Sidebar", "Show Inspector", "Previous List", "Next List",
                                "Choose List…", "Add to Favorites", "Add to Collection…", "Extract Text", "Translate",
                                "Move to Recently Deleted"])
         // The others act elsewhere: the app takes Settings… and Quit, the search field's text Cut, Copy, Paste and
@@ -1756,16 +1760,21 @@ final class AppLaunchTests: XCTestCase {
         var menus: [NSMenu] = []
         controller.presentMoreMenu = { menu, _, _ in menus.append(menu) }
 
-        // Open Library closes the panel, then opens the Library.
-        toolbar.moreButton.performClick(nil)
-        try XCTUnwrap(menus.last).performActionForItem(at: 0)
+        func choose(_ title: String) throws {
+            toolbar.moreButton.performClick(nil)
+            let menu = try XCTUnwrap(menus.last)
+            let detail = menu.items.first { $0.identifier?.rawValue == "QuickAccessMoreActions" }?.submenu ?? menu
+            let index = detail.indexOfItem(withTitle: title)
+            XCTAssertGreaterThanOrEqual(index, 0)
+            if index >= 0 { detail.performActionForItem(at: index) }
+        }
+        try choose("Open Library")
         XCTAssertFalse(controller.isSessionOpen)
         XCTAssertEqual(ran, ["library, panel open: false"])
 
         // Settings… does the same for Settings.
         controller.show()
-        toolbar.moreButton.performClick(nil)
-        try XCTUnwrap(menus.last).performActionForItem(at: 1)
+        try choose("Settings…")
         XCTAssertFalse(controller.isSessionOpen)
         XCTAssertEqual(ran, ["library, panel open: false", "settings, panel open: false"])
     }
@@ -2249,6 +2258,52 @@ final class AppLaunchTests: XCTestCase {
         XCTAssertTrue(controller.isSessionOpen)
         window.sendEvent(try key(kVK_Escape, "\u{1B}", windowNumber: window.windowNumber, isARepeat: true))
         XCTAssertTrue(controller.isSessionOpen)
+    }
+
+    func testRenderResultColumnsOverQuickAccess() async throws {
+        guard ProcessInfo.processInfo.environment["KEEPTIDE_SNAPSHOT_DIR"] != nil else {
+            throw XCTSkip("Enable native visual evidence to render the result columns.")
+        }
+        let words = "周报记录\n本周完成了桌面界面设计与验收。"
+        let document = NSImage(size: NSSize(width: 640, height: 320), flipped: true) { rect in
+            NSColor.white.setFill()
+            rect.fill()
+            (words as NSString).draw(at: NSPoint(x: 32, y: 40), withAttributes: [
+                .font: NSFont.systemFont(ofSize: 24), .foregroundColor: NSColor.black,
+            ])
+            return true
+        }
+        let bitmap = try XCTUnwrap(document.tiffRepresentation.flatMap(NSBitmapImageRep.init(data:)))
+        let png = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
+        let english = "This week we completed the desktop interface design and acceptance review."
+        let translator = ScriptedTranslator()
+        let (panel, recognizer) = try await makeTextPanel(imageData: png, translator: translator, textBody: english,
+                                                        includesPreviews: true)
+        let window = try XCTUnwrap(panel.window)
+        window.appearance = NSAppearance(named: .darkAqua)
+        func snapshot(_ name: String) async throws {
+            try await Task.sleep(for: .milliseconds(350))
+            let image = try await WorkflowWindowSnapshot.png(of: window)
+            let attachment = XCTAttachment(data: image, uniformTypeIdentifier: "public.png")
+            attachment.name = name
+            attachment.lifetime = .keepAlways
+            add(attachment)
+        }
+
+        panel.perform(.showTextInImage)
+        try await startedSource(recognizer, 0).send(.started(GenerationInfo(engine: "On this Mac")),
+                                                    .delta(words), .finished(.completed))
+        try await SearchTestSupport.waitUntil { panel.state.textColumnResult != nil && panel.state.preview != nil }
+        try await snapshot("12-quick-ocr")
+        panel.perform(.escape)
+        panel.perform(.escape)
+        let text = try XCTUnwrap(panel.state.selection.rows.first { $0.kind == .text })
+        panel.state.select(text.id)
+        panel.perform(.showTranslation)
+        try await startedTranslation(translator, 0).send(.started(GenerationInfo(engine: "On this Mac")),
+                                                        .delta("本周完成了桌面界面设计与验收。"), .finished(.completed))
+        try await SearchTestSupport.waitUntil { panel.state.translationColumnResult != nil }
+        try await snapshot("13-quick-translation")
     }
 
     func testShiftCommandTShowsTheTextBesideTheImageAndEscapeClosesTheColumnFirst() async throws {
@@ -7014,7 +7069,7 @@ final class AppLaunchTests: XCTestCase {
                            collections: (any QuickAccessCollections)? = nil,
                            preferences: QuickAccessPreferences? = nil,
                            lifecycle: (any QuickAccessLifecycle)? = nil,
-                           derivedText: DerivedTextCoordinator? = nil) throws -> PanelController {
+                           derivedText: DerivedTextCoordinator? = nil, includesPreviews: Bool = false) throws -> PanelController {
         let repository = ContentRepository(controller: harness.controller)
         let derivedTextStore = DerivedTextStore(controller: harness.controller)
         let paste = PasteService(pasteboard: pasteboard, read: { try await repository.read($0) },
@@ -7022,7 +7077,8 @@ final class AppLaunchTests: XCTestCase {
                                  readDerivedText: { try await derivedTextStore.result(for: $0, operation: $1) })
         // A paste the panel could not hide for stops a debug build; here it fails the test instead.
         paste.reportProgrammingError = { XCTFail("Programming error: \($0)") }
-        let services = QuickAccessServices(repository: repository, search: search ?? harness.service, paste: paste,
+        let preview = includesPreviews ? PreviewService(read: { try await repository.read($0) }) : nil
+        let services = QuickAccessServices(repository: repository, search: search ?? harness.service, paste: paste, preview: preview,
                                            usage: usage, library: library, collections: collections,
                                            collectionChanges: collections as? any QuickAccessCollectionChanges,
                                            lifecycle: lifecycle, derivedText: derivedText)
@@ -7115,7 +7171,8 @@ final class AppLaunchTests: XCTestCase {
                                keepsUnderAnotherGeneration: Bool = false, system: DirectPasteSystem = .unavailable,
                                secondImage: [(String, Data)]? = nil,
                                translator: ScriptedTranslator = ScriptedTranslator(),
-                               textBody: String? = nil, preferences: QuickAccessPreferences? = nil)
+                               textBody: String? = nil, preferences: QuickAccessPreferences? = nil,
+                               includesPreviews: Bool = false)
         async throws -> (PanelController, ScriptedRecognizer) {
         let harness = try SearchHarness.make(in: self)
         let board = NSPasteboard.withUniqueName()
@@ -7143,7 +7200,7 @@ final class AppLaunchTests: XCTestCase {
         let controller = try makePanel(over: harness, pasteboard: board,
                                        visibleFrame: NSRect(x: 0, y: 0, width: 1440, height: 900), system: system,
                                        library: LibraryService(controller: harness.controller),
-                                       preferences: preferences, derivedText: derivedText)
+                                       preferences: preferences, derivedText: derivedText, includesPreviews: includesPreviews)
         controller.show()
         addTeardownBlock { controller.close() }
         let count = 1 + (newestIsImage ? 1 : 0) + (secondImage == nil ? 0 : 1)
@@ -7443,12 +7500,11 @@ final class AppLaunchTests: XCTestCase {
         ))
     }
 
-    /// ⇧⌘N New Collection…, ⇧⌘F Search Library…, ⇧⌘C Copy Entire Item, ⌃⌘S Show Sidebar and ⌃⌘I Show Inspector: the
+    /// ⇧⌘N New Collection…, ⇧⌘F Search Library…, ⌃⌘S Show Sidebar and ⌃⌘I Show Inspector: the
     /// menu bar's library keys the panel has no command for.
     private func libraryOnlyKeys() throws -> [NSEvent] {
         [try key(kVK_ANSI_N, "N", modifiers: [.command, .shift]),
          try key(kVK_ANSI_F, "F", modifiers: [.command, .shift]),
-         try key(kVK_ANSI_C, "C", modifiers: [.command, .shift]),
          try key(kVK_ANSI_S, "s", modifiers: [.control, .command]),
          try key(kVK_ANSI_I, "i", modifiers: [.control, .command])]
     }

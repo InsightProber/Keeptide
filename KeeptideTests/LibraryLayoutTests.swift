@@ -59,18 +59,23 @@ final class LibraryLayoutTests: XCTestCase {
                 $0.accessibilityIdentifier() == "SnippetBodyTextView" && $0.string == body
             }
         }
-        let editor = try XCTUnwrap(views(NSTextView.self, in: window.contentView).first {
-            $0.accessibilityIdentifier() == "SnippetBodyTextView"
-        })
-        let titleField = try XCTUnwrap(views(NSTextField.self, in: window.contentView).first {
-            $0.stringValue == title
-        })
+        func bodyEditor() -> NSTextView? {
+            views(NSTextView.self, in: window.contentView).first {
+                $0.accessibilityIdentifier() == "SnippetBodyTextView"
+            }
+        }
+        func titleField() -> NSTextField? {
+            views(NSTextField.self, in: window.contentView).first {
+                $0.accessibilityIdentifier() == "SnippetTitleEditor"
+            }
+        }
         // The note is in the inspector, closed until it is asked for; a clip has none.
         func noteFields() -> [NSTextField] {
-            views(NSTextField.self, in: window.contentView).filter { $0.placeholderString == "Optional note" }
+            views(NSTextField.self, in: window.contentView).filter {
+                $0.accessibilityIdentifier() == "SnippetNoteEditor"
+            }
         }
         XCTAssertTrue(noteFields().isEmpty)
-        var noteField: NSTextField?
         if !readOnly {
             // The inspector slides in from the trailing edge.
             controller.toggleLibraryInspector(nil)
@@ -79,7 +84,6 @@ final class LibraryLayoutTests: XCTestCase {
                 guard let field = noteFields().first, let content = window.contentView else { return false }
                 return field.convert(field.bounds, to: content).maxX <= content.bounds.width
             }
-            noteField = noteFields().first
         }
 
         for width: CGFloat in [1_120, 840, 1_400, 1_120] {
@@ -88,10 +92,22 @@ final class LibraryLayoutTests: XCTestCase {
             // Wait for SwiftUI's resize proposal and automatic sidebar transition.
             try await SearchTestSupport.waitUntil {
                 window.contentView?.layoutSubtreeIfNeeded()
-                return window.contentView?.bounds.width == width
-                    && (editor.enclosingScrollView?.bounds.width ?? 0) > 0
+                guard let content = window.contentView,
+                      content.bounds.width == width,
+                      let bodyScrollView = bodyEditor()?.enclosingScrollView,
+                      bodyScrollView.bounds.width > 0,
+                      let currentTitleField = titleField()
+                else { return false }
+                let stableViews = [currentTitleField, noteFields().first, bodyScrollView].compactMap { $0 }
+                return stableViews.allSatisfy {
+                    let rect = $0.convert($0.bounds, to: content)
+                    return rect.minX >= 0 && rect.maxX <= width
+                }
             }
-            for view in [titleField, noteField, try XCTUnwrap(editor.enclosingScrollView)].compactMap({ $0 }) {
+            let editor = try XCTUnwrap(bodyEditor())
+            let currentTitleField = try XCTUnwrap(titleField())
+            let noteField = noteFields().first
+            for view in [currentTitleField, noteField, try XCTUnwrap(editor.enclosingScrollView)].compactMap({ $0 }) {
                 let rect = view.convert(view.bounds, to: window.contentView)
                 XCTAssertGreaterThanOrEqual(rect.minX, 0, "\(width): \(rect)")
                 XCTAssertLessThanOrEqual(rect.maxX, width, "\(width): \(rect)")
@@ -99,7 +115,7 @@ final class LibraryLayoutTests: XCTestCase {
             }
             XCTAssertGreaterThanOrEqual(editor.visibleRect.width, editor.bounds.width - 1)
             XCTAssertEqual(editor.string, body)
-            XCTAssertEqual(titleField.stringValue, title)
+            XCTAssertEqual(currentTitleField.stringValue, title)
             if let noteField { XCTAssertEqual(noteField.stringValue, note) }
             if readOnly, width == 840 || width == 1_400 {
                 let content = try XCTUnwrap(window.contentView)
@@ -196,10 +212,15 @@ final class LibraryLayoutTests: XCTestCase {
         let sections = LibrarySidebar.sections(collections: [(prompts, "Prompts")])
 
         XCTAssertEqual(sections.map { $0.map(\.title) },
-                       [["Recent Clips"], ["All Snippets", "Favorites"], ["Prompts", "Unfiled"], ["Recently Deleted"]])
+                       [[WorkflowText.value("Recent Clips", "最近记录")],
+                        [WorkflowText.value("All Snippets", "全部片段"), WorkflowText.value("Favorites", "收藏")],
+                        ["Prompts", WorkflowText.value("Unfiled", "未分类")],
+                        [WorkflowText.value("Recently Deleted", "最近删除")]])
         XCTAssertEqual(Array(sections.joined().map(\.scope)), LibrarySidebar.scopes(collections: [prompts]))
         XCTAssertEqual(LibrarySidebar.sections(collections: []).map { $0.map(\.title) },
-                       [["Recent Clips"], ["All Snippets", "Favorites"], ["Recently Deleted"]])
+                       [[WorkflowText.value("Recent Clips", "最近记录")],
+                        [WorkflowText.value("All Snippets", "全部片段"), WorkflowText.value("Favorites", "收藏")],
+                        [WorkflowText.value("Recently Deleted", "最近删除")]])
     }
 
     func testRowsSayTheTimeTheirListIsOrderedBy() {
@@ -298,12 +319,14 @@ final class LibraryLayoutTests: XCTestCase {
         addTeardownBlock { @MainActor in window.close() }
         window.makeKeyAndOrderFront(nil)
 
-        try await waitUntilLaidOut(window) { window.subtitle == "Recent Clips" }
+        let recent = WorkflowText.value("Recent Clips", "最近记录")
+        let all = WorkflowText.value("All Snippets", "全部片段")
+        try await waitUntilLaidOut(window) { window.subtitle == recent }
         controller.selectNextList(nil)
-        try await waitUntilLaidOut(window) { window.subtitle == "All Snippets" }
-        XCTAssertEqual(window.title, "Keeptide Library")
+        try await waitUntilLaidOut(window) { window.subtitle == all }
+        XCTAssertEqual(window.title, WorkflowText.value("Keeptide Library", "Keeptide 资料库"))
         controller.selectPreviousList(nil)
-        try await waitUntilLaidOut(window) { window.subtitle == "Recent Clips" }
+        try await waitUntilLaidOut(window) { window.subtitle == recent }
     }
 
     func testSwiftUIsToolbarBridgeWritesTheListAsTheSubtitleToo() async throws {
@@ -319,10 +342,12 @@ final class LibraryLayoutTests: XCTestCase {
         addTeardownBlock { @MainActor in window.close() }
         window.makeKeyAndOrderFront(nil)
 
-        try await waitUntilLaidOut(window) { window.subtitle == "Recent Clips" }
+        let recent = WorkflowText.value("Recent Clips", "最近记录")
+        let all = WorkflowText.value("All Snippets", "全部片段")
+        try await waitUntilLaidOut(window) { window.subtitle == recent }
         controller.selectNextList(nil)
-        try await waitUntilLaidOut(window) { window.subtitle == "All Snippets" }
-        XCTAssertEqual(window.title, "Keeptide Library")
+        try await waitUntilLaidOut(window) { window.subtitle == all }
+        XCTAssertEqual(window.title, WorkflowText.value("Keeptide Library", "Keeptide 资料库"))
     }
 
     func testChooseListPutsTheKeyboardOnTheSidebarWhileItShows() async throws {
@@ -332,7 +357,9 @@ final class LibraryLayoutTests: XCTestCase {
         let window = try XCTUnwrap(controller.window)
         addTeardownBlock { @MainActor in window.close() }
         window.makeKeyAndOrderFront(nil)
-        try await waitUntilLaidOut(window) { window.subtitle == "Recent Clips" }
+        try await waitUntilLaidOut(window) {
+            window.subtitle == WorkflowText.value("Recent Clips", "最近记录")
+        }
         window.makeFirstResponder(nil)
         XCTAssertFalse(window.firstResponder is NSOutlineView)
 
@@ -348,7 +375,9 @@ final class LibraryLayoutTests: XCTestCase {
         let window = try XCTUnwrap(controller.window)
         addTeardownBlock { @MainActor in window.close() }
         window.makeKeyAndOrderFront(nil)
-        try await waitUntilLaidOut(window) { window.subtitle == "Recent Clips" }
+        try await waitUntilLaidOut(window) {
+            window.subtitle == WorkflowText.value("Recent Clips", "最近记录")
+        }
         XCTAssertNil(controller.listMenuAnchor(), "The sidebar chooses lists while it shows")
 
         controller.toggleLibrarySidebar(nil)
@@ -359,16 +388,22 @@ final class LibraryLayoutTests: XCTestCase {
         XCTAssertTrue(controller.listMenuAnchor(byHelp: false) === controller.listMenuAnchor())
         let menu = controller.makeListMenu()
         XCTAssertEqual(menu.items.filter { !$0.isSeparatorItem }.map(\.title),
-                       ["Recent Clips", "All Snippets", "Favorites", "Recently Deleted", "New Collection…"])
-        XCTAssertEqual(menu.items.filter { $0.state == .on }.map(\.title), ["Recent Clips"])
+                       [WorkflowText.value("Recent Clips", "最近记录"),
+                        WorkflowText.value("All Snippets", "全部片段"),
+                        WorkflowText.value("Favorites", "收藏"),
+                        WorkflowText.value("Recently Deleted", "最近删除"), "New Collection…"])
+        XCTAssertEqual(menu.items.filter { $0.state == .on }.compactMap { $0.representedObject as? LibraryScope },
+                       [.recentClips])
         // The lists share one action; each has its own identifier, or a click found by title lands on the first.
         let lists = menu.items.filter { $0.representedObject is LibraryScope }
         XCTAssertEqual(Set(lists.compactMap(\.identifier)).count, lists.count)
 
         // Choosing from it chooses the list, as the sidebar would.
-        let favorites = try XCTUnwrap(menu.items.first { $0.title == "Favorites" })
+        let favorites = try XCTUnwrap(menu.items.first { ($0.representedObject as? LibraryScope) == .favorites })
         menu.performActionForItem(at: try XCTUnwrap(menu.items.firstIndex(of: favorites)))
-        try await waitUntilLaidOut(window) { window.subtitle == "Favorites" }
+        try await waitUntilLaidOut(window) {
+            window.subtitle == WorkflowText.value("Favorites", "收藏")
+        }
     }
 
     func testSearchingAgainFocusesTheSearchFieldItLeft() async throws {
@@ -378,7 +413,9 @@ final class LibraryLayoutTests: XCTestCase {
         let window = try XCTUnwrap(controller.window)
         addTeardownBlock { @MainActor in window.close() }
         window.makeKeyAndOrderFront(nil)
-        try await waitUntilLaidOut(window) { window.subtitle == "Recent Clips" }
+        try await waitUntilLaidOut(window) {
+            window.subtitle == WorkflowText.value("Recent Clips", "最近记录")
+        }
         func searchIsFocused() -> Bool {
             guard let editor = window.firstResponder as? NSTextView else { return false }
             return editor.delegate is NSSearchField
@@ -406,7 +443,8 @@ final class LibraryLayoutTests: XCTestCase {
             window.contentView?.layoutSubtreeIfNeeded()
             // Before the library opens, the sidebar is the window's only outline.
             sidebar = self.views(NSOutlineView.self, in: window.contentView).first
-            return sidebar?.selectedRowIndexes.isEmpty == false && window.subtitle == "Recent Clips"
+            return sidebar?.selectedRowIndexes.isEmpty == false
+                && window.subtitle == WorkflowText.value("Recent Clips", "最近记录")
         }
         let outline = try XCTUnwrap(sidebar)
         let selected = outline.selectedRowIndexes
@@ -414,7 +452,7 @@ final class LibraryLayoutTests: XCTestCase {
         outline.deselectAll(nil)
 
         try await waitUntilLaidOut(window) { outline.selectedRowIndexes == selected }
-        XCTAssertEqual(window.subtitle, "Recent Clips")
+        XCTAssertEqual(window.subtitle, WorkflowText.value("Recent Clips", "最近记录"))
     }
 
     func testLibraryEnablesOnlyToolbarSceneBridging() throws {
@@ -423,7 +461,7 @@ final class LibraryLayoutTests: XCTestCase {
         let hosting = try XCTUnwrap(content.children.first as? NSHostingController<LibraryView>)
 
         XCTAssertEqual(hosting.sceneBridgingOptions, .toolbars)
-        XCTAssertEqual(controller.window?.title, "Keeptide Library")
+        XCTAssertEqual(controller.window?.title, WorkflowText.value("Keeptide Library", "Keeptide 资料库"))
         XCTAssertEqual(controller.window?.contentView?.frame.size, NSSize(width: 1_120, height: 740))
     }
 

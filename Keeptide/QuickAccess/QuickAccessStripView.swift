@@ -17,6 +17,13 @@ import SwiftUI
 @MainActor
 final class QuickAccessStripView: NSView {
     var onSelect: ((QuickAccessRow.ID) -> Void)?
+    var onEnqueue: ((QuickAccessRow.ID) -> Void)?
+    var queuedRefs: Set<ContentRef> = [] {
+        didSet {
+            guard oldValue != queuedRefs else { return }
+            for (row, host) in frames { host.isQueued = queuedRefs.contains(row.ref) }
+        }
+    }
     var onCommand: ((QuickAccessCommand) -> Void)?
     /// A double click asks to act on its clip as Return does, or as ⇧Return does when the second click held ⇧ (`true`).
     var onActivate: ((QuickAccessRow.ID, Bool) -> Void)?
@@ -457,6 +464,8 @@ final class QuickAccessStripView: NSView {
                 host = addFrame(view)
             }
             frames[row.id] = host
+            host.onEnqueue = onEnqueue
+            host.isQueued = queuedRefs.contains(row.ref)
             host.show(view, for: row, applicationName: row.sourceApp.flatMap(applicationNames.name(for:)),
                       isHovered: row.id == hovered)
             let push = StripLayout.push(of: index, selected: selectedIndex, metrics)
@@ -842,7 +851,13 @@ final class QuickAccessStripView: NSView {
 
     /// The frames' drawing never takes the pointer: clicks, menus, scrolling and hovering all come here.
     override func hitTest(_ point: NSPoint) -> NSView? {
-        super.hitTest(point) == nil ? nil : self
+        guard super.hitTest(point) != nil else { return nil }
+        let inStrip = convert(point, from: superview)
+        if let hovered, let host = frames[hovered], !host.queueButton.isHidden, host.queueButton.isEnabled,
+           host.queueButton.bounds.contains(host.queueButton.convert(inStrip, from: self)) {
+            return host.queueButton
+        }
+        return self
     }
 
     /// A click that the system counts as one more of a run continues the strip's run when the strip took the run's
@@ -1012,6 +1027,9 @@ final class QuickAccessStripView: NSView {
 private final class StripFrameHost: NSView {
     private let drawing: NSHostingView<StripFrameView>
     private let wash = HoverWash()
+    let queueButton = NSButton()
+    var onEnqueue: ((QuickAccessRow.ID) -> Void)?
+    var isQueued = false { didSet { if oldValue != isQueued { updateQueueButton() } } }
     private var row: QuickAccessRow?
     private var applicationName: String?
     private(set) var placedIndex = -1
@@ -1083,6 +1101,42 @@ private final class StripFrameHost: NSView {
         wash.isHidden = true
         addSubview(drawing)
         addSubview(wash)
+        queueButton.isBordered = false
+        queueButton.wantsLayer = true
+        queueButton.layer?.cornerRadius = 7
+        queueButton.layer?.backgroundColor = NSColor.controlAccentColor.cgColor
+        queueButton.contentTintColor = .white
+        queueButton.controlSize = .small
+        queueButton.imagePosition = .imageLeading
+        queueButton.target = self
+        queueButton.action = #selector(addToQueue)
+        queueButton.setAccessibilityIdentifier("QuickAccessCardAddToQueue")
+        queueButton.title = WorkflowText.value("Add to Queue", "加入粘贴队列")
+        queueButton.image = NSImage(systemSymbolName: "plus", accessibilityDescription: nil)
+        addSubview(queueButton)
+        updateQueueButton()
+    }
+
+    @objc private func addToQueue() {
+        if let row { onEnqueue?(row.id) }
+    }
+
+    private func updateQueueButton() {
+        queueButton.isHidden = onEnqueue == nil || isQueued || !isHovered
+        var view = drawing.rootView
+        if view.isInPasteQueue != isQueued || view.showsQueueButton != !queueButton.isHidden {
+            view.isInPasteQueue = isQueued
+            view.showsQueueButton = !queueButton.isHidden
+            drawing.rootView = view
+        }
+        positionQueueButton()
+    }
+
+    private func positionQueueButton() {
+        let size = queueButton.fittingSize
+        let width = min(size.width + 12, max(0, bounds.width - 12))
+        queueButton.frame = NSRect(x: max(4, bounds.width - width - 7), y: 5, width: width,
+                                   height: max(size.height, 22))
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
@@ -1091,6 +1145,7 @@ private final class StripFrameHost: NSView {
         get { !wash.isHidden }
         set {
             wash.isHidden = !newValue
+            updateQueueButton()
             // The wash takes its color when it is drawn, which it never is while hidden.
             if newValue { wash.needsDisplay = true }
         }
@@ -1105,7 +1160,10 @@ private final class StripFrameHost: NSView {
         let shown = drawing.rootView
         if view.content != shown.content || view.isSelected != shown.isSelected || view.metrics != shown.metrics
             || view.accent != shown.accent || view.applicationIcon !== shown.applicationIcon {
-            drawing.rootView = view
+            var next = view
+            next.isInPasteQueue = isQueued
+            next.showsQueueButton = !queueButton.isHidden
+            drawing.rootView = next
         }
     }
 
@@ -1113,6 +1171,7 @@ private final class StripFrameHost: NSView {
         super.setFrameSize(newSize)
         drawing.frame = bounds
         wash.frame = bounds
+        positionQueueButton()
         applyScale()
     }
 
@@ -1135,7 +1194,8 @@ private final class StripFrameHost: NSView {
             ? "Snippet" + (content.collection.map { " in \($0.name)" } ?? "") + (content.isFavorite ? ", favorite" : "")
             : row.kind.accessibilityName
         let card = [what, when, applicationName.map { "from \($0)" }, content.info.map(ClipInfoFormatter.spoken)]
-        let marks = [(row.savedAsMemo, "Saved as Snippet"), (row.isPartiallyIndexed, "Partially indexed"),
+        let marks = [(isQueued, WorkflowText.value("In queue", "已加入队列")),
+                     (row.savedAsMemo, "Saved as Snippet"), (row.isPartiallyIndexed, "Partially indexed"),
                      (row.isTextUnavailable, "Text unavailable")].filter { $0.0 }.map { $0.1 }
             + [content.textMark?.spoken, content.translationMark?.spoken].compactMap { $0 }
         return ([card.compactMap { $0 }.joined(separator: ", ") + ": " + content.accessibilityTitle] + marks)

@@ -129,8 +129,15 @@ struct StripFrameContent: Equatable {
     /// Whether a memo is a favorite.
     var isFavorite = false
 
-    /// The header's first line: the kind of a clip, or "Snippet" for a memo.
-    var bandName: String { facet == .memo ? "Snippet" : kind.accessibilityName }
+    /// The header's first line: the kind of a clip, or a snippet and its first collection. A snippet's title and
+    /// summary already occupy the body, so its header carries stable classification instead of repeating recency.
+    var bandName: String {
+        guard facet == .memo else { return kind.accessibilityName }
+        let snippet = WorkflowText.value("Snippet", "片段")
+        guard let collection else { return snippet }
+        let name = moreCollections > 0 ? "\(collection.name) +\(moreCollections)" : collection.name
+        return "\(snippet) · \(name)"
+    }
     /// How long ago the clip was copied, as the header says it.
     var time: String
     /// A frequent clip's "Used N times", shown in the header in place of its time; nil otherwise.
@@ -167,7 +174,11 @@ struct StripFrameContent: Equatable {
     /// The header's second line, left to right: the time, or how often a frequent clip was used, then a memo's
     /// collection, then the marks, and how many more items there are.
     var headerLine: [StripHeaderItem] {
-        [uses.map(StripHeaderItem.uses) ?? .time(time)]
+        if facet == .memo {
+            return markers.map(StripHeaderItem.marker)
+                + (extraItems > 0 ? [.extraItems(extraItems)] : [])
+        }
+        return [uses.map(StripHeaderItem.uses) ?? .time(time)]
             + (collection.map {
                 [.collection(name: moreCollections > 0 ? "\($0.name) +\(moreCollections)" : $0.name, color: $0.color)]
             } ?? [])
@@ -417,6 +428,8 @@ struct StripFrameView: View {
     /// The card's colour, which washes in from its top; nil for a neutral header.
     let accent: CardAccent?
     let isSelected: Bool
+    var isInPasteQueue = false
+    var showsQueueButton = false
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var contrast
@@ -644,20 +657,26 @@ struct StripFrameView: View {
 
     /// The text from the top left, as many lines as fill the middle, with the memo title in bold on the first.
     private func textBody(_ text: AttributedString, style: StripTextStyle) -> some View {
-        let lines = StripTypography.bodyLines(style, metrics: metrics, hasMemoTitle: content.memoTitle != nil)
-        return VStack(alignment: .leading, spacing: 0) {
+        let titleStyle = StripTextStyle(size: style.size + 3 * scale, lineHeight: style.lineHeight + 3 * scale)
+        let titleGap = content.memoTitle == nil ? 0 : 5 * scale
+        let padding = verticalPadding
+        let bodyHeight = metrics.contentSize.height - padding.top - padding.bottom
+            - (content.memoTitle == nil ? 0 : titleStyle.lineHeight + titleGap)
+        let lines = StripTypography.lines(in: bodyHeight, style: style)
+        return VStack(alignment: .leading, spacing: titleGap) {
             if let title = content.memoTitle {
                 Text(title)
-                    .font(.system(size: style.size, weight: .semibold))
-                    .lineHeight(.exact(points: style.lineHeight))
+                    .font(.system(size: titleStyle.size, weight: .semibold))
+                    .lineHeight(.exact(points: titleStyle.lineHeight))
                     .lineLimit(1)
+                    .foregroundStyle(Palette.text(isDark))
             }
             Text(marked(text))
                 .font(.system(size: style.size))
                 .lineHeight(.exact(points: style.lineHeight))
                 .lineLimit(lines)
+                .foregroundStyle(content.memoTitle == nil ? Palette.text(isDark) : Palette.meta(isDark))
         }
-        .foregroundStyle(Palette.text(isDark))
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .padding(.top, verticalPadding.top)
         .padding(.bottom, verticalPadding.bottom)
@@ -832,14 +851,15 @@ struct StripFrameView: View {
 
     /// The length, size, host or type of the clip, centred under a hairline.
     private var footer: some View {
-        Text(content.info ?? "")
+        Text(isInPasteQueue ? WorkflowText.value("In queue", "已加入队列") : (content.info ?? ""))
             .font(.system(size: 11))
             .monospacedDigit()
             .lineLimit(1)
             .truncationMode(.middle)
             .foregroundStyle(footerText)
             .padding(.horizontal, textPadding)
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .opacity(showsQueueButton ? 0 : 1)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: isInPasteQueue ? .leading : .center)
             .overlay(alignment: .top) {
                 Rectangle()
                     .fill(Palette.separator(isDark))
@@ -1171,8 +1191,10 @@ enum QuickAccessRowContent {
     /// from a clock that ran ahead), then "2 min. ago", "Yesterday" and so on. Spoken, the units are whole words:
     /// "2 minutes ago".
     nonisolated static func time(of date: Date, relativeTo now: Date = Date(), spoken: Bool = false,
-                                 locale: Locale = .current) -> String {
-        guard now.timeIntervalSince(date) >= 60 else { return "Just now" }
+                                 locale: Locale = WorkflowText.locale) -> String {
+        guard now.timeIntervalSince(date) >= 60 else {
+            return locale.identifier.lowercased().hasPrefix("zh") ? "刚刚" : "Just now"
+        }
         return Date.AnchoredRelativeFormatStyle(anchor: date, presentation: .named,
                                                 unitsStyle: spoken ? .wide : .abbreviated, locale: locale,
                                                 capitalizationContext: .beginningOfSentence).format(now)

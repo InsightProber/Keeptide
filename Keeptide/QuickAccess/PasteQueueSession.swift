@@ -19,12 +19,13 @@ struct PasteQueueEntry: Identifiable, Equatable, Sendable {
     let expectedMemoKind: MemoKind?
     let memoFingerprint: Data?
     let displayTitle: String
+    let displaySubtitle: String?
     let source: PasteQueueEntrySource
     let addedAt: Date
 
     init(id: UUID = UUID(), storeIdentity: StoreIdentity, ref: ContentRef, expectedKind: ContentKind,
          expectedMemoKind: MemoKind? = nil, memoFingerprint: Data? = nil,
-         displayTitle: String = "Paste Queue Item", source: PasteQueueEntrySource, addedAt: Date = Date()) {
+         displayTitle: String = "Paste Queue Item", displaySubtitle: String? = nil, source: PasteQueueEntrySource, addedAt: Date = Date()) {
         self.id = id
         self.storeIdentity = storeIdentity
         self.ref = ref
@@ -32,6 +33,9 @@ struct PasteQueueEntry: Identifiable, Equatable, Sendable {
         self.expectedMemoKind = expectedMemoKind
         self.memoFingerprint = memoFingerprint
         self.displayTitle = displayTitle
+        // Keep a bounded one-line preview alongside the entry. Delivery always resolves its original reference.
+        let excerpt = displaySubtitle.map { String($0.prefix(160)).split(whereSeparator: { $0.isWhitespace }).joined(separator: " ") }
+        self.displaySubtitle = excerpt.flatMap { $0.isEmpty || $0 == displayTitle ? nil : $0 }
         self.source = source
         self.addedAt = addedAt
     }

@@ -63,6 +63,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             shouldInstallHandler: launchConfiguration.shouldRegisterGlobalHotKey,
             registration: Self.shortcutRegistration(for: launchConfiguration)
         )
+        let queueCopyShortcut = GlobalShortcutCoordinator(
+            preferences: GlobalShortcutPreferences(defaults: preferencesDefaults, key: GlobalShortcutPreferences.queueCopyKey),
+            shouldInstallHandler: launchConfiguration.shouldRegisterGlobalHotKey && !launchConfiguration.usesSyntheticHotKey
+                && !launchConfiguration.shouldUseEphemeralApplicationState && launchConfiguration.captureTestSessionID == nil
+                && !launchConfiguration.shouldStartManualPasteQA,
+            registration: .system(resolveSemanticV: ShortcutKeyResolver.currentCommandC, copyToQueue: true)
+        )
         // The one place that wires direct paste to the system. A test session pastes only into the system test host.
         let launchAtLogin: any LaunchAtLoginControlling =
             launchConfiguration.shouldUseEphemeralApplicationState
@@ -75,6 +82,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             captureSession: captureSession,
             quickAccessPreferences: quickAccessPreferences,
             shortcutCoordinator: shortcutCoordinator,
+            queueCopyShortcut: queueCopyShortcut,
             launchAtLogin: launchAtLogin,
             onboardingPreferences: onboardingPreferences,
             linkPreviews: Self.makeLinkPreviews(for: launchConfiguration, preferences: quickAccessPreferences)
@@ -244,7 +252,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             showWelcome: { environment.showOnboarding() },
             showPasteQueue: { environment.showPasteQueue() },
             togglePasteQueueCollection: { environment.togglePasteQueueCollection() },
-            pasteQueueState: { environment.pasteQueueMenuState },
+            pasteQueueState: { environment.captureSession.pasteQueue },
             captureNotice: { environment.captureSession.captureNotice },
             canRequestQuit: canRequestQuit,
             shouldRegisterHotKey: launchConfiguration.shouldRegisterGlobalHotKey,

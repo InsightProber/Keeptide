@@ -5,6 +5,36 @@ import XCTest
 
 @MainActor
 final class GlobalShortcutTests: XCTestCase {
+    func testCopyToQueueUsesAnIndependentChoiceAndOneInvocationPerPress() {
+        let defaults = makeDefaults()
+        let quick = GlobalShortcutPreferences(defaults: defaults)
+        let queue = GlobalShortcutPreferences(defaults: defaults, key: GlobalShortcutPreferences.queueCopyKey)
+        let platform = ShortcutPlatformFake()
+        var registration = platform.registration
+        registration.isCopyToQueue = true
+        let coordinator = GlobalShortcutCoordinator(preferences: queue, registration: registration)
+        var calls = 0
+        coordinator.onInvoke = { calls += 1 }
+        XCTAssertEqual(queue.selection.copyToQueueDisplayName, "⇧⌘C")
+        XCTAssertEqual(coordinator.handle(signature: GlobalShortcutCoordinator.hotKeySignature, pressed: true),
+                       OSStatus(eventNotHandledErr))
+        let signature = GlobalShortcutCoordinator.queueCopySignature
+        _ = coordinator.handle(signature: signature, pressed: true)
+        _ = coordinator.handle(signature: signature, pressed: true)
+        XCTAssertEqual(calls, 0, "The physical C must be up before a plain Command-C is sent")
+        _ = coordinator.handle(signature: signature, pressed: false)
+        _ = coordinator.handle(signature: signature, pressed: true)
+        _ = coordinator.handle(signature: signature, pressed: false)
+        XCTAssertEqual(calls, 2)
+        XCTAssertTrue(coordinator.apply(.commandOptionV))
+        XCTAssertEqual(GlobalShortcutPreferences(defaults: defaults, key: GlobalShortcutPreferences.queueCopyKey)
+            .selection.copyToQueueDisplayName, "⌥⌘C")
+        XCTAssertEqual(quick.selection, .commandShiftV)
+        XCTAssertTrue(coordinator.apply(.disabled))
+        _ = coordinator.handle(signature: signature, pressed: true)
+        XCTAssertEqual(calls, 2)
+    }
+
     func testPreferencesDefaultAndCorruptFallbackDoNotRewriteStorage() {
         let defaults = makeDefaults()
         let fresh = GlobalShortcutPreferences(defaults: defaults)

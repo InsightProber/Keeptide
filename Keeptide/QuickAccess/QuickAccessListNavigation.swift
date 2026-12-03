@@ -362,7 +362,10 @@ final class QuickAccessListNavigation: NSView {
 @MainActor
 final class QuickAccessListSegments: NSView {
     static let padding: CGFloat = 3
-    let buttons = [QuickAccessSegmentButton(title: "All"), QuickAccessSegmentButton(title: "Snippets")]
+    let buttons = [
+        QuickAccessSegmentButton(title: WorkflowText.value("All", "全部"), identifier: "QuickAccessListAll"),
+        QuickAccessSegmentButton(title: WorkflowText.value("Snippets", "片段"), identifier: "QuickAccessListSnippets"),
+    ]
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -405,7 +408,7 @@ final class QuickAccessSegmentButton: NSButton {
     static let height: CGFloat = 24
     private static let padding: CGFloat = 11
 
-    init(title: String) {
+    init(title: String, identifier: String) {
         super.init(frame: .zero)
         self.title = title
         setButtonType(.pushOnPushOff)
@@ -414,7 +417,7 @@ final class QuickAccessSegmentButton: NSButton {
         // Clicking a segment leaves the keys where they are.
         refusesFirstResponder = true
         setAccessibilityRole(.radioButton)
-        setAccessibilityIdentifier("QuickAccessList\(title)")
+        setAccessibilityIdentifier(identifier)
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }

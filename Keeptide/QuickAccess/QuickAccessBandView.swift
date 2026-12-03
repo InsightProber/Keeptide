@@ -16,6 +16,7 @@ struct QuickAccessBandView: View {
         var previewGap = StripLayout.previewGap
         /// How far the band's bottom edge is above the panel's: the room its shadow has there.
         var roomBelow: CGFloat
+        var queueBarBottom: CGFloat? = nil
     }
 
     struct Actions {
@@ -28,6 +29,7 @@ struct QuickAccessBandView: View {
         let copyText: (String) -> Void
         /// Where the translation's title is, in the band, as it is laid out: the language menu opens below it.
         var languageTitleMoved: (CGRect) -> Void = { _ in }
+        var openQueue: () -> Void = {}
     }
 
     let layout: Layout
@@ -51,6 +53,11 @@ struct QuickAccessBandView: View {
     var body: some View {
         ZStack(alignment: .bottom) {
             band.padding(.bottom, layout.roomBelow)
+            if let bottom = layout.queueBarBottom, let queue = state.pasteQueue {
+                queueBar(queue)
+                    .frame(width: metrics.bandWidth - 20, height: 64)
+                    .padding(.bottom, bottom)
+            }
             if let size = layout.previewSize {
                 card.frame(width: size.width, height: size.height)
                     .offset(y: -(layout.roomBelow + StripLayout.bandHeight(metrics) + layout.previewGap))
@@ -58,6 +65,44 @@ struct QuickAccessBandView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+    }
+
+    private func queueBar(_ queue: PasteQueueSession) -> some View {
+        HStack(spacing: 18) {
+            Button(action: actions.openQueue) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(WorkflowText.value("Paste Queue", "粘贴队列")).font(.system(size: 14, weight: .semibold))
+                    Text(WorkflowText.value("\(queue.entries.count) items", "\(queue.entries.count) 项"))
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("QuickAccessOpenQueue")
+            if let entry = queue.nextEntry {
+                HStack(spacing: 8) {
+                    Image(systemName: "text.alignleft")
+                    Text(entry.displayTitle).lineLimit(1)
+                    Text(WorkflowText.value("Next", "下一项")).font(.caption).foregroundStyle(.secondary)
+                    Text("⌘V").font(.caption.monospaced())
+                }
+                .frame(maxWidth: 260, alignment: .leading).padding(9)
+                .background(.quaternary, in: RoundedRectangle(cornerRadius: 7))
+            }
+            Spacer(minLength: 0)
+            Picker(WorkflowText.value("Use order", "使用顺序"), selection: Binding(
+                get: { queue.order }, set: { queue.order = $0 }
+            )) {
+                Text(WorkflowText.value("First added first", "先加入先用")).tag(PasteQueueOrder.firstInFirstOut)
+                Text(WorkflowText.value("Last added first", "最后加入先用")).tag(PasteQueueOrder.lastInFirstOut)
+            }
+            .pickerStyle(.segmented)
+            .frame(maxWidth: 270)
+            .accessibilityIdentifier("QuickAccessQueueOrder")
+        }
+        .padding(.horizontal, 18)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 15))
+        .overlay(RoundedRectangle(cornerRadius: 15).strokeBorder(.secondary.opacity(0.36), lineWidth: 1))
     }
 
     // MARK: Band

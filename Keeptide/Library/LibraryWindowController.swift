@@ -32,7 +32,7 @@ final class LibraryWindowController: NSWindowController {
             backing: .buffered,
             defer: false
         )
-        window.title = "Keeptide Library"
+        window.title = WorkflowText.value("Keeptide Library", "Keeptide 资料库")
         window.identifier = NSUserInterfaceItemIdentifier("KeeptideLibraryWindow")
         window.setAccessibilityIdentifier("KeeptideLibraryWindow")
         window.isReleasedWhenClosed = false

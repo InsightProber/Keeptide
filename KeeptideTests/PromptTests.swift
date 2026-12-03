@@ -1,3 +1,4 @@
+import AppKit
 import XCTest
 @testable import Keeptide
 
@@ -207,10 +208,40 @@ final class PromptTests: XCTestCase {
 
 final class PromptTemplateTests: XCTestCase {
     func testFormActionsFollowTheActualDelivery() {
-        XCTAssertEqual(TemplateFormPolicy.primaryTitle(delivery: .paste), "Paste")
+        XCTAssertEqual(
+            TemplateFormPolicy.primaryTitle(delivery: .paste),
+            WorkflowText.value("Paste", "粘贴")
+        )
         XCTAssertTrue(TemplateFormPolicy.showsSecondaryCopy(delivery: .paste))
-        XCTAssertEqual(TemplateFormPolicy.primaryTitle(delivery: .copy), "Copy")
+        XCTAssertEqual(
+            TemplateFormPolicy.primaryTitle(delivery: .copy),
+            WorkflowText.value("Copy", "复制")
+        )
         XCTAssertFalse(TemplateFormPolicy.showsSecondaryCopy(delivery: .copy))
+    }
+
+    func testQueueTemplateUsesTheCompactFormWhileIndependentUseKeepsTheFullPreview() {
+        XCTAssertEqual(TemplateFormPolicy.presentation(for: .independent), .expanded)
+        XCTAssertEqual(
+            TemplateFormPolicy.presentation(for: .pasteQueue(useID: UUID())),
+            .queueCompact
+        )
+    }
+
+    func testTerminalReviewDescribesTheFinalLineCountAndNeverPromisesReturn() {
+        let oneLine = TerminalCommand(plainText: "echo ready")
+        let twoLines = TerminalCommand(plainText: "record weekly progress\nprepare Friday review\n")
+
+        XCTAssertEqual(TemplateFormPolicy.reviewLineCount(oneLine), 1)
+        XCTAssertEqual(TemplateFormPolicy.reviewLineCount(twoLines), 2)
+        XCTAssertEqual(
+            TemplateFormPolicy.terminalDeliveryDetail(for: .paste),
+            WorkflowText.value("Sends the paste only — never Return", "只发送粘贴，不发送 Return")
+        )
+        XCTAssertEqual(
+            TemplateFormPolicy.terminalDeliveryDetail(for: .copy),
+            WorkflowText.value("Copies the reviewed command — sends no keys", "只复制已核对的命令，不发送按键")
+        )
     }
 
     func testTemplateReturnPolicyFailsClosedOnlyWithoutAnyTrustedState() {
@@ -225,9 +256,18 @@ final class PromptTemplateTests: XCTestCase {
         let template = try PromptTemplate(source: "请用{{ 语言 }}总结{{材料}}，再用{{语言}}复述")
 
         XCTAssertEqual(template.fields.map(\.name), ["语言", "材料"])
+        XCTAssertEqual(template.occurrenceCount(of: "语言"), 2)
+        XCTAssertEqual(template.occurrenceCount(of: "材料"), 1)
         XCTAssertEqual(
             try template.render(values: ["语言": "中{{目标}}文", "材料": "A\nB"]),
             "请用中{{目标}}文总结A\nB，再用中{{目标}}文复述"
+        )
+
+        let preview = template.preview(values: ["语言": "中文", "材料": ""])
+        XCTAssertEqual(preview.text, "请用中文总结{{材料}}，再用中文复述")
+        XCTAssertEqual(
+            preview.fieldRanges.map { (preview.text as NSString).substring(with: $0) },
+            ["中文", "{{材料}}", "中文"]
         )
     }
 
@@ -236,6 +276,18 @@ final class PromptTemplateTests: XCTestCase {
 
         XCTAssertEqual(template.fields.map(\.name), ["é", "Name", "name"])
         XCTAssertEqual(try template.render(values: ["é": "E", "Name": "N", "name": "n"]), "E/E/N/n")
+    }
+
+    func testEmojiInSourceAndValuesPreservesUTF16PreviewRanges() throws {
+        let template = try PromptTemplate(source: "📌 {{材料}} → {{材料}} ✅")
+        let preview = template.preview(values: ["材料": "甲😀乙"])
+
+        XCTAssertEqual(preview.text, "📌 甲😀乙 → 甲😀乙 ✅")
+        XCTAssertEqual(
+            preview.fieldRanges.map { (preview.text as NSString).substring(with: $0) },
+            ["甲😀乙", "甲😀乙"]
+        )
+        XCTAssertEqual(try template.render(values: ["材料": "甲😀乙"]), preview.text)
     }
 
     func testEscapedOpeningBracesAreLiteralEvenWithoutFields() throws {
@@ -275,5 +327,54 @@ final class PromptTemplateTests: XCTestCase {
             }
         }
         XCTAssertEqual(try template.render(values: ["材料": " \n正文\n "]), " \n正文\n ")
+    }
+}
+
+@MainActor
+final class PromptTemplateSnapshotTests: XCTestCase {
+    func testRenderIndependentAndQueueTemplateForms() async throws {
+        guard ProcessInfo.processInfo.environment["KEEPTIDE_SNAPSHOT_DIR"] != nil else {
+            throw XCTSkip("Set TEST_RUNNER_KEEPTIDE_SNAPSHOT_DIR to render native prompt template forms")
+        }
+        let harness = try SearchHarness.make(in: self)
+        let library = LibraryService(controller: harness.controller)
+        let ref = try await library.create(MemoDraft(
+            title: "材料摘要",
+            body: "请用 {{语言}} 总结以下材料，保留关键数字，\n并用 {{语言}} 输出三条结论：\n\n{{材料}}",
+            kind: .promptTemplate
+        ))
+        let identity = try await harness.controller.identity()
+        let board = NSPasteboard.withUniqueName()
+        addTeardownBlock { board.releaseGlobally() }
+        let paste = PasteService(
+            pasteboard: board,
+            read: { try await ContentRepository(controller: harness.controller).read($0) },
+            recordUse: { _ in }, didWrite: { _ in }, validateTemplate: { _ in true }
+        )
+
+        for (name, scope) in [
+            ("08-prompt-template-form.png", TemplateUseScope.independent),
+            ("09-prompt-template-queue-compact.png", .pasteQueue(useID: UUID())),
+        ] {
+            let coordinator = TemplateUseCoordinator(library: library, paste: paste)
+            await coordinator.begin(
+                ref: ref, expecting: identity, session: paste.beginSession(target: .textEdit),
+                delivery: .copy, scope: scope
+            )
+            coordinator.setValue("中文", for: "语言")
+            coordinator.setValue("第一行：新版本已发布\n第二行：队列操作已验证", for: "材料")
+            let controller = PromptTemplateWindowController()
+            controller.show(coordinator)
+            let window = try XCTUnwrap(controller.window)
+            window.appearance = NSAppearance(named: .darkAqua)
+            try await Task.sleep(for: .milliseconds(350))
+            let png = try await WorkflowWindowSnapshot.png(of: window)
+            let attachment = XCTAttachment(data: png, uniformTypeIdentifier: "public.png")
+            attachment.name = name
+            attachment.lifetime = .keepAlways
+            add(attachment)
+            XCTAssertGreaterThan(png.count, 4_000)
+            controller.close()
+        }
     }
 }

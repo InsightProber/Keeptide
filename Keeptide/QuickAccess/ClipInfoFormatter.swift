@@ -6,7 +6,7 @@ enum ClipInfoFormatter {
     /// `count` is the text's `String.count`; digits are grouped for `locale`.
     static func characters(_ count: Int, locale: Locale = .current) -> String {
         let number = count.formatted(.number.grouping(.automatic).locale(locale))
-        return count == 1 ? "\(number) character" : "\(number) characters"
+        return WorkflowText.value(count == 1 ? "\(number) character" : "\(number) characters", "\(number) 个字符")
     }
 
     /// Pixel counts are not grouped: `4032 × 3024`.

@@ -2,7 +2,7 @@ import AppKit
 import Carbon
 
 enum DirectPasteKeystroke {
-    /// One ⌘V down and up, and the source that holds back local keys while they are posted. Builds, never posts.
+    /// One Command shortcut down and up, and the source that holds back local keys while they are posted.
     static func make(keyCode: CGKeyCode) -> (source: CGEventSource, down: CGEvent, up: CGEvent)? {
         guard let source = CGEventSource(stateID: .combinedSessionState) else { return nil }
         // Keys typed during the suppression interval after each post are held back; mouse and
@@ -15,6 +15,15 @@ enum DirectPasteKeystroke {
         down.flags = .maskCommand
         up.flags = .maskCommand
         return (source, down, up)
+    }
+
+    static func post(keyCode: CGKeyCode, to pid: pid_t) -> Bool {
+        guard let keystroke = make(keyCode: keyCode) else { return false }
+        withExtendedLifetime(keystroke.source) {
+            keystroke.down.postToPid(pid)
+            keystroke.up.postToPid(pid)
+        }
+        return true
     }
 }
 
@@ -77,6 +86,7 @@ struct DirectPasteSystem {
     var commandVKeyCode: () -> CGKeyCode?
     var postCommandV: (CGKeyCode) -> Bool
     var postQueueCommandV: (CGKeyCode, pid_t) -> Bool = { _, _ in false }
+    var copySelection: (pid_t) -> Bool = { _ in false }
 
     static var live: DirectPasteSystem {
         DirectPasteSystem(
@@ -114,13 +124,10 @@ struct DirectPasteSystem {
                 }
                 return true
             },
-            postQueueCommandV: { keyCode, pid in
-                guard let keystroke = DirectPasteKeystroke.make(keyCode: keyCode) else { return false }
-                withExtendedLifetime(keystroke.source) {
-                    keystroke.down.postToPid(pid)
-                    keystroke.up.postToPid(pid)
-                }
-                return true
+            postQueueCommandV: DirectPasteKeystroke.post(keyCode:to:),
+            copySelection: { pid in
+                guard let key = ShortcutKeyResolver.currentCommandC().flatMap(CGKeyCode.init(exactly:)) else { return false }
+                return DirectPasteKeystroke.post(keyCode: key, to: pid)
             })
     }
 

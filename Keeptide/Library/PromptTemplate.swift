@@ -50,12 +50,14 @@ struct PromptTemplate: Equatable, Sendable {
 
     let source: String
     let fields: [PromptTemplateField]
+    let fieldSourceRanges: [NSRange]
     private let segments: [Segment]
 
     init(source: String) throws {
         self.source = source
         var segments: [Segment] = []
         var fields: [PromptTemplateField] = []
+        var ranges: [NSRange] = []
         var cursor = source.startIndex
         var literal = ""
 
@@ -106,12 +108,39 @@ struct PromptTemplate: Equatable, Sendable {
             if !fields.contains(where: { $0.name == canonical }) {
                 fields.append(PromptTemplateField(name: canonical))
             }
+            ranges.append(wholeRange)
             segments.append(.field(canonical))
             cursor = afterClosing
         }
         finishLiteral()
         self.fields = fields
+        fieldSourceRanges = ranges
         self.segments = segments
+    }
+
+    func occurrenceCount(of name: String) -> Int {
+        segments.filter { $0 == .field(name) }.count
+    }
+
+    /// Ranges point into the displayed string, including repeated fields and multi-code-unit characters.
+    func preview(values: [String: String]) -> (text: String, fieldRanges: [NSRange]) {
+        var text = ""
+        var ranges: [NSRange] = []
+        var offset = 0
+        for segment in segments {
+            let part: String
+            switch segment {
+            case .literal(let value):
+                part = value
+            case .field(let name):
+                let value = values[name] ?? ""
+                part = value.isEmpty ? "{{\(name)}}" : value
+                ranges.append(NSRange(location: offset, length: part.utf16.count))
+            }
+            text += part
+            offset += part.utf16.count
+        }
+        return (text, ranges)
     }
 
     func render(values: [String: String]) throws -> String {
@@ -154,6 +183,7 @@ struct PromptTemplateSnapshot: Equatable, Sendable {
     let ref: ContentRef
     let storeIdentity: StoreIdentity
     let memoFingerprint: Data
+    let title: String
     let source: String
     let template: PromptTemplate
     let syntaxVersion: Int

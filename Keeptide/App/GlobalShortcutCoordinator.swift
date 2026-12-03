@@ -15,16 +15,19 @@ struct GlobalShortcutRegistration {
     var unregister: (EventHotKeyRef) -> Void
     var installHandler: (UnsafeMutableRawPointer, inout EventHandlerRef?) -> OSStatus
     var removeHandler: (EventHandlerRef) -> Void
+    var isCopyToQueue = false
 
-    static func system(resolveSemanticV: @escaping () -> UInt32? = ShortcutKeyResolver.currentCommandV) -> Self {
-        Self(
+    static func system(resolveSemanticV: @escaping () -> UInt32? = ShortcutKeyResolver.currentCommandV,
+                       copyToQueue: Bool = false) -> Self {
+        let signature = copyToQueue ? GlobalShortcutCoordinator.queueCopySignature : GlobalShortcutCoordinator.hotKeySignature
+        return Self(
             resolveSemanticV: resolveSemanticV,
             register: { keyCode, modifiers, options, reference in
                 RegisterEventHotKey(
                     keyCode,
                     modifiers,
                     EventHotKeyID(
-                        signature: GlobalShortcutCoordinator.hotKeySignature,
+                        signature: signature,
                         id: GlobalShortcutCoordinator.hotKeyIdentifier
                     ),
                     GetApplicationEventTarget(),
@@ -34,10 +37,8 @@ struct GlobalShortcutRegistration {
             },
             unregister: { UnregisterEventHotKey($0) },
             installHandler: { userData, reference in
-                var eventType = EventTypeSpec(
-                    eventClass: OSType(kEventClassKeyboard),
-                    eventKind: UInt32(kEventHotKeyPressed)
-                )
+                let kinds = copyToQueue ? [kEventHotKeyPressed, kEventHotKeyReleased] : [kEventHotKeyPressed]
+                var eventTypes = kinds.map { EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32($0)) }
                 return InstallEventHandler(
                     GetApplicationEventTarget(),
                     { _, event, userData in
@@ -52,24 +53,24 @@ struct GlobalShortcutRegistration {
                             nil,
                             &hotKeyID
                         )
-                        guard status == noErr,
-                              hotKeyID.signature == GlobalShortcutCoordinator.hotKeySignature,
-                              hotKeyID.id == GlobalShortcutCoordinator.hotKeyIdentifier else {
+                        guard status == noErr, hotKeyID.id == GlobalShortcutCoordinator.hotKeyIdentifier else {
                             return OSStatus(eventNotHandledErr)
                         }
                         let coordinator = Unmanaged<GlobalShortcutCoordinator>
                             .fromOpaque(userData)
                             .takeUnretainedValue()
-                        MainActor.assumeIsolated { coordinator.invokeActiveShortcut() }
-                        return noErr
+                        let signature = hotKeyID.signature
+                        let pressed = GetEventKind(event) == UInt32(kEventHotKeyPressed)
+                        return MainActor.assumeIsolated { coordinator.handle(signature: signature, pressed: pressed) }
                     },
-                    1,
-                    &eventType,
+                    kinds.count,
+                    &eventTypes,
                     userData,
                     &reference
                 )
             },
-            removeHandler: { RemoveEventHandler($0) }
+            removeHandler: { RemoveEventHandler($0) },
+            isCopyToQueue: copyToQueue
         )
     }
 }
@@ -82,6 +83,7 @@ final class GlobalShortcutCoordinator: NSObject {
     }
 
     nonisolated static let hotKeySignature: OSType = 0x4B545044 // KTPD
+    nonisolated static let queueCopySignature: OSType = 0x4B514350 // KQCP
     nonisolated static let hotKeyIdentifier: UInt32 = 1
 
     let preferences: GlobalShortcutPreferences
@@ -90,8 +92,10 @@ final class GlobalShortcutCoordinator: NSObject {
     @ObservationIgnored private var activeHotKey: EventHotKeyRef?
     @ObservationIgnored private var activeBinding: ActiveBinding?
     @ObservationIgnored private var eventHandler: EventHandlerRef?
+    @ObservationIgnored private var copyKeyDown = false
 
     @ObservationIgnored var onInvoke: (@MainActor () -> Void)?
+    @ObservationIgnored var onCopyKeyDown: (@MainActor () -> Void)?
     @ObservationIgnored var onStatusChange: (@MainActor (GlobalShortcutStatus) -> Void)?
 
     private(set) var status: GlobalShortcutStatus = .disabled {
@@ -139,6 +143,7 @@ final class GlobalShortcutCoordinator: NSObject {
     @discardableResult
     func apply(_ proposed: QuickAccessShortcut) -> Bool {
         if proposed == .disabled {
+            copyKeyDown = false
             if let activeHotKey {
                 registration.unregister(activeHotKey)
                 self.activeHotKey = nil
@@ -162,9 +167,19 @@ final class GlobalShortcutCoordinator: NSObject {
         inputSourceChanged()
     }
 
-    fileprivate func invokeActiveShortcut() {
-        guard activeHotKey != nil else { return }
-        onInvoke?()
+    func handle(signature: OSType, pressed: Bool) -> OSStatus {
+        let expected = registration.isCopyToQueue ? Self.queueCopySignature : Self.hotKeySignature
+        guard signature == expected else { return OSStatus(eventNotHandledErr) }
+        guard activeHotKey != nil else { return noErr }
+        if registration.isCopyToQueue {
+            guard copyKeyDown != pressed else { return noErr }
+            copyKeyDown = pressed
+            guard activeBinding?.keyCode == registration.resolveSemanticV() else { return noErr }
+            if pressed { onCopyKeyDown?() } else { onInvoke?() }
+        } else if pressed {
+            onInvoke?()
+        }
+        return noErr
     }
 
     private func ensureHandler(for shortcut: QuickAccessShortcut) -> Bool {
@@ -208,6 +223,7 @@ final class GlobalShortcutCoordinator: NSObject {
         }
 
         let previous = activeHotKey
+        copyKeyDown = false
         activeHotKey = replacement
         activeBinding = proposedBinding
         if let previous { registration.unregister(previous) }

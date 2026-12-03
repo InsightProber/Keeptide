@@ -6,6 +6,109 @@ import XCTest
 
 @MainActor
 final class CaptureSessionTests: XCTestCase {
+    func testQueueCopyFromQuickAccessUsesTheCardAndNeverCopiesFromTheAppBehindIt() async throws {
+        let configuration = try makeIsolatedSession()
+        var externalCopies = 0
+        var system = DirectPasteSystem.unavailable
+        system.frontmostTarget = { .testHost }
+        system.canPostEvents = { true }
+        system.copySelection = { _ in externalCopies += 1; return true }
+        let session = CaptureSession(directPaste: system, sourceApplication: { PasteTarget.testHost.bundleIdentifier })
+        await session.initialize(testSessionID: configuration.id, seedSyntheticClips: true)
+        addTeardownBlock { await session.shutdown() }
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: configuration.preferencesSuite))
+        let shortcut = GlobalShortcutCoordinator(preferences: GlobalShortcutPreferences(defaults: defaults),
+                                                 shouldInstallHandler: false)
+        let environment = AppEnvironment(captureSession: session, queueCopyShortcut: shortcut)
+        let queue = try XCTUnwrap(session.pasteQueue)
+        let panel = environment.panelController
+        panel.show()
+        defer { panel.close() }
+        try await SearchTestSupport.waitUntil { panel.state.copyTarget != nil && panel.state.selection.rows.count > 1 }
+        let selected = try XCTUnwrap(panel.state.copyTarget)
+        shortcut.onCopyKeyDown?()
+        shortcut.onInvoke?()
+        try await SearchTestSupport.waitUntil { queue.entries.first?.ref == selected.ref }
+        XCTAssertEqual(externalCopies, 0)
+
+        shortcut.onCopyKeyDown?()
+        let other = try XCTUnwrap(panel.state.selection.rows.first { $0.ref != selected.ref })
+        panel.state.select(other.id)
+        shortcut.onInvoke?()
+        shortcut.onCopyKeyDown?()
+        panel.window?.orderOut(nil)
+        shortcut.onInvoke?()
+        XCTAssertEqual(externalCopies, 0)
+        panel.show()
+        try await SearchTestSupport.waitUntil { panel.isSessionOpen && panel.window?.isVisible == true && panel.state.copyTarget != nil }
+        shortcut.onCopyKeyDown?()
+        panel.close()
+        shortcut.onInvoke?()
+        await Task.yield()
+        XCTAssertEqual(queue.entries.map(\.ref), [selected.ref])
+        XCTAssertEqual(externalCopies, 0)
+    }
+
+    func testOpeningTheQueueCollectsCopiesIndependentlyOfQuickAccess() async throws {
+        let configuration = try makeIsolatedSession()
+        let session = CaptureSession()
+        await session.initialize(testSessionID: configuration.id)
+        addTeardownBlock { await session.shutdown() }
+        let environment = AppEnvironment(captureSession: session)
+        let queue = try XCTUnwrap(session.pasteQueue)
+        XCTAssertFalse(queue.isCollecting)
+
+        environment.showPasteQueue()
+        let window = try XCTUnwrap(NSApp.windows.first {
+            $0.identifier?.rawValue == "KeeptidePasteQueuePanel" && $0.isVisible
+        })
+        defer { window.close() }
+        XCTAssertTrue(queue.isCollecting)
+        let quickAccess = environment.panelController
+        XCTAssertFalse(quickAccess.window?.isVisible == true)
+        quickAccess.show()
+        quickAccess.close()
+        XCTAssertTrue(window.isVisible)
+        XCTAssertTrue(queue.isCollecting)
+
+        queue.pauseCollecting()
+        environment.showPasteQueue()
+        XCTAssertFalse(queue.isCollecting, "Raising a visible, paused queue must preserve the user's choice")
+        window.close()
+        environment.showPasteQueue()
+        XCTAssertTrue(window.isVisible)
+        XCTAssertTrue(queue.isCollecting, "Opening a new queue window resumes ordinary copy collection")
+    }
+
+    func testCopySelectionShortcutEnqueuesThroughTheRealCapturePipelineWithThePanelClosed() async throws {
+        let configuration = try makeIsolatedSession()
+        let board = NSPasteboard(name: .init(configuration.pasteboardName))
+        board.clearContents()
+        board.setString("previous clipboard", forType: .string)
+        var system = DirectPasteSystem.unavailable
+        system.frontmostTarget = { .testHost }
+        system.canPostEvents = { true }
+        var sent = [pid_t]()
+        system.copySelection = { pid in
+            sent.append(pid)
+            board.clearContents()
+            return board.setString("fresh selection", forType: .string)
+        }
+        let session = CaptureSession(directPaste: system, sourceApplication: { PasteTarget.testHost.bundleIdentifier })
+        await session.initialize(testSessionID: configuration.id)
+        let queue = try XCTUnwrap(session.pasteQueue)
+        XCTAssertFalse(queue.isCollecting)
+        let added = expectation(description: "selection added")
+        session.onQueueCopyNotice = { _ in added.fulfill() }
+        session.copySelectionToQueue(from: session.queueCopyTarget)
+        await fulfillment(of: [added], timeout: 5)
+        XCTAssertEqual(sent, [PasteTarget.testHost.processIdentifier])
+        XCTAssertEqual(queue.entries.map(\.displayTitle), ["fresh selection"])
+        XCTAssertEqual(queue.entries.map(\.source), [.manual])
+        XCTAssertEqual(session.recent.first?.history, queue.entries.first?.ref)
+        await session.shutdown()
+    }
+
     func testInitializedTestSessionBuildsSearchIndex() async throws {
         let configuration = try makeIsolatedSession()
         let session = CaptureSession()

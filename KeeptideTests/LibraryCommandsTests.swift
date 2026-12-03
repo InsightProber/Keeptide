@@ -38,8 +38,7 @@ final class LibraryCommandsTests: XCTestCase {
         XCTAssertEqual(search.keyEquivalent, "f")
         XCTAssertEqual(search.keyEquivalentModifierMask, [.command, .shift])
         let copy = try XCTUnwrap(edit.items.first { $0.action == #selector(LibraryWindowController.copyEntireItem(_:)) })
-        XCTAssertEqual(copy.keyEquivalent, "c")
-        XCTAssertEqual(copy.keyEquivalentModifierMask, [.command, .shift])
+        XCTAssertEqual(copy.keyEquivalent, "")
     }
 
     func testEditMenuUndoesACollectionChangeWithoutTakingCommandZ() throws {

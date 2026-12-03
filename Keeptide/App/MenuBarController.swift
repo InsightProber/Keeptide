@@ -1,5 +1,6 @@
 import AppKit
 import Carbon
+import Observation
 
 @MainActor
 final class MenuBarController: NSObject, NSMenuDelegate {
@@ -48,7 +49,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     private let showWelcome: () -> Void
     private let showPasteQueue: () -> Void
     private let togglePasteQueueCollection: () -> Void
-    private let pasteQueueState: () -> (count: Int, collecting: Bool)?
+    private let pasteQueueState: () -> PasteQueueSession?
     private let captureNotice: () -> String?
     private let canRequestQuit: () -> Bool
     private let requestQuit: () -> Void
@@ -69,7 +70,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         showWelcome: @escaping () -> Void = {},
         showPasteQueue: @escaping () -> Void = {},
         togglePasteQueueCollection: @escaping () -> Void = {},
-        pasteQueueState: @escaping () -> (count: Int, collecting: Bool)? = { nil },
+        pasteQueueState: @escaping () -> PasteQueueSession? = { nil },
         captureNotice: @escaping () -> String? = { nil },
         canRequestQuit: @escaping () -> Bool = { true },
         requestQuit: @escaping () -> Void = { NSApplication.shared.terminate(nil) },
@@ -124,6 +125,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
             self.shortcutStatus = Self.legacyStatus(coordinator.status)
         }
         rebuildMenu()
+        observeQueue()
     }
 
     isolated deinit {
@@ -157,11 +159,29 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         menu.addItem(withTitle: "Show Welcome", action: #selector(openWelcome), keyEquivalent: "")
 
         menu.addItem(.separator())
-        let queue = menu.addItem(withTitle: "Show Paste Queue", action: #selector(openPasteQueue), keyEquivalent: "")
-        queue.identifier = NSUserInterfaceItemIdentifier("ShowPasteQueue")
-        let collect = menu.addItem(withTitle: "Collect New Copies", action: #selector(toggleQueueCollection),
-                                   keyEquivalent: "")
-        collect.identifier = NSUserInterfaceItemIdentifier("CollectNewCopies")
+        let heading = NSMenuItem.sectionHeader(title: WorkflowText.value("Paste Queue", "粘贴队列"))
+        heading.identifier = .init("PasteQueueHeading")
+        menu.addItem(heading)
+        let collect = menu.addItem(withTitle: WorkflowText.value("Collect new copies", "收集新复制"),
+                                   action: #selector(toggleQueueCollection), keyEquivalent: "")
+        collect.identifier = .init("CollectNewCopies")
+        collect.image = NSImage(systemSymbolName: "square.on.square", accessibilityDescription: nil)
+        let order = NSMenuItem(title: WorkflowText.value("Use order", "使用顺序"), action: nil, keyEquivalent: "")
+        order.identifier = .init("PasteQueueOrder")
+        order.image = NSImage(systemSymbolName: "arrow.up.arrow.down", accessibilityDescription: nil)
+        let options = NSMenu()
+        for (tag, title) in [WorkflowText.value("First added first", "先加入先用"),
+                             WorkflowText.value("Last added first", "最后加入先用")].enumerated() {
+            let option = options.addItem(withTitle: title, action: #selector(selectQueueOrder(_:)), keyEquivalent: "")
+            option.tag = tag
+            option.target = self
+        }
+        order.submenu = options
+        menu.addItem(order)
+        let queue = menu.addItem(withTitle: WorkflowText.value("Show Queue Window", "显示队列浮窗"),
+                                 action: #selector(openPasteQueue), keyEquivalent: "")
+        queue.image = NSImage(systemSymbolName: "rectangle.on.rectangle", accessibilityDescription: nil)
+        queue.identifier = .init("ShowPasteQueue")
 
         menu.addItem(.separator())
         let captureNoticeItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
@@ -200,14 +220,44 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         updateQuitMenuItem()
     }
 
+    private func observeQueue() {
+        withObservationTracking {
+            updatePasteQueueItems()
+        } onChange: { [weak self] in
+            Task { @MainActor in self?.observeQueue() }
+        }
+    }
+
+    @objc private func selectQueueOrder(_ sender: NSMenuItem) {
+        pasteQueueState()?.order = sender.tag == 0 ? .firstInFirstOut : .lastInFirstOut
+        updatePasteQueueItems()
+    }
+
     private func updatePasteQueueItems() {
-        let state = pasteQueueState()
-        let queue = statusItem.menu?.items.first { $0.identifier?.rawValue == "ShowPasteQueue" }
-        let collect = statusItem.menu?.items.first { $0.identifier?.rawValue == "CollectNewCopies" }
-        queue?.isEnabled = state != nil
-        queue?.title = state.map { "Show Paste Queue (\($0.count))" } ?? "Show Paste Queue"
-        collect?.isEnabled = state != nil
-        collect?.state = state?.collecting == true ? .on : .off
+        let queue = pasteQueueState()
+        let items = statusItem.menu?.items ?? []
+        let count = queue?.entries.count ?? 0
+        let collecting = queue?.isCollecting == true
+        let paused: Bool
+        if case .paused = queue?.phase { paused = true } else { paused = false }
+        let section = items.first { $0.identifier?.rawValue == "PasteQueueHeading" }
+        section?.title = WorkflowText.value("Paste Queue · \(count)", "粘贴队列 · \(count) 项")
+        items.first { $0.identifier?.rawValue == "ShowPasteQueue" }?.isEnabled = queue != nil
+        let collect = items.first { $0.identifier?.rawValue == "CollectNewCopies" }
+        collect?.isEnabled = queue != nil
+        collect?.state = collecting ? .on : .off
+        let order = items.first { $0.identifier?.rawValue == "PasteQueueOrder" }
+        order?.isEnabled = queue != nil
+        for option in order?.submenu?.items ?? [] {
+            option.state = option.tag == (queue?.order == .lastInFirstOut ? 1 : 0) ? .on : .off
+        }
+        let active = count > 0 || collecting
+        statusItem.length = active ? NSStatusItem.variableLength : NSStatusItem.squareLength
+        let caption = paused ? WorkflowText.value("Queue paused", "队列已暂停")
+            : WorkflowText.value("Queue · \(count)", "粘贴队列 · \(count)")
+        statusItem.button?.title = active ? " " + caption : ""
+        statusItem.button?.imagePosition = active ? .imageLeading : .imageOnly
+        statusItem.button?.setAccessibilityLabel(active ? "Keeptide · " + caption : "Keeptide")
     }
 
     func menuWillOpen(_ menu: NSMenu) {
@@ -298,13 +348,18 @@ final class MenuBarController: NSObject, NSMenuDelegate {
 /// Carbon registration needs a virtual key before a keyboard event exists.
 /// Resolve the Command layout (including Dvorak-QWERTY Command) without changing it.
 enum ShortcutKeyResolver {
-    static func currentCommandV() -> UInt32? {
+    static func currentCommandV() -> UInt32? { currentCommandKey("v") }
+    static func currentCommandC() -> UInt32? { currentCommandKey("c") }
+
+    private static func currentCommandKey(_ character: String) -> UInt32? {
         guard let source = TISCopyCurrentKeyboardLayoutInputSource()?.takeRetainedValue(),
               let raw = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData) else { return nil }
-        return commandV(in: Unmanaged<CFData>.fromOpaque(raw).takeUnretainedValue())
+        return commandKey(character, in: Unmanaged<CFData>.fromOpaque(raw).takeUnretainedValue())
     }
 
-    static func commandV(in data: CFData) -> UInt32? {
+    static func commandV(in data: CFData) -> UInt32? { commandKey("v", in: data) }
+
+    private static func commandKey(_ character: String, in data: CFData) -> UInt32? {
         guard CFDataGetLength(data) >= MemoryLayout<UCKeyboardLayout>.size,
               let bytes = CFDataGetBytePtr(data) else { return nil }
         let layout = UnsafeRawPointer(bytes).assumingMemoryBound(to: UCKeyboardLayout.self)
@@ -316,7 +371,7 @@ enum ShortcutKeyResolver {
                                         UInt32((cmdKey >> 8) & 0xFF), UInt32(LMGetKbdType()),
                                         OptionBits(kUCKeyTranslateNoDeadKeysMask), &state,
                                         characters.count, &length, &characters)
-            if status == noErr, String(utf16CodeUnits: characters, count: length).lowercased() == "v" {
+            if status == noErr, String(utf16CodeUnits: characters, count: length).lowercased() == character {
                 return UInt32(keyCode)
             }
         }
