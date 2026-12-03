@@ -890,33 +890,254 @@ final class QuickAccessStripViewTests: XCTestCase {
         XCTAssertEqual(enqueued, [rows[2].id])
     }
 
-    func testADoubleClickActsOnTheFirstClicksClipOnceTheButtonIsUp() throws {
+    func testADoubleClickKeepsTheFirstClicksCardStillAndActsOnceTheButtonIsUp() throws {
         let strip = makeStrip()
         let rows = makeRows(20)
         var asked: [QuickAccessRow.ID] = []
         var activated: [Activation] = []
         var commands: [QuickAccessCommand] = []
-        strip.onSelect = { asked.append($0) }
+        strip.onSelect = {
+            asked.append($0)
+            strip.show(rows, selection: $0, details: [:], metrics: self.metrics,
+                       applicationNames: ApplicationNames())
+        }
         strip.onActivate = { activated.append(Activation(row: $0, plainText: $1)) }
         strip.onCommand = { commands.append($0) }
         strip.show(rows, selection: rows[6].id, details: [:], metrics: metrics, applicationNames: ApplicationNames())
+        strip.window?.orderFront(nil)
+        CATransaction.flush()
 
-        // A double click on a neighbour. The panel takes the first click and brings that clip to the middle,
-        // so the next older frame now lies under the pointer; the second click is still on the first one's clip.
+        // A double click on a neighbour. Its first click leaves the card still while the system decides whether this
+        // is a double click, so the second press lands on the same visible card.
         let target = try rect(titled: "Row 7", in: strip)
         let point = NSPoint(x: target.midX, y: target.midY)
         strip.mouseDown(with: try mouse(.leftMouseDown, at: point, in: strip))
         strip.mouseUp(with: try mouse(.leftMouseUp, at: point, in: strip))
-        strip.show(rows, selection: rows[7].id, details: [:], metrics: metrics, applicationNames: ApplicationNames())
-        XCTAssertEqual(try midX(of: "Row 8", in: strip), point.x, accuracy: 0.5)
+        XCTAssertEqual(asked, [rows[7].id])
+        XCTAssertEqual(try drawnRect(of: "Row 7", in: strip), target)
+        // This path deliberately adds no ring spring. AppKit can retain the previous presentation layer until the
+        // next display frame, so the synchronous invariant is the new model geometry, not that stale presentation.
+        XCTAssertEqual(rect(of: try ringView(in: strip), in: strip).midX, point.x, accuracy: 0.5)
+        XCTAssertTrue(strip.hitTest(strip.convert(point, to: strip.superview)) === strip)
         strip.mouseDown(with: try mouse(.leftMouseDown, at: point, clickCount: 2, in: strip))
         // Nothing acts while the button is down: hiding the panel now would leave the release to the app beneath.
         XCTAssertEqual(activated, [])
+        XCTAssertEqual(try drawnRect(of: "Row 7", in: strip), target)
         strip.mouseUp(with: try mouse(.leftMouseUp, at: point, clickCount: 2, in: strip))
 
-        XCTAssertEqual(asked, [rows[7].id, rows[7].id])
+        XCTAssertEqual(asked, [rows[7].id])
         XCTAssertEqual(activated, [Activation(row: rows[7].id, plainText: false)])
         XCTAssertEqual(commands, [])
+    }
+
+    func testANewClickDuringTheIntervalKeepsTheOriginalLayoutAndDoubleClicksItsOwnCard() throws {
+        let strip = makeStrip()
+        let rows = makeRows(20)
+        var asked: [QuickAccessRow.ID] = []
+        var activated: [Activation] = []
+        strip.onSelect = {
+            asked.append($0)
+            strip.show(rows, selection: $0, details: [:], metrics: self.metrics,
+                       applicationNames: ApplicationNames())
+        }
+        strip.onActivate = { activated.append(Activation(row: $0, plainText: $1)) }
+        strip.show(rows, selection: rows[6].id, details: [:], metrics: metrics,
+                   applicationNames: ApplicationNames())
+        strip.window?.orderFront(nil)
+        CATransaction.flush()
+        let first = try rect(titled: "Row 7", in: strip)
+        let second = try rect(titled: "Row 8", in: strip)
+        let firstPoint = NSPoint(x: first.midX, y: first.midY)
+        let secondPoint = NSPoint(x: second.midX, y: second.midY)
+
+        strip.mouseDown(with: try mouse(.leftMouseDown, at: firstPoint, timestamp: 1, in: strip))
+        strip.mouseUp(with: try mouse(.leftMouseUp, at: firstPoint, timestamp: 1, in: strip))
+        strip.mouseDown(with: try mouse(.leftMouseDown, at: secondPoint, timestamp: 1.1, in: strip))
+        strip.mouseUp(with: try mouse(.leftMouseUp, at: secondPoint, timestamp: 1.1, in: strip))
+
+        XCTAssertEqual(asked, [rows[7].id, rows[8].id])
+        XCTAssertEqual(try drawnRect(of: "Row 7", in: strip), first)
+        XCTAssertEqual(try drawnRect(of: "Row 8", in: strip), second)
+        strip.mouseDown(with: try mouse(.leftMouseDown, at: secondPoint, clickCount: 2, timestamp: 1.2, in: strip))
+        XCTAssertEqual(try drawnRect(of: "Row 8", in: strip), second)
+        strip.mouseUp(with: try mouse(.leftMouseUp, at: secondPoint, clickCount: 2, timestamp: 1.2, in: strip))
+
+        XCTAssertEqual(activated, [Activation(row: rows[8].id, plainText: false)])
+    }
+
+    func testASingleClickSelectsAndRecentresAfterTheDoubleClickInterval() async throws {
+        let strip = makeStrip()
+        let rows = makeRows(20)
+        var asked: [QuickAccessRow.ID] = []
+        strip.onSelect = {
+            asked.append($0)
+            strip.show(rows, selection: $0, details: [:], metrics: self.metrics,
+                       applicationNames: ApplicationNames())
+        }
+        strip.onActivate = { _, _ in }
+        strip.show(rows, selection: rows[6].id, details: [:], metrics: metrics, applicationNames: ApplicationNames())
+        strip.window?.orderFront(nil)
+        CATransaction.flush()
+        let target = try rect(titled: "Row 7", in: strip)
+        let point = NSPoint(x: target.midX, y: target.midY)
+
+        strip.mouseDown(with: try mouse(.leftMouseDown, at: point, in: strip))
+        strip.mouseUp(with: try mouse(.leftMouseUp, at: point, in: strip))
+
+        XCTAssertEqual(asked, [rows[7].id])
+        XCTAssertEqual(try drawnRect(of: "Row 7", in: strip).midX, point.x, accuracy: 0.5)
+        try await Task.sleep(for: .milliseconds(Int(NSEvent.doubleClickInterval * 1_000) + 800))
+        XCTAssertEqual(asked, [rows[7].id])
+        XCTAssertEqual(try drawnRect(of: "Row 7", in: strip).midX, centre, accuracy: 0.5)
+    }
+
+    func testReducedMotionAlsoHoldsTheFirstClicksCardUntilTheDoubleClickInterval() async throws {
+        let strip = makeStrip()
+        strip.reducesMotion = { true }
+        let rows = makeRows(20)
+        var asked: [QuickAccessRow.ID] = []
+        strip.onSelect = {
+            asked.append($0)
+            strip.show(rows, selection: $0, details: [:], metrics: self.metrics,
+                       applicationNames: ApplicationNames())
+        }
+        strip.onActivate = { _, _ in }
+        strip.show(rows, selection: rows[6].id, details: [:], metrics: metrics,
+                   applicationNames: ApplicationNames())
+        let target = try rect(titled: "Row 7", in: strip)
+        let point = NSPoint(x: target.midX, y: target.midY)
+
+        strip.mouseDown(with: try mouse(.leftMouseDown, at: point, in: strip))
+        strip.mouseUp(with: try mouse(.leftMouseUp, at: point, in: strip))
+
+        XCTAssertEqual(asked, [rows[7].id])
+        XCTAssertEqual(try drawnRect(of: "Row 7", in: strip), target)
+        XCTAssertEqual(rect(of: try ringView(in: strip), in: strip).midX, point.x, accuracy: 0.5)
+        try await Task.sleep(for: .milliseconds(Int(NSEvent.doubleClickInterval * 1_000) + 100))
+        XCTAssertEqual(try drawnRect(of: "Row 7", in: strip).midX, centre, accuracy: 0.5)
+    }
+
+    func testAnotherSelectionCancelsThePointerHoldWithoutAStaleTimerPullingItBack() async throws {
+        let strip = makeStrip()
+        strip.reducesMotion = { true }
+        let rows = makeRows(20)
+        var asked: [QuickAccessRow.ID] = []
+        strip.onSelect = {
+            asked.append($0)
+            strip.show(rows, selection: $0, details: [:], metrics: self.metrics,
+                       applicationNames: ApplicationNames())
+        }
+        strip.onActivate = { _, _ in }
+        strip.show(rows, selection: rows[6].id, details: [:], metrics: metrics,
+                   applicationNames: ApplicationNames())
+        let target = try rect(titled: "Row 7", in: strip)
+        let point = NSPoint(x: target.midX, y: target.midY)
+
+        strip.mouseDown(with: try mouse(.leftMouseDown, at: point, in: strip))
+        strip.mouseUp(with: try mouse(.leftMouseUp, at: point, in: strip))
+        strip.show(rows, selection: rows[8].id, details: [:], metrics: metrics,
+                   applicationNames: ApplicationNames())
+
+        XCTAssertEqual(asked, [rows[7].id])
+        XCTAssertEqual(selectedTitle(in: strip), "Row 8")
+        XCTAssertEqual(try drawnRect(of: "Row 8", in: strip).midX, centre, accuracy: 0.5)
+        try await Task.sleep(for: .milliseconds(Int(NSEvent.doubleClickInterval * 1_000) + 100))
+        XCTAssertEqual(selectedTitle(in: strip), "Row 8")
+        XCTAssertEqual(try drawnRect(of: "Row 8", in: strip).midX, centre, accuracy: 0.5)
+    }
+
+    func testClosingTheStripCancelsAPendingSingleClick() async throws {
+        let strip = makeStrip()
+        let rows = makeRows(20)
+        var asked: [QuickAccessRow.ID] = []
+        strip.onSelect = { asked.append($0) }
+        strip.onActivate = { _, _ in }
+        strip.show(rows, selection: rows[6].id, details: [:], metrics: metrics, applicationNames: ApplicationNames())
+        strip.window?.orderFront(nil)
+        CATransaction.flush()
+        let target = try rect(titled: "Row 7", in: strip)
+        let point = NSPoint(x: target.midX, y: target.midY)
+
+        strip.mouseDown(with: try mouse(.leftMouseDown, at: point, in: strip))
+        strip.mouseUp(with: try mouse(.leftMouseUp, at: point, in: strip))
+        XCTAssertEqual(asked, [rows[7].id])
+        strip.cancelPendingPointerMotion()
+        try await Task.sleep(for: .milliseconds(Int(NSEvent.doubleClickInterval * 1_000) + 150))
+
+        XCTAssertEqual(asked, [rows[7].id])
+    }
+
+    func testClosingAfterTheSecondPressCancelsItsPendingActivation() throws {
+        let strip = makeStrip()
+        let rows = makeRows(20)
+        var activated: [Activation] = []
+        strip.onSelect = {
+            strip.show(rows, selection: $0, details: [:], metrics: self.metrics,
+                       applicationNames: ApplicationNames())
+        }
+        strip.onActivate = { activated.append(Activation(row: $0, plainText: $1)) }
+        strip.show(rows, selection: rows[6].id, details: [:], metrics: metrics,
+                   applicationNames: ApplicationNames())
+        let target = try rect(titled: "Row 7", in: strip)
+        let point = NSPoint(x: target.midX, y: target.midY)
+
+        strip.mouseDown(with: try mouse(.leftMouseDown, at: point, in: strip))
+        strip.mouseUp(with: try mouse(.leftMouseUp, at: point, in: strip))
+        strip.mouseDown(with: try mouse(.leftMouseDown, at: point, clickCount: 2, in: strip))
+        strip.cancelPendingPointerMotion()
+        strip.mouseUp(with: try mouse(.leftMouseUp, at: point, clickCount: 2, in: strip))
+
+        XCTAssertEqual(activated, [])
+    }
+
+    func testContextMenuUsesTheHeldCardBeforeReducedMotionRecentresIt() throws {
+        let strip = makeStrip()
+        strip.reducesMotion = { true }
+        let rows = makeRows(20)
+        var menus: [QuickAccessRow.ID] = []
+        strip.onSelect = {
+            strip.show(rows, selection: $0, details: [:], metrics: self.metrics,
+                       applicationNames: ApplicationNames())
+        }
+        strip.onActivate = { _, _ in }
+        strip.onContextMenu = { menus.append($0); return nil }
+        strip.show(rows, selection: rows[6].id, details: [:], metrics: metrics,
+                   applicationNames: ApplicationNames())
+        let target = try rect(titled: "Row 7", in: strip)
+        let point = NSPoint(x: target.midX, y: target.midY)
+
+        strip.mouseDown(with: try mouse(.leftMouseDown, at: point, in: strip))
+        strip.mouseUp(with: try mouse(.leftMouseUp, at: point, in: strip))
+        _ = strip.menu(for: try mouse(.rightMouseDown, at: point, in: strip))
+
+        XCTAssertEqual(menus, [rows[7].id])
+        XCTAssertEqual(try drawnRect(of: "Row 7", in: strip).midX, centre, accuracy: 0.5)
+    }
+
+    func testAKeyAfterTheFirstClickUsesTheNewSelectionAndReleasesTheHeldFilm() throws {
+        let strip = makeStrip()
+        let rows = makeRows(20)
+        var asked: [QuickAccessRow.ID] = []
+        var commands: [QuickAccessCommand] = []
+        strip.onSelect = {
+            asked.append($0)
+            strip.show(rows, selection: $0, details: [:], metrics: self.metrics,
+                       applicationNames: ApplicationNames())
+        }
+        strip.onActivate = { _, _ in }
+        strip.onCommand = { commands.append($0) }
+        strip.show(rows, selection: rows[6].id, details: [:], metrics: metrics, applicationNames: ApplicationNames())
+        strip.window?.orderFront(nil)
+        CATransaction.flush()
+        let target = try rect(titled: "Row 7", in: strip)
+        let point = NSPoint(x: target.midX, y: target.midY)
+
+        strip.mouseDown(with: try mouse(.leftMouseDown, at: point, in: strip))
+        strip.mouseUp(with: try mouse(.leftMouseUp, at: point, in: strip))
+        strip.keyDown(with: try key(kVK_Return, "\r"))
+
+        XCTAssertEqual(asked, [rows[7].id])
+        XCTAssertEqual(commands, [.primary])
     }
 
     func testAShiftDoubleClickActsAsShiftReturnAndATripleClickActsOnce() throws {

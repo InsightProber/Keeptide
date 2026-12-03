@@ -41,6 +41,13 @@ struct QueueWindowPlacement {
 
 private extension NSRect {
   var area: CGFloat { isNull || isEmpty ? 0 : width * height }
+
+  func approximatelyEquals(_ other: NSRect, tolerance: CGFloat = 0.5) -> Bool {
+    abs(width - other.width) <= tolerance
+      && abs(height - other.height) <= tolerance
+      && abs(minX - other.minX) <= tolerance
+      && abs(minY - other.minY) <= tolerance
+  }
 }
 
 /// A direct order-out doesn't send windowWillClose. Release the queue in the same event turn.
@@ -62,9 +69,11 @@ final class PasteQueuePanelController: NSWindowController, NSWindowDelegate {
   static let maximumWidth: CGFloat = 400
 
   private enum RecoveryAction { case confirmManualPaste, removeRefusedEntry }
+  private let rowClickRun = QueueRowClickRun()
 
   private let coordinator: PasteQueueCoordinator
   private let onAdd: @MainActor () -> Void
+  private let reducesMotion: @MainActor () -> Bool
   private let root = NSStackView()
   private let header = QueueHeaderStackView()
   private let countLabel = CapsuleLabel()
@@ -88,12 +97,21 @@ final class PasteQueuePanelController: NSWindowController, NSWindowDelegate {
   private var recoveryAction: RecoveryAction?
   private var presentationGeneration: UInt64 = 0
   private var isPresented = false
-  private var hiddenForDeliveryGeneration: UInt64?
+  private var renderedEntryIDs: [UUID] = []
+  private var renderedRows: [UUID: QueueRowButton] = [:]
+  private var animatedTargetFrame: NSRect?
   private var hasPositionedWindow = false
 
-  init(coordinator: PasteQueueCoordinator, onAdd: @escaping @MainActor () -> Void = {}) {
+  init(
+    coordinator: PasteQueueCoordinator,
+    reducesMotion: @escaping @MainActor () -> Bool = {
+      NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+    },
+    onAdd: @escaping @MainActor () -> Void = {}
+  ) {
     self.coordinator = coordinator
     self.onAdd = onAdd
+    self.reducesMotion = reducesMotion
     let panel = PasteQueueWindow(
       contentRect: NSRect(x: 0, y: 0, width: Self.regularWidth, height: 381),
       styleMask: [.titled, .nonactivatingPanel, .closable, .fullSizeContentView],
@@ -106,11 +124,7 @@ final class PasteQueuePanelController: NSWindowController, NSWindowDelegate {
     }
     panel.didOrderOut = { [weak self] in
       guard let self, isPresented else { return }
-      if hiddenForDeliveryGeneration == nil {
-        endPresentation()
-      } else {
-        coordinator.queue.shortcutStateChanged?()
-      }
+      endPresentation()
     }
     panel.didFinishDragging = { [weak self] in self?.keepWindowOnScreen() }
     panel.title = WorkflowText.value("Paste Queue", "粘贴队列")
@@ -152,9 +166,10 @@ final class PasteQueuePanelController: NSWindowController, NSWindowDelegate {
 
   func show() {
     guard let window else { return }
-    isPresented = true
-    presentationGeneration &+= 1
-    hiddenForDeliveryGeneration = nil
+    if !isPresented {
+      isPresented = true
+      presentationGeneration &+= 1
+    }
     resizeWindow(
       entryCount: coordinator.queue.visibleEntries.count,
       phase: coordinator.queue.phase
@@ -185,7 +200,14 @@ final class PasteQueuePanelController: NSWindowController, NSWindowDelegate {
     guard isPresented else { return }
     isPresented = false
     presentationGeneration &+= 1
-    hiddenForDeliveryGeneration = nil
+    rowClickRun.cancel()
+    entriesStack.arrangedSubviews.forEach {
+      entriesStack.removeArrangedSubview($0)
+      $0.removeFromSuperview()
+    }
+    renderedEntryIDs.removeAll()
+    renderedRows.removeAll()
+    animatedTargetFrame = nil
     coordinator.queue.stopAndClear()
     reviewUseID = nil
     recoveryAction = nil
@@ -413,9 +435,13 @@ final class PasteQueuePanelController: NSWindowController, NSWindowDelegate {
     let queue = coordinator.queue
     let entries = queue.visibleEntries
     let count = entries.count
-    entriesHeightConstraint.constant = min(max(CGFloat(count) * 62, 62), 210)
+    let removedRow = updateEntryRows(entries)
     defer {
-      resizeWindow(entryCount: count, phase: queue.phase)
+      if let removedRow {
+        animateRemoval(removedRow, entryCount: count, phase: queue.phase)
+      } else {
+        resizeWindow(entryCount: count, phase: queue.phase)
+      }
       closeIfQueueEnded()
     }
     countLabel.stringValue = WorkflowText.value("\(count)", "\(count) 项")
@@ -439,22 +465,6 @@ final class PasteQueuePanelController: NSWindowController, NSWindowDelegate {
       : WorkflowText.value("Last in, first out", "后加入先用")
     orderButton.cell?.lineBreakMode = .byTruncatingTail
     orderButton.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-
-    entriesStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
-    for (index, entry) in entries.enumerated() {
-      let row = QueueRowButton(entry: entry, index: index, count: count, isDefault: index == 0)
-      row.recordTarget = { [weak coordinator] in coordinator?.recordCurrentTarget() }
-      row.activate = { [weak self] target in
-        self?.take(entry: entry, action: .paste, target: target)
-      }
-      row.reorder = { [weak self] point in self?.reorder(entryID: entry.id, releasePoint: point) }
-      row.menu = entryMenu(for: entry, visibleIndex: index, count: count)
-      entriesStack.addArrangedSubview(row)
-      NSLayoutConstraint.activate([
-        row.widthAnchor.constraint(equalTo: entriesStack.widthAnchor),
-        row.heightAnchor.constraint(equalToConstant: 56),
-      ])
-    }
 
     moreButton.menu = queueMenu()
     let isReviewing = reviewUseID != nil
@@ -528,8 +538,8 @@ final class PasteQueuePanelController: NSWindowController, NSWindowDelegate {
     default:
       if let next = queue.nextEntry {
         updateStatus(
-          visible: WorkflowText.value("Click any item to paste it directly", "点击任意项可直接粘贴"),
-          accessibility: "Default Command-V item: \(next.displayTitle). Click any row to paste it.")
+          visible: WorkflowText.value("Double-click any item to paste it directly", "双击任意项可直接粘贴"),
+          accessibility: "Default Command-V item: \(next.displayTitle). Double-click any row to paste it.")
       } else {
         emptyState.configure(
           title: WorkflowText.value("Queue is empty", "队列为空"),
@@ -542,13 +552,105 @@ final class PasteQueuePanelController: NSWindowController, NSWindowDelegate {
     }
   }
 
+  private func updateEntryRows(_ entries: [PasteQueueEntry]) -> (id: UUID, row: NSView)? {
+    let entryIDs = entries.map(\.id)
+    guard entryIDs != renderedEntryIDs else { return nil }
+    if isPresented, !reducesMotion(), !entryIDs.isEmpty,
+       renderedEntryIDs.count == entryIDs.count + 1,
+       let removedID = renderedEntryIDs.first(where: { !entryIDs.contains($0) }),
+       renderedEntryIDs.filter({ $0 != removedID }) == entryIDs,
+       let row = renderedRows[removedID] {
+      renderedEntryIDs = entryIDs
+      let count = entries.count
+      for (index, entry) in entries.enumerated() {
+        guard let survivor = renderedRows[entry.id] else { continue }
+        survivor.updatePosition(entry: entry, index: index, count: count)
+        survivor.menu = entryMenu(for: entry, visibleIndex: index, count: count)
+      }
+      return (removedID, row)
+    }
+
+    entriesStack.arrangedSubviews.forEach {
+      entriesStack.removeArrangedSubview($0)
+      $0.removeFromSuperview()
+    }
+    renderedEntryIDs = entryIDs
+    renderedRows.removeAll()
+    animatedTargetFrame = nil
+    let count = entries.count
+    for (index, entry) in entries.enumerated() {
+      let row = QueueRowButton(
+        entry: entry, index: index, count: count, clickRun: rowClickRun)
+      row.recordTarget = { [weak coordinator] in coordinator?.recordCurrentTarget() }
+      row.activate = { [weak self] target in
+        self?.take(entry: entry, action: .paste, target: target)
+      }
+      row.reorder = { [weak self] point in self?.reorder(entryID: entry.id, releasePoint: point) }
+      row.menu = entryMenu(for: entry, visibleIndex: index, count: count)
+      entriesStack.addArrangedSubview(row)
+      renderedRows[entry.id] = row
+      NSLayoutConstraint.activate([
+        row.widthAnchor.constraint(equalTo: entriesStack.widthAnchor),
+        row.heightAnchor.constraint(equalToConstant: 56),
+      ])
+    }
+    entriesHeightConstraint.constant = min(max(CGFloat(count) * 62, 62), 210)
+    return nil
+  }
+
+  private func animateRemoval(
+    _ removed: (id: UUID, row: NSView), entryCount: Int, phase: PasteQueuePhase
+  ) {
+    guard let window else { return }
+    keepWindowOnScreen()
+    let generation = presentationGeneration
+    let targetHeight = min(max(CGFloat(entryCount) * 62, 62), 210)
+    let targetFrame = targetWindowFrame(entryCount: entryCount, phase: phase)
+    animatedTargetFrame = targetFrame
+    let height = removed.row.constraints.first {
+      $0.firstAttribute == .height && $0.relation == .equal
+    }
+    root.layoutSubtreeIfNeeded()
+    NSAnimationContext.runAnimationGroup { context in
+      context.duration = 0.18
+      context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+      context.allowsImplicitAnimation = true
+      removed.row.animator().alphaValue = 0
+      height?.animator().constant = 0
+      entriesHeightConstraint.animator().constant = targetHeight
+      window.animator().setFrame(targetFrame, display: true)
+      root.layoutSubtreeIfNeeded()
+    } completionHandler: { [weak self, row = removed.row] in
+      Task { @MainActor in
+        guard let self, self.isPresented, self.presentationGeneration == generation,
+              self.renderedRows[removed.id] === row else { return }
+        self.entriesStack.removeArrangedSubview(row)
+        row.removeFromSuperview()
+        self.renderedRows.removeValue(forKey: removed.id)
+        if self.animatedTargetFrame?.approximatelyEquals(targetFrame) == true {
+          self.animatedTargetFrame = nil
+        }
+      }
+    }
+  }
+
   private func updateStatus(visible: String, accessibility: String) {
     statusLabel.stringValue = visible
-    statusLabel.setAccessibilityValue(accessibility)
+    // A static text field's AX value is its visible string. Keep it truthful and put the fuller instruction in the
+    // native help attribute, where VoiceOver can read it without replacing what is visibly on screen.
+    statusLabel.setAccessibilityHelp(accessibility)
   }
 
   private func resizeWindow(entryCount: Int, phase: PasteQueuePhase) {
     guard let window else { return }
+    let frame = targetWindowFrame(entryCount: entryCount, phase: phase)
+    if let animatedTargetFrame, animatedTargetFrame.approximatelyEquals(frame) { return }
+    guard !window.frame.approximatelyEquals(frame) else { return }
+    window.setFrame(frame, display: window.isVisible, animate: false)
+  }
+
+  private func targetWindowFrame(entryCount: Int, phase: PasteQueuePhase) -> NSRect {
+    guard let window else { return .zero }
     let targetSize: NSSize
     if reviewUseID != nil {
       targetSize = NSSize(width: Self.reviewWidth, height: 410)
@@ -565,16 +667,11 @@ final class PasteQueuePanelController: NSWindowController, NSWindowDelegate {
         height: min(363, 153 + min(CGFloat(entryCount) * 62, 210))
       )
     }
-    guard
-      abs(window.frame.height - targetSize.height) > 0.5
-        || abs(window.frame.width - targetSize.width) > 0.5
-    else { return }
     let current = window.frame
     let resized = NSRect(
       x: current.minX, y: current.maxY - targetSize.height, width: targetSize.width,
       height: targetSize.height)
-    let frame = (window as? PasteQueueWindow)?.isBeingDragged == true ? resized : fittedWindowFrame(resized)
-    window.setFrame(frame, display: window.isVisible, animate: false)
+    return (window as? PasteQueueWindow)?.isBeingDragged == true ? resized : fittedWindowFrame(resized)
   }
 
   private func keepWindowOnScreen() {
@@ -595,19 +692,11 @@ final class PasteQueuePanelController: NSWindowController, NSWindowDelegate {
 
   private func take(entry: PasteQueueEntry, action: PasteQueueAction, target: PasteTarget?) {
     let presentation = presentationGeneration
-    if action == .paste {
-      Task { [weak self] in
-        guard let self else { return }
-        await coordinator.take(
-          entryID: entry.id, action: action, target: target,
-          dismiss: { [weak self] in self?.hideForDelivery(presentation: presentation) }
-        )
-      }
-    } else {
-      Task { [weak self] in
-        guard let self else { return }
-        await coordinator.take(entryID: entry.id, action: action, target: target)
-      }
+    Task { [weak self] in
+      guard let self, isPresented, presentationGeneration == presentation else { return }
+      // This is a nonactivating panel and queue delivery posts directly to the revalidated target process. Keeping
+      // it onscreen also keeps Command-V ownership stable throughout validation and delivery.
+      await coordinator.take(entryID: entry.id, action: action, target: target)
     }
   }
 
@@ -701,10 +790,11 @@ final class PasteQueuePanelController: NSWindowController, NSWindowDelegate {
     let point = entriesStack.convert(releasePoint, from: nil)
     guard entriesStack.bounds.contains(point) else { return }
     let visible = coordinator.queue.visibleEntries
+    let visibleRows = visible.compactMap { renderedRows[$0.id] }
     guard let source = visible.firstIndex(where: { $0.id == entryID }),
-      let destination = entriesStack.arrangedSubviews.indices.min(by: {
-        abs(entriesStack.arrangedSubviews[$0].frame.midY - point.y)
-          < abs(entriesStack.arrangedSubviews[$1].frame.midY - point.y)
+      let destination = visibleRows.indices.min(by: {
+        abs(visibleRows[$0].frame.midY - point.y)
+          < abs(visibleRows[$1].frame.midY - point.y)
       })
     else { return }
     coordinator.queue.moveVisibleEntry(from: source, to: destination)
@@ -714,32 +804,11 @@ final class PasteQueuePanelController: NSWindowController, NSWindowDelegate {
     if case .needsConfirmation = outcome { return }
     reviewUseID = nil
     rebuild()
-    restoreAfterDeliveryIfNeeded()
   }
 
   private func closeIfQueueEnded() {
     guard isPresented, coordinator.queue.entries.isEmpty, !coordinator.queue.isCollecting else { return }
     close()
-  }
-
-  private func hideForDelivery(presentation: UInt64) {
-    guard isPresented, presentationGeneration == presentation, window?.isVisible == true else {
-      return
-    }
-    hiddenForDeliveryGeneration = presentation
-    window?.orderOut(nil)
-  }
-
-  private func restoreAfterDeliveryIfNeeded() {
-    guard isPresented, hiddenForDeliveryGeneration == presentationGeneration else { return }
-    hiddenForDeliveryGeneration = nil
-    guard !coordinator.queue.entries.isEmpty else {
-      endPresentation()
-      return
-    }
-    keepWindowOnScreen()
-    window?.orderFront(nil)
-    coordinator.queue.shortcutStateChanged?()
   }
 
   @objc private func toggleCollection() {
@@ -811,36 +880,42 @@ private final class ClosureMenuItem: NSMenuItem {
 }
 
 @MainActor
+private final class QueueRowClickRun {
+  private weak var firstRow: QueueRowButton?
+
+  func rememberFirstClick(on row: QueueRowButton) {
+    firstRow = row
+  }
+
+  func finishesDoubleClick(on row: QueueRowButton) -> Bool {
+    defer { cancel() }
+    return firstRow === row
+  }
+
+  func cancel() {
+    firstRow = nil
+  }
+}
+
+@MainActor
 private final class QueueRowButton: NSButton {
   var recordTarget: (() -> PasteTarget?)?
   var activate: ((PasteTarget?) -> Void)?
   var reorder: ((NSPoint) -> Void)?
+  private let clickRun: QueueRowClickRun
+  private let positionLabel = CapsuleLabel()
+  private let titleLabel = NSTextField(labelWithString: "")
 
-  init(entry: PasteQueueEntry, index: Int, count: Int, isDefault: Bool) {
+  init(entry: PasteQueueEntry, index: Int, count: Int, clickRun: QueueRowClickRun) {
+    self.clickRun = clickRun
     super.init(frame: .zero)
     title = ""
     isBordered = false
     wantsLayer = true
     layer?.cornerRadius = 8
-    layer?.borderWidth = isDefault ? 1 : 0.5
-    layer?.borderColor =
-      isDefault ? NSColor.systemBlue.withAlphaComponent(0.75).cgColor : NSColor.separatorColor.cgColor
-    layer?.backgroundColor =
-      NSColor.controlBackgroundColor.withAlphaComponent(isDefault ? 0.72 : 0.46).cgColor
     setButtonType(.momentaryChange)
     target = self
     action = #selector(activateFromAccessibility)
-    setAccessibilityIdentifier("PasteQueueEntry-\(entry.id.uuidString)")
-    setAccessibilityLabel(
-      "\(entry.displayTitle), \(String(describing: entry.expectedKind)), item \(index + 1) of \(count), "
-        + (isDefault ? "default Command-V item" : "queued"))
-    toolTip = WorkflowText.value(
-      isDefault
-        ? "Default ⌘V item. Click to paste \(entry.displayTitle)"
-        : "Click to paste \(entry.displayTitle)",
-      isDefault
-        ? "⌘V 默认项目。点击粘贴 \(entry.displayTitle)"
-        : "点击粘贴 \(entry.displayTitle)")
 
     let row = NSStackView()
     row.orientation = .horizontal
@@ -849,24 +924,17 @@ private final class QueueRowButton: NSButton {
     row.translatesAutoresizingMaskIntoConstraints = false
     let grip = QueueGripView()
     row.addArrangedSubview(grip)
-    let number = CapsuleLabel()
-    number.stringValue = "\(index + 1)"
-    number.fillColor = isDefault ? .systemBlue : .quaternaryLabelColor
-    number.textColor = isDefault ? .white : .secondaryLabelColor
-    number.setAccessibilityElement(false)
-    number.setAccessibilityIdentifier("PasteQueueEntryPosition-\(entry.id.uuidString)")
-    row.addArrangedSubview(number)
+    positionLabel.setAccessibilityElement(false)
+    row.addArrangedSubview(positionLabel)
     let text = NSStackView()
     text.orientation = .vertical
     text.alignment = .leading
     text.spacing = 2
-    let title = NSTextField(labelWithString: entry.displayTitle)
-    title.font = .systemFont(ofSize: 12.5, weight: isDefault ? .semibold : .medium)
-    title.maximumNumberOfLines = 1
-    title.usesSingleLineMode = true
-    title.lineBreakMode = .byTruncatingTail
-    title.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-    text.addArrangedSubview(title)
+    titleLabel.maximumNumberOfLines = 1
+    titleLabel.usesSingleLineMode = true
+    titleLabel.lineBreakMode = .byTruncatingTail
+    titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+    text.addArrangedSubview(titleLabel)
     let fallbackSubtitle =
       entry.expectedMemoKind == .promptTemplate
       ? WorkflowText.value("Prompt template · fill before pasting", "提示词模板 · 填写后粘贴")
@@ -902,12 +970,53 @@ private final class QueueRowButton: NSButton {
       icon.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
       icon.centerYAnchor.constraint(equalTo: centerYAnchor),
     ])
+    updatePosition(entry: entry, index: index, count: count)
   }
 
   required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+  func updatePosition(entry: PasteQueueEntry, index: Int, count: Int) {
+    let isDefault = index == 0
+    setAccessibilityIdentifier("PasteQueueEntry-\(entry.id.uuidString)")
+    setAccessibilityLabel(
+      "\(entry.displayTitle), \(String(describing: entry.expectedKind)), item \(index + 1) of \(count), "
+        + (isDefault ? "default Command-V item" : "queued"))
+    toolTip = WorkflowText.value(
+      isDefault
+        ? "Default ⌘V item. Double-click to paste \(entry.displayTitle)"
+        : "Double-click to paste \(entry.displayTitle)",
+      isDefault
+        ? "⌘V 默认项目。双击粘贴 \(entry.displayTitle)"
+        : "双击粘贴 \(entry.displayTitle)")
+
+    layer?.borderWidth = isDefault ? 1 : 0.5
+    layer?.borderColor =
+      isDefault ? NSColor.systemBlue.withAlphaComponent(0.75).cgColor : NSColor.separatorColor.cgColor
+    layer?.backgroundColor =
+      NSColor.controlBackgroundColor.withAlphaComponent(isDefault ? 0.72 : 0.46).cgColor
+
+    positionLabel.stringValue = "\(index + 1)"
+    positionLabel.fillColor = isDefault ? .systemBlue : .quaternaryLabelColor
+    positionLabel.textColor = isDefault ? .white : .secondaryLabelColor
+    positionLabel.setAccessibilityIdentifier("PasteQueueEntryPosition-\(entry.id.uuidString)")
+    positionLabel.setAccessibilityValue(positionLabel.stringValue)
+    titleLabel.stringValue = entry.displayTitle
+    titleLabel.font = .systemFont(ofSize: 12.5, weight: isDefault ? .semibold : .medium)
+  }
+
   override func mouseDown(with event: NSEvent) {
-    guard event.clickCount == 1 else { return }
-    let target = recordTarget?()
+    guard event.clickCount == 1 || event.clickCount == 2 else {
+      clickRun.cancel()
+      return
+    }
+    let shouldActivate: Bool
+    if event.clickCount == 2 {
+      shouldActivate = clickRun.finishesDoubleClick(on: self)
+    } else {
+      clickRun.cancel()
+      shouldActivate = false
+    }
+    let target = shouldActivate ? recordTarget?() : nil
     let origin = event.locationInWindow
     let windowNumber = event.windowNumber
     var dragged = false
@@ -917,16 +1026,32 @@ private final class QueueRowButton: NSButton {
         dragged = dragged || hypot(point.x - origin.x, point.y - origin.y) > 3
         continue
       }
-      guard next.windowNumber == windowNumber else { return }
+      guard next.windowNumber == windowNumber else {
+        clickRun.cancel()
+        return
+      }
       let inside = bounds.contains(convert(next.locationInWindow, from: nil))
-      if dragged { reorder?(next.locationInWindow) } else if inside { activate?(target) }
+      if dragged {
+        clickRun.cancel()
+        reorder?(next.locationInWindow)
+      } else if inside, shouldActivate {
+        activate?(target)
+      } else if inside, event.clickCount == 1 {
+        clickRun.rememberFirstClick(on: self)
+      } else {
+        clickRun.cancel()
+      }
       return
     }
   }
   override func rightMouseDown(with event: NSEvent) {
+    clickRun.cancel()
     if let menu { NSMenu.popUpContextMenu(menu, with: event, for: self) }
   }
-  @objc private func activateFromAccessibility() { activate?(recordTarget?()) }
+  @objc private func activateFromAccessibility() {
+    clickRun.cancel()
+    activate?(recordTarget?())
+  }
 }
 
 @MainActor

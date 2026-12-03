@@ -286,6 +286,26 @@ final class QuickAccessUITests: XCTestCase {
         XCTAssertEqual(copiedText(host: host)?.trimmingCharacters(in: .whitespacesAndNewlines), "echo synthetic-beta")
     }
 
+    func testDoubleClickUsesTheCardUnderTheOriginalPointer() throws {
+        let (app, host) = launchKeeptideWithHost()
+        let frames = try openPanel(app)
+        let newest = clip("Synthetic alpha note", in: frames)
+        XCTAssertTrue(newest.waitForExistence(timeout: 8))
+        let candidates = ["合成中文剪贴板条目，用于快捷面板测试", "echo synthetic-beta"]
+        let strip = stripElement(in: app).frame
+        let text = try XCTUnwrap(candidates.first { title in
+            let card = clip(title, in: frames)
+            return card.exists && strip.contains(CGPoint(x: card.frame.midX, y: card.frame.midY))
+        })
+        let card = clip(text, in: frames)
+        XCTAssertGreaterThan(card.frame.midX, newest.frame.midX)
+
+        card.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).doubleClick()
+
+        XCTAssertTrue(app.dialogs["KeeptideQuickAccessPanel"].waitForNonExistence(timeout: 5))
+        XCTAssertEqual(copiedText(host: host)?.trimmingCharacters(in: .newlines), text)
+    }
+
     func testShiftReturnOnTheImageRowShowsTheReason() throws {
         let (app, host) = launchKeeptideWithHost()
         let frames = try openPanel(app)

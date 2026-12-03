@@ -83,7 +83,7 @@ final class DirectPasteHostUITests: XCTestCase {
         XCTAssertEqual(copiedText(host: host), "Synthetic alpha note")
     }
 
-    func testClickingAQueuedItemPastesItExactlyOnceIntoTheRecordedHost() throws {
+    func testOnlyDoubleClickingAQueuedItemPastesItExactlyOnceIntoTheRecordedHost() throws {
         continueAfterFailure = false
         let sessionID = UUID()
         let app = XCUIApplication()
@@ -122,6 +122,10 @@ final class DirectPasteHostUITests: XCTestCase {
         XCTAssertTrue(queued.label.hasPrefix("Synthetic alpha note"), queue.debugDescription)
 
         clickNonactivatingQueueControl(queued, through: host)
+        Thread.sleep(forTimeInterval: NSEvent.doubleClickInterval + 0.15)
+        XCTAssertEqual(text(of: host.staticTexts["ReceivedPasteCount"]), "0")
+        XCTAssertTrue(queued.exists, queue.debugDescription)
+        clickNonactivatingQueueControl(queued, through: host, clickCount: 2)
 
         let count = host.staticTexts["ReceivedPasteCount"]
         let received = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", "1"), object: count)
@@ -138,9 +142,9 @@ final class DirectPasteHostUITests: XCTestCase {
             }
             XCTAssertFalse(
                 statusValue.contains("(noTarget)"),
-                "The queue click lost its recorded target, possibly because XCUITest activated Keeptide: \(statusValue)"
+                "The queue double-click lost its recorded target, possibly because XCUITest activated Keeptide: \(statusValue)"
             )
-            XCTFail("The queued click neither reached the host nor reported notPermitted: \(statusValue)")
+            XCTFail("The queued double-click neither reached the host nor reported notPermitted: \(statusValue)")
         }
         Self.directPasteAuthorized = true
         assertOneCommandVReachedTheReceiver(app: app, host: host, closing: queue)
@@ -194,6 +198,7 @@ final class DirectPasteHostUITests: XCTestCase {
     private func clickNonactivatingQueueControl(
         _ control: XCUIElement,
         through host: XCUIApplication,
+        clickCount: Int = 1,
         file: StaticString = #filePath,
         line: UInt = #line
     ) {
@@ -218,7 +223,12 @@ final class DirectPasteHostUITests: XCTestCase {
             dx: controlCenter.x - hostFrame.minX,
             dy: controlCenter.y - hostFrame.minY
         )
-        hostWindow.coordinate(withNormalizedOffset: .zero).withOffset(offsetFromHostOrigin).click()
+        let coordinate = hostWindow.coordinate(withNormalizedOffset: .zero).withOffset(offsetFromHostOrigin)
+        if clickCount == 2 {
+            coordinate.doubleClick()
+        } else {
+            coordinate.click()
+        }
 
         XCTAssertEqual(NSWorkspace.shared.frontmostApplication?.bundleIdentifier, Self.hostBundleIdentifier,
                        "The pointer click activated Keeptide instead of behaving like its nonactivating panel.",

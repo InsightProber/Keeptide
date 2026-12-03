@@ -549,6 +549,206 @@ final class PasteQueueSessionTests: XCTestCase {
         XCTAssertEqual(panel.window?.isVisible, false, "The panel may stay hidden once the final item succeeds")
     }
 
+    func testQueueRowsRequireTwoPressesOnTheSameRowAndKeepTheirAccessibilityAction() async throws {
+        let fixture = try PasteFixture(self)
+        let firstRef = try await fixture.insert([[("public.utf8-plain-text", Data("first".utf8))]])
+        let secondRef = try await fixture.insert([[("public.utf8-plain-text", Data("second".utf8))]])
+        let storeIdentity = try await fixture.controller.identity()
+        let fake = FakeDirectPasteSystem()
+        let queue = PasteQueueSession(storeIdentity: storeIdentity, isWindowVisible: { true })
+        let firstEntry = PasteQueueEntry(
+            storeIdentity: storeIdentity, ref: firstRef, expectedKind: .text,
+            displayTitle: "First", source: .manual
+        )
+        let secondEntry = PasteQueueEntry(
+            storeIdentity: storeIdentity, ref: secondRef, expectedKind: .text,
+            displayTitle: "Second", source: .manual
+        )
+        queue.enqueue(firstEntry)
+        queue.enqueue(secondEntry)
+        let panel = PasteQueuePanelController(
+            coordinator: PasteQueueCoordinator(queue: queue, paste: fixture.service(system: fake.system))
+        )
+        addTeardownBlock { panel.close() }
+        panel.show()
+        let first = try queueButton(labelPrefix: "First", in: panel)
+        let second = try queueButton(labelPrefix: "Second", in: panel)
+
+        try clickQueueRow(first, count: 1, timestamp: 100)
+        try clickQueueRow(second, count: 2, timestamp: 100.05)
+        await Task.yield()
+        XCTAssertEqual(fake.sent, [], "A second press on another row cannot finish the first row's click run.")
+        XCTAssertEqual(queue.entries.count, 2)
+
+        try clickQueueRow(first, count: 2, timestamp: 200)
+        await Task.yield()
+        XCTAssertEqual(fake.sent, [], "A count-two event without a preceding first press cannot activate a row.")
+        XCTAssertEqual(queue.entries.count, 2)
+
+        try clickQueueRow(first, count: 3, timestamp: 250)
+        await Task.yield()
+        XCTAssertEqual(fake.sent, [], "A third press cannot activate a row or carry a click run forward.")
+        XCTAssertEqual(queue.entries.count, 2)
+
+        try clickQueueRow(first, count: 1, timestamp: 300)
+        try clickQueueRow(first, count: 2, timestamp: 300 + NSEvent.doubleClickInterval / 2)
+        try await SearchTestSupport.waitUntil { fake.sent.count == 1 }
+        XCTAssertEqual(queue.entries.map(\.id), [secondEntry.id])
+        try await SearchTestSupport.waitUntil {
+            guard let content = panel.window?.contentView else { return false }
+            return allViews(in: content).contains {
+                $0.accessibilityIdentifier() == "PasteQueueCount"
+                    && $0.toolTip == WorkflowText.value("1 items", "1 项")
+            }
+        }
+
+        let remaining = try queueButton(labelPrefix: "Second", in: panel)
+        remaining.performClick(nil)
+        try await SearchTestSupport.waitUntil { fake.sent.count == 2 }
+        XCTAssertTrue(queue.entries.isEmpty, "The accessibility press remains an immediate explicit action.")
+    }
+
+    func testQueueDeliveryKeepsThePanelVisibleCollapsesAMiddleRowAndCannotReopenAfterClose() async throws {
+        let fixture = try PasteFixture(self)
+        var refs: [ContentRef] = []
+        for text in ["first", "middle", "last"] {
+            refs.append(try await fixture.insert([[("public.utf8-plain-text", Data(text.utf8))]]))
+        }
+        let identity = try await fixture.controller.identity()
+        let fake = FakeDirectPasteSystem()
+        let queue = PasteQueueSession(storeIdentity: identity, isWindowVisible: { true })
+        let entries = zip(refs, ["First", "Middle", "Last"]).map { ref, title in
+            PasteQueueEntry(
+                storeIdentity: identity, ref: ref, expectedKind: .text,
+                displayTitle: title, source: .manual
+            )
+        }
+        entries.forEach(queue.enqueue)
+        let panel = PasteQueuePanelController(
+            coordinator: PasteQueueCoordinator(queue: queue, paste: fixture.service(system: fake.system)),
+            reducesMotion: { false }
+        )
+        addTeardownBlock { panel.close() }
+        panel.show()
+        let window = try XCTUnwrap(panel.window)
+        let firstBefore = try queueButton(labelPrefix: "First", in: panel)
+        let lastBefore = try queueButton(labelPrefix: "Last", in: panel)
+        let initialFrame = window.frame
+        var visibleDuringSend: [Bool] = []
+        var frameDuringSend: [NSRect] = []
+        fake.onSend = {
+            visibleDuringSend.append(window.isVisible)
+            frameDuringSend.append(window.frame)
+        }
+
+        let middle = try queueButton(labelPrefix: "Middle", in: panel)
+        try clickQueueRow(middle, count: 1, timestamp: 100)
+        try clickQueueRow(middle, count: 2, timestamp: 100 + NSEvent.doubleClickInterval / 2)
+        try await SearchTestSupport.waitUntil { fake.sent.count == 1 }
+
+        XCTAssertEqual(visibleDuringSend, [true], "Delivery must not order out and recreate the queue window.")
+        XCTAssertEqual(frameDuringSend, [initialFrame], "The row transition starts after the target receives ⌘V.")
+        XCTAssertTrue(window.isVisible)
+        try await SearchTestSupport.waitUntil(timeout: .milliseconds(160)) {
+            guard let opacity = middle.layer?.presentation()?.opacity else { return false }
+            return opacity > 0.01 && opacity < 0.99
+        }
+        try await SearchTestSupport.waitUntil {
+            let labels = self.queueRowLabels(in: panel)
+            return labels.count == 2 && labels[0].hasPrefix("First,") && labels[1].hasPrefix("Last,")
+        }
+        XCTAssertEqual(queue.visibleEntries.map(\.id), [entries[0].id, entries[2].id])
+        XCTAssertTrue(try queueButton(labelPrefix: "First", in: panel) === firstBefore)
+        XCTAssertTrue(try queueButton(labelPrefix: "Last", in: panel) === lastBefore)
+        XCTAssertLessThan(window.frame.height, initialFrame.height)
+
+        let last = try queueButton(labelPrefix: "Last", in: panel)
+        let lastMenu = try XCTUnwrap(last.menu)
+        lastMenu.performActionForItem(at: try XCTUnwrap(lastMenu.items.firstIndex { $0.title == "Paste now" }))
+        try await SearchTestSupport.waitUntil { fake.sent.count == 2 }
+        panel.close()
+        try await Task.sleep(for: .milliseconds(300))
+
+        XCTAssertEqual(visibleDuringSend, [true, true])
+        XCTAssertFalse(window.isVisible, "An animation completion from an earlier delivery must not reopen a closed queue.")
+        XCTAssertTrue(queue.entries.isEmpty)
+    }
+
+    func testQueuePanelFinishesTwoOverlappingRowRemovalsWithoutRebuildingSurvivors() async throws {
+        let fixture = try PasteFixture(self)
+        let queue = PasteQueueSession(storeIdentity: identity, isWindowVisible: { true })
+        let entries = [
+            queueEntry(byte: 31, title: "First"),
+            queueEntry(byte: 32, title: "Second"),
+            queueEntry(byte: 33, title: "Third"),
+            queueEntry(byte: 34, title: "Fourth"),
+        ]
+        entries.forEach(queue.enqueue)
+        let panel = PasteQueuePanelController(
+            coordinator: PasteQueueCoordinator(queue: queue, paste: fixture.service(system: .unavailable)),
+            reducesMotion: { false }
+        )
+        addTeardownBlock { panel.close() }
+        panel.show()
+        let window = try XCTUnwrap(panel.window)
+        let first = try queueButton(labelPrefix: "First", in: panel)
+        let second = try queueButton(labelPrefix: "Second", in: panel)
+        let third = try queueButton(labelPrefix: "Third", in: panel)
+        let fourth = try queueButton(labelPrefix: "Fourth", in: panel)
+        let initialHeight = window.frame.height
+
+        XCTAssertTrue(queue.remove(entryID: entries[1].id))
+        try await SearchTestSupport.waitUntil(timeout: .milliseconds(160)) {
+            guard let opacity = second.layer?.presentation()?.opacity else { return false }
+            return opacity > 0.01 && opacity < 0.99
+        }
+        XCTAssertTrue(queue.remove(entryID: entries[2].id))
+
+        try await SearchTestSupport.waitUntil {
+            let labels = self.queueRowLabels(in: panel)
+            return labels.count == 2 && labels[0].hasPrefix("First,") && labels[1].hasPrefix("Fourth,")
+        }
+        XCTAssertNil(second.superview)
+        XCTAssertNil(third.superview)
+        XCTAssertTrue(try queueButton(labelPrefix: "First", in: panel) === first)
+        XCTAssertTrue(try queueButton(labelPrefix: "Fourth", in: panel) === fourth)
+        XCTAssertEqual(queue.visibleEntries.map(\.id), [entries[0].id, entries[3].id])
+        XCTAssertTrue(window.isVisible)
+        XCTAssertLessThan(window.frame.height, initialHeight)
+    }
+
+    func testQueuePanelHonorsReducedMotionWhenRemovingARow() async throws {
+        let fixture = try PasteFixture(self)
+        let queue = PasteQueueSession(storeIdentity: identity, isWindowVisible: { true })
+        let entries = [
+            queueEntry(byte: 41, title: "First"),
+            queueEntry(byte: 42, title: "Second"),
+            queueEntry(byte: 43, title: "Third"),
+        ]
+        entries.forEach(queue.enqueue)
+        let panel = PasteQueuePanelController(
+            coordinator: PasteQueueCoordinator(queue: queue, paste: fixture.service(system: .unavailable)),
+            reducesMotion: { true }
+        )
+        addTeardownBlock { panel.close() }
+        panel.show()
+        let removed = try queueButton(labelPrefix: "Second", in: panel)
+
+        XCTAssertTrue(queue.remove(entryID: entries[1].id))
+
+        try await SearchTestSupport.waitUntil {
+            let labels = self.queueRowLabels(in: panel)
+            return labels.count == 2 && labels[0].hasPrefix("First,") && labels[1].hasPrefix("Third,")
+        }
+        XCTAssertNil(removed.superview)
+        let remaining = [
+            try queueButton(labelPrefix: "First", in: panel),
+            try queueButton(labelPrefix: "Third", in: panel),
+        ]
+        XCTAssertTrue(remaining.allSatisfy { $0.layer?.animationKeys()?.isEmpty != false })
+        XCTAssertTrue(panel.window?.isVisible == true)
+    }
+
     func testQueuePanelDoesNotReappearAfterItWasClosedDuringDelivery() async throws {
         let fixture = try PasteFixture(self)
         let ref = try await fixture.insert([[("public.utf8-plain-text", Data("delayed".utf8))]])
@@ -636,7 +836,7 @@ final class PasteQueueSessionTests: XCTestCase {
         let queue = PasteQueueSession(storeIdentity: identity, isWindowVisible: { true })
         let coordinator = PasteQueueCoordinator(queue: queue, paste: fixture.service(system: .unavailable))
         var addRequests = 0
-        let panel = PasteQueuePanelController(coordinator: coordinator) { addRequests += 1 }
+        let panel = PasteQueuePanelController(coordinator: coordinator, onAdd: { addRequests += 1 })
         addTeardownBlock { panel.close() }
         panel.show()
         let content = try XCTUnwrap(panel.window?.contentView)
@@ -651,11 +851,12 @@ final class PasteQueueSessionTests: XCTestCase {
             $0.accessibilityIdentifier() == "PasteQueueStatus"
         })
         XCTAssertEqual(
-            status.accessibilityValue(),
-            WorkflowText.value(
-                "Choose an item, then add it to the queue",
-                "选择内容后，使用“加入粘贴队列”"
-            )
+            status.stringValue,
+            WorkflowText.value("Choose an item, then add it to the queue", "选择内容后，使用“加入粘贴队列”")
+        )
+        XCTAssertEqual(
+            status.accessibilityHelp(),
+            "In Quick Access, choose a clip, then choose Add to Paste Queue from its actions."
         )
     }
 
@@ -702,6 +903,7 @@ final class PasteQueueSessionTests: XCTestCase {
         let buttons = allViews(in: firstRow).compactMap { $0 as? NSButton }
         let paste = try XCTUnwrap(buttons.first { ($0.accessibilityLabel() ?? "").hasPrefix(longTitle + ",") })
         XCTAssertEqual(buttons.count, 1, "Copy, remove and ordering controls belong in menus, not every row")
+        XCTAssertTrue(try XCTUnwrap(paste.toolTip).contains("Double-click to paste"))
         XCTAssertGreaterThanOrEqual(paste.frame.width, 280)
         XCTAssertGreaterThanOrEqual(paste.frame.height, 52)
         for row in document.arrangedSubviews.prefix(2) {
@@ -721,6 +923,17 @@ final class PasteQueueSessionTests: XCTestCase {
         })
         XCTAssertEqual(count.accessibilityLabel(), "12 items in queue")
         XCTAssertGreaterThanOrEqual(more.menu?.items.count ?? 0, 5)
+        let status = try XCTUnwrap(allViews(in: content).compactMap { $0 as? NSTextField }.first {
+            $0.accessibilityIdentifier() == "PasteQueueStatus"
+        })
+        XCTAssertEqual(
+            status.stringValue,
+            WorkflowText.value("Double-click any item to paste it directly", "双击任意项可直接粘贴")
+        )
+        XCTAssertEqual(
+            status.accessibilityHelp(),
+            "Default Command-V item: \(longTitle). Double-click any row to paste it."
+        )
     }
 
     func testQueuePanelKeepsItsCompactWidthWhenLongContentRefreshesAndTheWindowReopens() async throws {
@@ -865,6 +1078,49 @@ final class PasteQueueSessionTests: XCTestCase {
 
         try assertPresentation(order: .firstInFirstOut, defaultEntry: entries[0])
         try assertPresentation(order: .lastInFirstOut, defaultEntry: entries[2])
+    }
+
+    func testQueuePanelRefreshesTheSurvivingFirstRowsPositionAndDefaultPresentation() async throws {
+        let fixture = try PasteFixture(self)
+        let queue = PasteQueueSession(storeIdentity: identity, isWindowVisible: { true })
+        let entries = [
+            queueEntry(byte: 1, title: "First"),
+            queueEntry(byte: 2, title: "Second"),
+            queueEntry(byte: 3, title: "Third"),
+        ]
+        entries.forEach(queue.enqueue)
+        let controller = PasteQueuePanelController(
+            coordinator: PasteQueueCoordinator(queue: queue, paste: fixture.service(system: .unavailable)),
+            reducesMotion: { false }
+        )
+        addTeardownBlock { controller.close() }
+        controller.show()
+        let content = try XCTUnwrap(controller.window?.contentView)
+        content.layoutSubtreeIfNeeded()
+        let originalSecond = try XCTUnwrap(allViews(in: content).compactMap { $0 as? NSButton }.first {
+            $0.accessibilityIdentifier() == "PasteQueueEntry-\(entries[1].id.uuidString)"
+        })
+
+        XCTAssertTrue(queue.remove(entryID: entries[0].id))
+
+        try await SearchTestSupport.waitUntil {
+            content.layoutSubtreeIfNeeded()
+            return (originalSecond.accessibilityLabel() ?? "").contains("item 1 of 2, default Command-V item")
+        }
+        let survivingSecond = try XCTUnwrap(allViews(in: content).compactMap { $0 as? NSButton }.first {
+            $0.accessibilityIdentifier() == "PasteQueueEntry-\(entries[1].id.uuidString)"
+        })
+        XCTAssertTrue(survivingSecond === originalSecond, "Animated removal should update the surviving native row in place.")
+        XCTAssertEqual(survivingSecond.layer?.borderWidth, 1)
+        XCTAssertTrue(survivingSecond.toolTip?.contains("Default ⌘V item") == true)
+        let position = try XCTUnwrap(allViews(in: survivingSecond).first {
+            $0.accessibilityIdentifier() == "PasteQueueEntryPosition-\(entries[1].id.uuidString)"
+        })
+        XCTAssertEqual(position.accessibilityValue() as? String, "1")
+        let title = try XCTUnwrap(allViews(in: survivingSecond).compactMap { $0 as? NSTextField }.first {
+            $0.stringValue == entries[1].displayTitle
+        })
+        XCTAssertTrue(NSFontManager.shared.traits(of: try XCTUnwrap(title.font)).contains(.boldFontMask))
     }
 
     func testQueueCountGlyphsAreCenteredInsideOneAndTwoDigitCapsules() throws {
@@ -1336,6 +1592,29 @@ final class PasteQueueSessionTests: XCTestCase {
         }.first {
             ($0.accessibilityLabel() ?? "").hasPrefix(labelPrefix + ",")
         })
+    }
+
+    private func clickQueueRow(_ row: NSButton, count: Int, timestamp: TimeInterval) throws {
+        let window = try XCTUnwrap(row.window)
+        let point = row.convert(NSPoint(x: row.bounds.midX, y: row.bounds.midY), to: nil)
+        func event(_ type: NSEvent.EventType) throws -> NSEvent {
+            try XCTUnwrap(NSEvent.mouseEvent(
+                with: type, location: point, modifierFlags: [], timestamp: timestamp,
+                windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: count,
+                pressure: type == .leftMouseUp ? 0 : 1
+            ))
+        }
+        NSApp.postEvent(try event(.leftMouseUp), atStart: false)
+        row.mouseDown(with: try event(.leftMouseDown))
+        NSApp.discardEvents(matching: .leftMouseUp, before: nil)
+    }
+
+    private func queueRowLabels(in controller: PasteQueuePanelController) -> [String] {
+        allViews(in: controller.window?.contentView ?? NSView()).compactMap { view in
+            guard let button = view as? NSButton,
+                  button.accessibilityIdentifier().hasPrefix("PasteQueueEntry-") else { return nil }
+            return button.accessibilityLabel()
+        }
     }
 
     private func attachPanelSnapshot(_ controller: PasteQueuePanelController, named name: String) async throws {

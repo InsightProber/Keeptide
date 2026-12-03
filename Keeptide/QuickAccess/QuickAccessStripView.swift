@@ -150,6 +150,16 @@ final class QuickAccessStripView: NSView {
     /// The row chosen by the click that began the current run of clicks on the strip, and when the run's latest press
     /// came.
     private var clickRun: (row: QuickAccessRow.ID, lastPress: TimeInterval)?
+    /// A single click selects at once but holds the film until the system's double-click interval ends. That leaves the
+    /// first click's card under the pointer for a second press without making keyboard actions use the old selection.
+    private var pendingPointerMotion: Task<Void, Never>?
+    private struct PointerHold {
+        let placement: StripPlacement
+        let layoutIndex: Int
+        let rowIDs: [QuickAccessRow.ID]
+        var target: QuickAccessRow.ID
+    }
+    private var pointerHold: PointerHold?
     /// A double click's row, and whether its second press held ⇧, until that press is released.
     private var pendingActivation: (row: QuickAccessRow.ID, plainText: Bool)?
     private var reported: (refs: [ContentRef], lastOnScreen: Int)?
@@ -197,12 +207,19 @@ final class QuickAccessStripView: NSView {
               slides: Bool = true, textMarks: [ContentRef: StripTextMark] = [:],
               translationMarks: [ContentRef: StripTranslationMark] = [:],
               linkPreviews: [ContentRef: LinkPreview] = [:]) {
+        // Only the state response for the row whose pointer press began the hold may keep that hold. Search, keyboard,
+        // filtering, loading a different list, or another owner choosing a row must take effect immediately and must
+        // not be pulled back later by the old click's timer.
+        if let pointerHold, selection != pointerHold.target || pointerHold.rowIDs != rows.map(\.id) {
+            self.pointerHold = nil
+            cancelPendingPointerMotion()
+        }
         let selectionChanged = selection != self.selection
         // Where the selected clip was drawn, the fingers' push included, so that the film can slide from there to
         // where it now rests: a newly selected clip, or the same one when rows before it come or go or its place
         // moves. The springs still running are read before another joins them. Rows of another list take the place
         // of the last list's where they stand, without sliding.
-        let start = slides && metrics == self.metrics
+        let start = pointerHold == nil && slides && metrics == self.metrics
             ? selection.flatMap { frames[$0] }.map { $0.frame.midX - $0.placedPush + pushed } : nil
         let running = drawnOffset
         let previousIndex = selectedIndex
@@ -325,7 +342,10 @@ final class QuickAccessStripView: NSView {
         if let window {
             NotificationCenter.default.removeObserver(self, name: NSWindow.didResignKeyNotification, object: window)
         }
-        if newWindow == nil { stopMotion() }
+        if newWindow == nil {
+            cancelPendingPointerMotion()
+            stopMotion()
+        }
         super.viewWillMove(toWindow: newWindow)
     }
 
@@ -347,6 +367,7 @@ final class QuickAccessStripView: NSView {
     /// fingers, so the frames go back to their places instead of waiting for a lift that never comes, and
     /// the scroller forgets the push it would otherwise report again with the next event.
     @objc private func windowDidResignKey(_ notification: Notification) {
+        cancelPendingPointerMotion()
         fingersDown = false
         scroller = DetentScroller()
         follow(progress: 0, rubberBand: 0, springing: false)
@@ -359,11 +380,15 @@ final class QuickAccessStripView: NSView {
     private func placement(at position: CGFloat) -> StripPlacement? {
         guard let metrics, !rows.isEmpty else { return nil }
         return StripLayout.placement(metrics, count: rows.count, position: position, oldestIsLoaded: oldestIsLoaded,
-                                     frequentCount: frequentCount, selected: selectedIndex)
+                                     frequentCount: frequentCount, selected: layoutSelectedIndex)
     }
 
     /// Where the film rests with the selected clip.
-    private var restingPlacement: StripPlacement? { placement(at: CGFloat(selectedIndex)) }
+    private var restingPlacement: StripPlacement? {
+        pointerHold?.placement ?? placement(at: CGFloat(selectedIndex))
+    }
+
+    private var layoutSelectedIndex: Int { pointerHold?.layoutIndex ?? selectedIndex }
 
     /// Where the fingers have carried the selection: `progress` of a step past the selected clip. A real selection
     /// never goes below 0, where the film would take it for a vanished one.
@@ -425,7 +450,10 @@ final class QuickAccessStripView: NSView {
     private func placeFrames(sliding displacement: CGFloat = 0, animating: Bool = false) {
         guard let metrics, let applicationNames else { return }
         if !slidesAreShown { stopMotion() }
-        let animate = animating && slidesAreShown
+        // A first pointer press changes the logical selection immediately, but its card must keep the geometry it
+        // had under the pointer until AppKit's double-click interval expires. In particular, do not spring the ring
+        // away from the previous selection while the cards themselves are deliberately held still.
+        let animate = animating && slidesAreShown && pointerHold == nil
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         defer { CATransaction.commit() }
@@ -468,11 +496,11 @@ final class QuickAccessStripView: NSView {
             host.isQueued = queuedRefs.contains(row.ref)
             host.show(view, for: row, applicationName: row.sourceApp.flatMap(applicationNames.name(for:)),
                       isHovered: row.id == hovered)
-            let push = StripLayout.push(of: index, selected: selectedIndex, metrics)
+            let push = StripLayout.push(of: index, selected: layoutSelectedIndex, metrics)
             let rect = frameRect(origin: origins[index] + push, metrics)
             let oldPush = host.placedPush, oldScale = host.placedScale
             let pushTarget = rect.minX - frameRect(origin: origins[index], metrics).minX
-            let scale = StripLayout.scale(of: index, selected: selectedIndex, metrics)
+            let scale = StripLayout.scale(of: index, selected: layoutSelectedIndex, metrics)
             host.place(at: rect, index: index, push: pushTarget, scale: scale)
             if animate, retained {
                 springBack(host.layer, from: oldPush - pushTarget, named: "card-push")
@@ -501,7 +529,7 @@ final class QuickAccessStripView: NSView {
             return
         }
         let width: CGFloat = increasesContrast() ? 2 : 1
-        let push = StripLayout.dividerPush(selected: selectedIndex, frequentCount: frequentCount, metrics)
+        let push = StripLayout.dividerPush(selected: layoutSelectedIndex, frequentCount: frequentCount, metrics)
         let oldPush = dividerPush
         let wasShown = !divider.isHidden
         dividerPush = push
@@ -528,11 +556,15 @@ final class QuickAccessStripView: NSView {
         let wasShown = !ring.isHidden
         let oldFrame = ring.frame
         let oldRadius = ring.layer?.cornerRadius ?? 0
-        ring.frame = backingAlignedRect(StripLayout.ringFrame(around: host.frame, scale: metrics.selectedScale,
+        // Usually the selected host has `selectedScale`. During the brief pointer hold it intentionally keeps its
+        // previous layout scale, so the new selection ring must describe the card that is actually visible rather
+        // than the enlarged card it will become after the hold.
+        let scale = host.placedScale
+        ring.frame = backingAlignedRect(StripLayout.ringFrame(around: host.frame, scale: scale,
                                                               reach: reach), options: .alignAllEdgesNearest)
         ring.layer?.cornerCurve = .continuous
         ring.layer?.borderWidth = width
-        ring.layer?.cornerRadius = metrics.cornerRadius * metrics.selectedScale + reach
+        ring.layer?.cornerRadius = metrics.cornerRadius * scale + reach
         if animating, let layer = ring.layer {
             let before = wasShown ? oldFrame : backingAlignedRect(
                 StripLayout.ringFrame(around: host.frame, scale: 1, reach: reach), options: .alignAllEdgesNearest)
@@ -572,7 +604,7 @@ final class QuickAccessStripView: NSView {
         var places = StripSectionLabels()
         if let metrics, let rest = restingPlacement, let line = StripLayout.dividerX(metrics, placement: rest) {
             let divider = line + pushed
-                + StripLayout.dividerPush(selected: selectedIndex, frequentCount: frequentCount, metrics)
+                + StripLayout.dividerPush(selected: layoutSelectedIndex, frequentCount: frequentCount, metrics)
             places = StripLayout.sectionLabelOrigins(metrics, dividerX: divider,
                                                      frequentWidth: frequentLabel.frame.width,
                                                      recentWidth: recentLabel.frame.width)
@@ -811,6 +843,7 @@ final class QuickAccessStripView: NSView {
     // MARK: Scrolling
 
     override func scrollWheel(with event: NSEvent) {
+        cancelPendingPointerMotion(endingClickRun: true, resumes: true)
         guard metrics != nil else { return super.scrollWheel(with: event) }
         let phase = Self.detentPhase(event.phase)
         switch phase {
@@ -877,9 +910,15 @@ final class QuickAccessStripView: NSView {
         }
         guard let row = clickRun?.row else { return super.mouseDown(with: event) }
         if continuesRun, event.clickCount == 2 {
+            cancelPendingPointerMotion(endingClickRun: false, resumes: false)
             pendingActivation = (row, event.modifierFlags.contains(.shift))
+            if selection != row { onSelect?(row) }
+        } else if onActivate != nil {
+            holdPointerMotion(for: row)
+            onSelect?(row)
+        } else {
+            onSelect?(row)
         }
-        onSelect?(row)
         window?.makeFirstResponder(self)
     }
 
@@ -888,11 +927,15 @@ final class QuickAccessStripView: NSView {
     override func mouseUp(with event: NSEvent) {
         guard let pending = pendingActivation else { return super.mouseUp(with: event) }
         pendingActivation = nil
+        cancelPendingPointerMotion(endingClickRun: false, resumes: true)
         onActivate?(pending.row, pending.plainText)
     }
 
     override func menu(for event: NSEvent) -> NSMenu? {
-        row(at: event).flatMap { onContextMenu?($0) }
+        // Resolve the row before releasing a held layout: with Reduce Motion the release moves the cards at once.
+        let row = row(at: event)
+        cancelPendingPointerMotion(endingClickRun: true, resumes: true)
+        return row.flatMap { onContextMenu?($0) }
     }
 
     override func mouseEntered(with event: NSEvent) { setHovered(row(at: event)) }
@@ -900,6 +943,49 @@ final class QuickAccessStripView: NSView {
     override func mouseMoved(with event: NSEvent) { setHovered(row(at: event)) }
 
     override func mouseExited(with event: NSEvent) { setHovered(nil) }
+
+    /// Ends a pending single click when the panel closes or starts another session. The click run also ends so a
+    /// system click count carried across a reopen cannot activate a clip from the old showing.
+    func cancelPendingPointerMotion() {
+        cancelPendingPointerMotion(endingClickRun: true, resumes: true)
+    }
+
+    private func cancelPendingPointerMotion(endingClickRun: Bool, resumes: Bool) {
+        pendingPointerMotion?.cancel()
+        pendingPointerMotion = nil
+        if resumes { resumePointerMotion() }
+        if endingClickRun {
+            clickRun = nil
+            pendingActivation = nil
+        }
+    }
+
+    private func holdPointerMotion(for row: QuickAccessRow.ID) {
+        pendingPointerMotion?.cancel()
+        if pointerHold != nil {
+            pointerHold?.target = row
+        } else if let placement = restingPlacement {
+            pointerHold = PointerHold(placement: placement, layoutIndex: selectedIndex, rowIDs: rows.map(\.id), target: row)
+        } else {
+            return
+        }
+        pendingPointerMotion = Task { [weak self] in
+            // Leave a small dispatch margin so a second press accepted by AppKit at the interval's edge wins the race.
+            try? await Task.sleep(for: .milliseconds(Int(NSEvent.doubleClickInterval * 1_000) + 50))
+            guard let self, !Task.isCancelled else { return }
+            pendingPointerMotion = nil
+            resumePointerMotion()
+        }
+    }
+
+    private func resumePointerMotion() {
+        guard pointerHold != nil else { return }
+        pointerHold = nil
+        guard let metrics, let applicationNames else { return }
+        show(rows, selection: selection, details: details, metrics: metrics, applicationNames: applicationNames,
+             oldestIsLoaded: oldestIsLoaded, collections: collections, collectionColors: collectionColors,
+             textMarks: textMarks, translationMarks: translationMarks, linkPreviews: linkPreviews)
+    }
 
     /// The row whose frame is under the pointer where it is drawn at this moment, even in mid-slide, and even while a
     /// frame closing a vanished selection's slot runs a spring of its own.
@@ -922,6 +1008,7 @@ final class QuickAccessStripView: NSView {
     override var acceptsFirstResponder: Bool { true }
 
     override func keyDown(with event: NSEvent) {
+        cancelPendingPointerMotion(endingClickRun: true, resumes: true)
         let key = Self.key(for: event)
         // A held Space, Return or Escape has acted already.
         guard !(event.isARepeat && key.actsOnceWhenHeld) else { return }

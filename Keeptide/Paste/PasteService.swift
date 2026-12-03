@@ -119,8 +119,8 @@ struct PasteRequest {
     let mode: PasteMode
     let session: PasteSession
     var delivery: PasteDelivery = .copy
-    /// Hides the panel for a paste. Called once, after the clipboard is written and before the last check.
-    /// It hides the panel before the keystroke without ending the session, which the last check still needs.
+    /// Called after the clipboard write and before the last target check. Quick Access dismisses its key panel
+    /// here. The nonactivating queue stays visible while the keystroke goes directly to the target process.
     var dismiss: (@MainActor () -> Void)? = nil
     /// Whether Return or keypad Enter is down in the panel now. A paste asks once, after the clipboard is written and
     /// just before `dismiss`, and with one down it copies instead: nothing is hidden or sent.
@@ -176,8 +176,8 @@ struct TemplatePaste: Equatable, Sendable {
 /// The one path from a selected row to the clipboard. It re-reads the content,
 /// re-checks the request after every suspension, and records one use receipt
 /// per successful action. A paste also needs every target check to pass, both
-/// before the clipboard is written and after the panel hides, and Return to be up
-/// as the panel hides; otherwise the clip is only copied. Text for a terminal is a
+/// before the clipboard write and immediately before sending the keystroke, and Return
+/// must be up. When those checks fail, the clip is only copied. Text for a terminal is a
 /// command, and a command that needs a review is written only once the user
 /// confirms it.
 @MainActor
@@ -425,8 +425,8 @@ final class PasteService {
         return outcome
     }
 
-    /// Writes the clip and, for a paste whose checks all pass before the write and again after the panel hides,
-    /// posts one ⌘V. With Return or keypad Enter down just before the panel would hide, the clip is only copied. A
+    /// Writes the clip and posts one ⌘V when the target checks pass again after the presentation callback.
+    /// With Return or keypad Enter down, the clip is only copied. A
     /// command that needs a review is written only with the session's pending confirmation for exactly this content,
     /// mode and delivery. `subject` is what was read: the confirmation names it, and so does the use receipt of an
     /// item's own content; a result counts no use. It is
@@ -442,7 +442,7 @@ final class PasteService {
             check = nil
         case .paste where request.dismiss == nil:
             // Never post while the panel may still be key: the keystroke could reach Keeptide's own panel.
-            reportProgrammingError("A paste request must be able to hide the panel before ⌘V is posted.")
+            reportProgrammingError("A paste request must provide its presentation callback before ⌘V is posted.")
             check = .copy(.cannotSendKeystroke)
         case .paste:
             check = availability(for: session)
@@ -499,8 +499,7 @@ final class PasteService {
         case .paste(let target):
             // Resolved again here, after `dismiss`: the keyboard layout can change while the panel hides.
             guard let keyCode = system.commandVKeyCode() else { return .copiedInstead(.cannotSendKeystroke) }
-            // A row can briefly hide its queue window, then show it again before a global event is handled.
-            // Send queue deliveries directly to the revalidated process throughout that transition.
+            // A visible queue owns the global paste shortcut. Deliver directly to the revalidated target process.
             let sent = (session.queueWindowIsVisible != nil || isQueueShortcutRegistered())
                 ? system.postQueueCommandV(keyCode, target.processIdentifier)
                 : system.postCommandV(keyCode)

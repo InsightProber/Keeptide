@@ -64,7 +64,7 @@ Long entries show a shortened preview in the compact window and paste in full.
 Pause collection to copy without adding items.
 
 Choose first-added-first or last-added-first to set the order. The highlighted
-row is next. Click any row to paste it immediately. Each paste removes that
+row is next. Double-click any row to paste it immediately. Each paste removes that
 row, and the window closes when the last row leaves the queue. When Keeptide
 can only copy, the row stays available for a manual paste. Closing the window
 ends collection, clears the remaining entries and cancels pending queue actions.

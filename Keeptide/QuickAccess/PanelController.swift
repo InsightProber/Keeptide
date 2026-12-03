@@ -253,6 +253,7 @@ final class PanelController: NSWindowController, NSWindowDelegate {
     private func endSession() {
         isSessionOpen = false
         isHiddenForPaste = false
+        strip.cancelPendingPointerMotion()
         searchReachedByKeyboard = false
         textColumnEndings.reset()
         translationColumnEndings.reset()

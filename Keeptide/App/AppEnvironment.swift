@@ -325,9 +325,9 @@ final class AppEnvironment {
         guard let coordinator = captureSession.pasteQueueCoordinator else { return }
         let opening = !coordinator.queue.isWindowVisible()
         if pasteQueueWindow == nil {
-            pasteQueueWindow = PasteQueuePanelController(coordinator: coordinator) { [weak self] in
+            pasteQueueWindow = PasteQueuePanelController(coordinator: coordinator, onAdd: { [weak self] in
                 self?.panelController.show()
-            }
+            })
         }
         pasteQueueWindow?.show()
         if opening, !coordinator.queue.isCollecting { coordinator.queue.startCollecting() }
