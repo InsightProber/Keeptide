@@ -1101,18 +1101,20 @@ private final class StripFrameHost: NSView {
         wash.isHidden = true
         addSubview(drawing)
         addSubview(wash)
-        queueButton.isBordered = false
-        queueButton.wantsLayer = true
-        queueButton.layer?.cornerRadius = 7
-        queueButton.layer?.backgroundColor = NSColor.controlAccentColor.cgColor
-        queueButton.contentTintColor = .white
+        let addLabel = WorkflowText.value("Add to Paste Queue", "加入粘贴队列")
+        queueButton.title = ""
+        queueButton.bezelStyle = .accessoryBarAction
+        queueButton.showsBorderOnlyWhileMouseInside = true
+        queueButton.contentTintColor = ToolbarPalette.glyph
         queueButton.controlSize = .small
-        queueButton.imagePosition = .imageLeading
+        queueButton.imagePosition = .imageOnly
+        queueButton.image = NSImage(systemSymbolName: "rectangle.stack.badge.plus", accessibilityDescription: nil)?
+            .withSymbolConfiguration(.init(pointSize: 13, weight: .medium))
+        queueButton.toolTip = addLabel
+        queueButton.setAccessibilityLabel(addLabel)
         queueButton.target = self
         queueButton.action = #selector(addToQueue)
         queueButton.setAccessibilityIdentifier("QuickAccessCardAddToQueue")
-        queueButton.title = WorkflowText.value("Add to Queue", "加入粘贴队列")
-        queueButton.image = NSImage(systemSymbolName: "plus", accessibilityDescription: nil)
         addSubview(queueButton)
         updateQueueButton()
     }
@@ -1133,10 +1135,8 @@ private final class StripFrameHost: NSView {
     }
 
     private func positionQueueButton() {
-        let size = queueButton.fittingSize
-        let width = min(size.width + 12, max(0, bounds.width - 12))
-        queueButton.frame = NSRect(x: max(4, bounds.width - width - 7), y: 5, width: width,
-                                   height: max(size.height, 22))
+        queueButton.frame = NSRect(x: bounds.width - StripMetrics.queueActionInset - StripMetrics.queueActionWidth,
+                                   y: 0, width: StripMetrics.queueActionWidth, height: drawing.rootView.metrics.footerHeight)
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
@@ -1211,6 +1211,15 @@ private final class StripFrameHost: NSView {
     }
 
     override func isAccessibilitySelected() -> Bool { drawing.rootView.isSelected }
+
+    override func accessibilityCustomActions() -> [NSAccessibilityCustomAction]? {
+        guard let row, onEnqueue != nil, !isQueued, let name = queueButton.toolTip else { return nil }
+        return [NSAccessibilityCustomAction(name: name) { [weak self] in
+            guard let self, self.row?.id == row.id, !isQueued, let onEnqueue else { return false }
+            onEnqueue(row.id)
+            return true
+        }]
+    }
 
     override func accessibilityChildren() -> [Any]? { [] }
 

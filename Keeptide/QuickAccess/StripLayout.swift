@@ -25,6 +25,8 @@ struct StripStyle: Equatable, Sendable {
 
 /// Frame sizes for one card size and screen width.
 struct StripMetrics: Equatable {
+    static let queueActionWidth: CGFloat = 28
+    static let queueActionInset: CGFloat = 4
     let cardSize: CardSize
     let bandWidth: CGFloat
     let frameSize: CGSize

@@ -220,12 +220,62 @@ final class PromptTemplateTests: XCTestCase {
         XCTAssertFalse(TemplateFormPolicy.showsSecondaryCopy(delivery: .copy))
     }
 
-    func testQueueTemplateUsesTheCompactFormWhileIndependentUseKeepsTheFullPreview() {
+    func testQueueTemplateUsesTheNarrowerCompactPresentation() {
         XCTAssertEqual(TemplateFormPolicy.presentation(for: .independent), .expanded)
         XCTAssertEqual(
             TemplateFormPolicy.presentation(for: .pasteQueue(useID: UUID())),
             .queueCompact
         )
+    }
+
+    func testTemplateFormUsesACompactSingleColumnAndExpandsOnlyForPreview() {
+        let compact = TemplateFormPolicy.formSize(fieldCount: 1, showsPreview: false, presentation: .expanded)
+        let preview = TemplateFormPolicy.formSize(fieldCount: 1, showsPreview: true, presentation: .expanded)
+        let sheet = TemplateFormPolicy.formSize(
+            fieldCount: 1, showsPreview: false, presentation: .expanded, showsHeader: true
+        )
+        let many = TemplateFormPolicy.formSize(fieldCount: 6, showsPreview: false, presentation: .queueCompact)
+        XCTAssertLessThanOrEqual(compact.width, 480)
+        XCTAssertLessThanOrEqual(compact.height, 180)
+        XCTAssertEqual(preview.width, compact.width)
+        XCTAssertGreaterThan(preview.height, compact.height + 100)
+        XCTAssertGreaterThan(sheet.height, compact.height)
+        XCTAssertLessThanOrEqual(sheet.height, 220)
+        XCTAssertLessThan(many.width, compact.width)
+        XCTAssertGreaterThan(many.height, compact.height)
+        XCTAssertEqual(many, TemplateFormPolicy.formSize(
+            fieldCount: 12, showsPreview: false, presentation: .queueCompact
+        ))
+    }
+
+    func testTemplateWindowExpansionPreservesItsMovedTopEdgeAndFitsTheVisibleScreen() {
+        let visible = NSRect(x: 0, y: 0, width: 1_000, height: 800)
+        let moved = NSRect(x: 610, y: 260, width: 480, height: 176)
+
+        let expanded = TemplateWindowPlacement.resizedFrame(
+            from: moved, to: NSSize(width: 480, height: 309), among: [visible]
+        )
+
+        XCTAssertEqual(expanded.minX, 512)
+        XCTAssertEqual(expanded.maxY, moved.maxY)
+        XCTAssertTrue(visible.insetBy(dx: 8, dy: 8).contains(expanded))
+
+        let nearBottom = NSRect(x: 200, y: 10, width: 480, height: 176)
+        let clamped = TemplateWindowPlacement.resizedFrame(
+            from: nearBottom, to: NSSize(width: 480, height: 309), among: [visible]
+        )
+        XCTAssertEqual(clamped.minY, 8)
+        XCTAssertTrue(visible.insetBy(dx: 8, dy: 8).contains(clamped))
+    }
+
+    func testLongValidationFieldNameHasACompactVisualSummary() {
+        let message = "Fill in \(String(repeating: "field-name-", count: 20)) before continuing."
+        let summary = TemplateFormPolicy.validationSummary(message)
+
+        XCTAssertLessThanOrEqual(summary.count, 72)
+        XCTAssertTrue(summary.hasSuffix("…"))
+        XCTAssertEqual(TemplateFormPolicy.validationSummary("Fill in ticket before continuing."),
+                       "Fill in ticket before continuing.")
     }
 
     func testTerminalReviewDescribesTheFinalLineCountAndNeverPromisesReturn() {
@@ -343,6 +393,11 @@ final class PromptTemplateSnapshotTests: XCTestCase {
             body: "请用 {{语言}} 总结以下材料，保留关键数字，\n并用 {{语言}} 输出三条结论：\n\n{{材料}}",
             kind: .promptTemplate
         ))
+        let oneFieldRef = try await library.create(MemoDraft(
+            title: "处理 Linear ticket",
+            body: "看一下 {{ticket number}} 这个 Linear ticket。",
+            kind: .promptTemplate
+        ))
         let identity = try await harness.controller.identity()
         let board = NSPasteboard.withUniqueName()
         addTeardownBlock { board.releaseGlobally() }
@@ -368,13 +423,67 @@ final class PromptTemplateSnapshotTests: XCTestCase {
             let window = try XCTUnwrap(controller.window)
             window.appearance = NSAppearance(named: .darkAqua)
             try await Task.sleep(for: .milliseconds(350))
+            XCTAssertEqual(
+                window.contentLayoutRect.size,
+                TemplateFormPolicy.formSize(
+                    fieldCount: coordinator.fields.count,
+                    showsPreview: false,
+                    presentation: coordinator.formPresentation
+                )
+            )
             let png = try await WorkflowWindowSnapshot.png(of: window)
             let attachment = XCTAttachment(data: png, uniformTypeIdentifier: "public.png")
             attachment.name = name
             attachment.lifetime = .keepAlways
             add(attachment)
             XCTAssertGreaterThan(png.count, 4_000)
+
+            coordinator.togglePreview()
+            try await SearchTestSupport.waitUntil {
+                window.contentLayoutRect.size == TemplateFormPolicy.formSize(
+                    fieldCount: coordinator.fields.count,
+                    showsPreview: true,
+                    presentation: coordinator.formPresentation
+                )
+            }
+            let previewPNG = try await WorkflowWindowSnapshot.png(of: window)
+            let previewAttachment = XCTAttachment(data: previewPNG, uniformTypeIdentifier: "public.png")
+            previewAttachment.name = name.replacingOccurrences(of: ".png", with: "-preview.png")
+            previewAttachment.lifetime = .keepAlways
+            add(previewAttachment)
+            XCTAssertGreaterThan(previewPNG.count, 4_000)
+
+            coordinator.togglePreview()
+            try await SearchTestSupport.waitUntil {
+                window.contentLayoutRect.size == TemplateFormPolicy.formSize(
+                    fieldCount: coordinator.fields.count,
+                    showsPreview: false,
+                    presentation: coordinator.formPresentation
+                )
+            }
             controller.close()
         }
+
+        let oneField = TemplateUseCoordinator(library: library, paste: paste)
+        await oneField.begin(
+            ref: oneFieldRef, expecting: identity, session: paste.beginSession(target: .textEdit),
+            delivery: .copy
+        )
+        let oneFieldController = PromptTemplateWindowController()
+        oneFieldController.show(oneField)
+        let oneFieldWindow = try XCTUnwrap(oneFieldController.window)
+        oneFieldWindow.appearance = NSAppearance(named: .darkAqua)
+        try await Task.sleep(for: .milliseconds(350))
+        XCTAssertEqual(
+            oneFieldWindow.contentLayoutRect.size,
+            TemplateFormPolicy.formSize(fieldCount: 1, showsPreview: false, presentation: .expanded)
+        )
+        let oneFieldPNG = try await WorkflowWindowSnapshot.png(of: oneFieldWindow)
+        let oneFieldAttachment = XCTAttachment(data: oneFieldPNG, uniformTypeIdentifier: "public.png")
+        oneFieldAttachment.name = "10-prompt-template-one-field-empty.png"
+        oneFieldAttachment.lifetime = .keepAlways
+        add(oneFieldAttachment)
+        XCTAssertGreaterThan(oneFieldPNG.count, 4_000)
+        oneFieldController.close()
     }
 }

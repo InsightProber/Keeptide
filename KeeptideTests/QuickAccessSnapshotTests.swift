@@ -144,6 +144,7 @@ final class QuickAccessSnapshotTests: XCTestCase {
         guard let path = ProcessInfo.processInfo.environment["KEEPTIDE_SNAPSHOT_DIR"] else {
             throw XCTSkip("Set TEST_RUNNER_KEEPTIDE_SNAPSHOT_DIR to render the queue in Quick Access")
         }
+        let output = SnapshotFolder(requested: URL(fileURLWithPath: path))
         let harness = try SearchHarness.make(in: self)
         let library = LibraryService(controller: harness.controller)
         let suite = "QuickQueueSnapshots." + UUID().uuidString
@@ -188,7 +189,12 @@ final class QuickAccessSnapshotTests: XCTestCase {
                 modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil,
                 eventNumber: 0, clickCount: 0, pressure: 0)))
         }
-        try await write(window, as: "03-quick-queue", into: SnapshotFolder(requested: URL(fileURLWithPath: path)))
+        let action = try XCTUnwrap(views(NSButton.self, in: strip).first {
+            $0.accessibilityIdentifier() == "QuickAccessCardAddToQueue" && !$0.isHidden
+        }, "The reference picture must capture the hovered queue action.")
+        XCTAssertEqual(action.title, "")
+        try await write(window, as: "03-quick-queue", into: output)
+        print("Quick queue action snapshots written to \(output.directory.path)")
     }
 
     func testRenderPanel() async throws {

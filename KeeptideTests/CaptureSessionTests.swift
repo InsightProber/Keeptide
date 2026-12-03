@@ -153,13 +153,25 @@ final class CaptureSessionTests: XCTestCase {
         })
         defer { queueWindow.close() }
         XCTAssertTrue(queue.isCollecting)
+        var messages: [String] = []
         let added = expectation(description: "selection added")
-        session.copySelectionToQueue(from: session.queueCopyTarget) { _ in added.fulfill() }
+        session.copySelectionToQueue(from: session.queueCopyTarget) { messages.append($0); added.fulfill() }
         await fulfillment(of: [added], timeout: 5)
         XCTAssertEqual(sent, [PasteTarget.testHost.processIdentifier])
         XCTAssertEqual(queue.entries.map(\.displayTitle), ["fresh selection"])
         XCTAssertEqual(queue.entries.map(\.source), [.manual])
         XCTAssertEqual(session.recent.first?.history, queue.entries.first?.ref)
+        let firstRef = try XCTUnwrap(queue.entries.first?.ref)
+        let addedAgain = expectation(description: "same selection added again")
+        session.copySelectionToQueue(from: session.queueCopyTarget) { messages.append($0); addedAgain.fulfill() }
+        await fulfillment(of: [addedAgain], timeout: 5)
+        XCTAssertEqual(sent, [PasteTarget.testHost.processIdentifier, PasteTarget.testHost.processIdentifier])
+        XCTAssertEqual(queue.entries.map(\.displayTitle), ["fresh selection", "fresh selection"])
+        XCTAssertEqual(queue.entries.map(\.ref), [firstRef, firstRef])
+        XCTAssertEqual(messages, Array(repeating: WorkflowText.value(
+            "Added to Paste Queue", "已加入粘贴队列"), count: 2))
+        XCTAssertEqual(session.recent.filter { $0.history == firstRef }.count, 1,
+                       "Explicit queue duplicates must continue to share one history item.")
         queueWindow.performClose(nil)
         XCTAssertTrue(queue.entries.isEmpty)
         sent.removeAll()
@@ -181,8 +193,10 @@ final class CaptureSessionTests: XCTestCase {
         system.frontmostTarget = { .testHost }
         system.canPostEvents = { true }
         var canCopySelection = true
+        var copyChangesPasteboard = true
         system.copySelection = { _ in
             guard canCopySelection else { return false }
+            guard copyChangesPasteboard else { return true }
             board.clearContents()
             return board.setString(selectedText, forType: .string)
         }
@@ -277,6 +291,17 @@ final class CaptureSessionTests: XCTestCase {
         }
         XCTAssertTrue(queue.entries.isEmpty)
         XCTAssertFalse(queue.isCollecting)
+
+        copyChangesPasteboard = false
+        shortcut.onCopyKeyDown?()
+        shortcut.onInvoke?()
+        shortcut.onCopyKeyDown?()
+        shortcut.onInvoke?()
+        XCTAssertTrue(queueWindow.isVisible)
+        try await SearchTestSupport.waitUntil { !queueWindow.isVisible }
+        XCTAssertFalse(queue.isCollecting,
+                       "All failed requests from the same opening must close their shared empty queue.")
+        copyChangesPasteboard = true
 
         canCopySelection = false
         shortcut.onCopyKeyDown?()

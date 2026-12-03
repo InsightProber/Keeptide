@@ -9,6 +9,45 @@ final class PasteQueueSessionTests: XCTestCase {
         generation: UUID(uuidString: "00000000-0000-0000-0000-000000000002")!
     )
 
+    func testQueueWindowPlacementUsesTheScreenWithMostOverlapIncludingNegativeOrigins() throws {
+        let left = NSRect(x: -1_280, y: -180, width: 1_280, height: 800)
+        let main = NSRect(x: 0, y: 0, width: 1_440, height: 900)
+
+        XCTAssertEqual(
+            QueueWindowPlacement.visibleFrame(
+                for: NSRect(x: -1_050, y: 80, width: 326, height: 363),
+                among: [main, left]),
+            left
+        )
+        XCTAssertEqual(
+            QueueWindowPlacement.visibleFrame(
+                for: NSRect(x: -80, y: 80, width: 326, height: 363),
+                among: [left, main]),
+            main
+        )
+        XCTAssertEqual(
+            QueueWindowPlacement.visibleFrame(
+                for: NSRect(x: 2_800, y: 100, width: 326, height: 363),
+                among: [left, main]),
+            main,
+            "A window left behind by a disconnected display should use the nearest remaining screen."
+        )
+    }
+
+    func testQueueWindowPlacementFitsEveryEdgeInsideTheScreensVisibleFrame() {
+        let visible = NSRect(x: -1_280, y: -180, width: 1_280, height: 800)
+        let safe = visible.insetBy(dx: QueueWindowPlacement.edgeInset, dy: QueueWindowPlacement.edgeInset)
+        for frame in [
+            NSRect(x: -1_600, y: 0, width: 326, height: 363),
+            NSRect(x: -100, y: 0, width: 326, height: 363),
+            NSRect(x: -900, y: -400, width: 326, height: 363),
+            NSRect(x: -900, y: 700, width: 326, height: 363),
+        ] {
+            let fitted = QueueWindowPlacement.fitted(frame, to: visible)
+            XCTAssertTrue(safe.contains(fitted), "\(frame) should fit within \(safe), got \(fitted)")
+        }
+    }
+
     func testInvisibleQueueRejectsEnqueueAndDoesNotBecomeActive() {
         let queue = PasteQueueSession(storeIdentity: identity)
         let observation = queue.startCollecting()
@@ -470,12 +509,27 @@ final class PasteQueueSessionTests: XCTestCase {
         addTeardownBlock { panel.close() }
         panel.show()
         XCTAssertEqual(panel.window?.isVisible, true)
+        let window = try XCTUnwrap(panel.window)
+        let visible = try XCTUnwrap(
+            QueueWindowPlacement.visibleFrame(
+                for: window.frame, among: NSScreen.screens.map(\.visibleFrame)))
+        fake.onSend = {
+            window.setFrameOrigin(NSPoint(x: visible.maxX + 100, y: visible.minY - 100))
+        }
 
         // A row click pastes that exact item, even when it is not next in FIFO order.
         try queueButton(labelPrefix: "Second", in: panel).performClick(nil)
         try await SearchTestSupport.waitUntil { fake.sent.count == 1 }
         XCTAssertEqual(queue.entries.map(\.id), [first.id])
         XCTAssertEqual(panel.window?.isVisible, true, "The same nonactivating queue panel should return for the rest")
+        let finalVisible = try XCTUnwrap(
+            QueueWindowPlacement.visibleFrame(
+                for: window.frame, among: NSScreen.screens.map(\.visibleFrame)))
+        XCTAssertTrue(
+            finalVisible.insetBy(dx: QueueWindowPlacement.edgeInset, dy: QueueWindowPlacement.edgeInset)
+                .contains(window.frame),
+            "Returning after a direct paste must not restore the queue off screen."
+        )
 
         try queueButton(labelPrefix: "First", in: panel).performClick(nil)
         try await SearchTestSupport.waitUntil { fake.sent.count == 2 }
@@ -743,7 +797,7 @@ final class PasteQueueSessionTests: XCTestCase {
         }
     }
 
-    func testQueuePanelTitleDragHandleWinsTheNativeWindowHitTest() throws {
+    func testQueuePanelTitleDragHandleWinsTheNativeWindowHitTest() async throws {
         let fixture = try PasteFixture(self)
         let queue = PasteQueueSession(storeIdentity: identity, isWindowVisible: { true })
         let coordinator = PasteQueueCoordinator(queue: queue, paste: fixture.service(system: .unavailable))
@@ -769,17 +823,50 @@ final class PasteQueueSessionTests: XCTestCase {
         )
 
         let originalOrigin = window.frame.origin
-        try dragQueueWindow(from: handle, in: window, by: NSPoint(x: 18, y: 12))
-        XCTAssertEqual(window.frame.origin.x, originalOrigin.x + 18, accuracy: 1)
-        XCTAssertEqual(window.frame.origin.y, originalOrigin.y + 12, accuracy: 1)
+        let originalScreen = try XCTUnwrap(
+            QueueWindowPlacement.visibleFrame(
+                for: window.frame, among: NSScreen.screens.map(\.visibleFrame)))
+        try await dragQueueWindow(from: handle, in: window, by: NSPoint(x: 18, y: 12))
+        let expectedHandleFrame = QueueWindowPlacement.fitted(
+            NSRect(
+                x: originalOrigin.x + 18, y: originalOrigin.y + 12,
+                width: window.frame.width, height: window.frame.height),
+            to: originalScreen)
+        XCTAssertEqual(window.frame.origin.x, expectedHandleFrame.minX, accuracy: 1)
+        XCTAssertEqual(window.frame.origin.y, expectedHandleFrame.minY, accuracy: 1)
 
         window.setFrameOrigin(originalOrigin)
         let title = try XCTUnwrap(allViews(in: content).first {
             $0.accessibilityIdentifier() == "PasteQueueWindowTitle"
         })
-        try dragQueueWindow(from: title, in: window, by: NSPoint(x: -18, y: 12))
-        XCTAssertEqual(window.frame.origin.x, originalOrigin.x - 18, accuracy: 1)
-        XCTAssertEqual(window.frame.origin.y, originalOrigin.y + 12, accuracy: 1)
+        try await dragQueueWindow(from: title, in: window, by: NSPoint(x: -18, y: 12))
+        let expectedTitleFrame = QueueWindowPlacement.fitted(
+            NSRect(
+                x: originalOrigin.x - 18, y: originalOrigin.y + 12,
+                width: window.frame.width, height: window.frame.height),
+            to: originalScreen)
+        XCTAssertEqual(window.frame.origin.x, expectedTitleFrame.minX, accuracy: 1)
+        XCTAssertEqual(window.frame.origin.y, expectedTitleFrame.minY, accuracy: 1)
+
+        let visible = try XCTUnwrap(
+            QueueWindowPlacement.visibleFrame(
+                for: window.frame, among: NSScreen.screens.map(\.visibleFrame)))
+        try await dragQueueWindow(
+            from: title, in: window, by: NSPoint(x: visible.width * 2, y: 0)
+        ) {
+            let draggedX = window.frame.minX
+            [self.entry(byte: 1), self.entry(byte: 2), self.entry(byte: 3)].forEach(queue.enqueue)
+            try await SearchTestSupport.waitUntil { window.frame.height > 300 }
+            XCTAssertEqual(
+                window.frame.minX, draggedX, accuracy: 1,
+                "A copy that resizes the queue while it is being dragged must not snap it away from the pointer."
+            )
+        }
+        XCTAssertTrue(
+            visible.insetBy(dx: QueueWindowPlacement.edgeInset, dy: QueueWindowPlacement.edgeInset)
+                .contains(window.frame),
+            "A free drag may cross screens, but its release must leave the whole queue visible."
+        )
     }
 
     func testQueuePanelCopiedInsteadRetainsTheItemUntilTheRecoveryActionConfirmsItWasPasted() async throws {
@@ -857,6 +944,10 @@ final class PasteQueueSessionTests: XCTestCase {
         addTeardownBlock { panel.close() }
         panel.show()
         let window = try XCTUnwrap(panel.window)
+        let visible = try XCTUnwrap(
+            QueueWindowPlacement.visibleFrame(
+                for: window.frame, among: NSScreen.screens.map(\.visibleFrame)))
+        let safe = visible.insetBy(dx: QueueWindowPlacement.edgeInset, dy: QueueWindowPlacement.edgeInset)
         let oneRowHeight = window.frame.height
         XCTAssertLessThan(oneRowHeight, 270, "One queued item should not leave a large empty panel")
         let movedOrigin = NSPoint(x: 140, y: 180)
@@ -876,6 +967,17 @@ final class PasteQueueSessionTests: XCTestCase {
 
         XCTAssertEqual(window.frame.minX, movedOrigin.x, accuracy: 1)
         XCTAssertEqual(window.frame.maxY, movedTop, accuracy: 1, "Growing the queue must keep the dragged top edge fixed")
+
+        window.setFrameOrigin(NSPoint(x: visible.maxX - 40, y: visible.minY - 100))
+        panel.show()
+        XCTAssertTrue(safe.contains(window.frame), "Reopening must recover a queue that was partly off screen.")
+
+        window.setFrameOrigin(NSPoint(x: visible.maxX + 200, y: visible.maxY + 200))
+        NotificationCenter.default.post(name: NSApplication.didChangeScreenParametersNotification, object: NSApp)
+        XCTAssertTrue(
+            safe.contains(window.frame),
+            "Changing the display layout or Dock must bring the whole queue back into a visible frame."
+        )
 
         panel.close()
 
@@ -1150,7 +1252,10 @@ final class PasteQueueSessionTests: XCTestCase {
         XCTAssertGreaterThan(png.count, 4_000)
     }
 
-    private func dragQueueWindow(from view: NSView, in window: NSWindow, by delta: NSPoint) throws {
+    private func dragQueueWindow(
+        from view: NSView, in window: NSWindow, by delta: NSPoint,
+        whileDragging: (() async throws -> Void)? = nil
+    ) async throws {
         let start = view.convert(NSPoint(x: view.bounds.midX, y: view.bounds.midY), to: nil)
         let end = NSPoint(x: start.x + delta.x, y: start.y + delta.y)
         func event(_ type: NSEvent.EventType, at location: NSPoint, number: Int) throws -> NSEvent {
@@ -1168,6 +1273,7 @@ final class PasteQueueSessionTests: XCTestCase {
         }
         window.sendEvent(try event(.leftMouseDown, at: start, number: 1))
         window.sendEvent(try event(.leftMouseDragged, at: end, number: 2))
+        try await whileDragging?()
         window.sendEvent(try event(.leftMouseUp, at: end, number: 3))
     }
 

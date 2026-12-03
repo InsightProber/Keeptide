@@ -15,7 +15,7 @@ final class LibraryLayoutTests: XCTestCase {
 
     private func assertEditorFitsResizedLibrary(readOnly: Bool) async throws {
         let configuration = CaptureTestConfiguration(id: UUID())
-        let title = String(repeating: "A long synthetic title should stay inside its column. ", count: 12)
+        let title = "处理 Linear ticket " + String(repeating: "A long synthetic title should stay inside its column. ", count: 12)
         let note = readOnly ? "" : String(repeating: "Synthetic note with a long unbroken-token-", count: 14)
         let body = String(repeating: "Readable body text wraps inside the window. 中文内容也应换行。 ", count: 40)
         var historyRef: ContentRef?
@@ -77,6 +77,19 @@ final class LibraryLayoutTests: XCTestCase {
         }
         XCTAssertTrue(noteFields().isEmpty)
         if !readOnly {
+            let field = try XCTUnwrap(titleField())
+            let restingFrame = field.convert(field.bounds, to: nil)
+            XCTAssertTrue(window.makeFirstResponder(field))
+            let input = try XCTUnwrap(field.currentEditor() as? NSTextView)
+            input.setSelectedRange(NSRange(location: 2, length: 0))
+            let insertion = window.convertFromScreen(input.firstRect(forCharacterRange: input.selectedRange(), actualRange: nil))
+            XCTAssertGreaterThan(insertion.height, 0)
+            // Allow for the ascender and descender of the CJK fallback font.
+            XCTAssertEqual(insertion.midY, restingFrame.midY, accuracy: 3,
+                           "The insertion point must be centered on the resting mixed-language title.")
+            XCTAssertLessThanOrEqual(field.bounds.height, ceil(field.intrinsicContentSize.height) + 1)
+            XCTAssertEqual(field.stringValue, title)
+            window.makeFirstResponder(nil)
             // The inspector slides in from the trailing edge.
             controller.toggleLibraryInspector(nil)
             try await SearchTestSupport.waitUntil {

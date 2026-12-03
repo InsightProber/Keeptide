@@ -2,9 +2,52 @@ import AppKit
 import CoreText
 import Observation
 
+struct QueueWindowPlacement {
+  static let edgeInset: CGFloat = 8
+
+  static func visibleFrame(for windowFrame: NSRect, among visibleFrames: [NSRect]) -> NSRect? {
+    guard !visibleFrames.isEmpty else { return nil }
+    let overlaps = visibleFrames.map { frame in
+      (frame: frame, area: windowFrame.intersection(frame).area)
+    }
+    if let best = overlaps.max(by: { $0.area < $1.area }), best.area > 0 {
+      return best.frame
+    }
+    let centre = NSPoint(x: windowFrame.midX, y: windowFrame.midY)
+    return visibleFrames.min {
+      distanceSquared(from: centre, to: $0) < distanceSquared(from: centre, to: $1)
+    }
+  }
+
+  static func fitted(_ windowFrame: NSRect, to visibleFrame: NSRect) -> NSRect {
+    let safe = visibleFrame.insetBy(dx: edgeInset, dy: edgeInset)
+    guard safe.width > 0, safe.height > 0 else { return windowFrame }
+    let width = min(windowFrame.width, safe.width)
+    let height = min(windowFrame.height, safe.height)
+    return NSRect(
+      x: min(max(windowFrame.minX, safe.minX), safe.maxX - width),
+      y: min(max(windowFrame.minY, safe.minY), safe.maxY - height),
+      width: width,
+      height: height
+    )
+  }
+
+  private static func distanceSquared(from point: NSPoint, to rect: NSRect) -> CGFloat {
+    let x = min(max(point.x, rect.minX), rect.maxX)
+    let y = min(max(point.y, rect.minY), rect.maxY)
+    return pow(point.x - x, 2) + pow(point.y - y, 2)
+  }
+}
+
+private extension NSRect {
+  var area: CGFloat { isNull || isEmpty ? 0 : width * height }
+}
+
 /// A direct order-out doesn't send windowWillClose. Release the queue in the same event turn.
 private final class PasteQueueWindow: NSPanel {
   var didOrderOut: (() -> Void)?
+  var didFinishDragging: (() -> Void)?
+  var isBeingDragged = false
 
   override func orderOut(_ sender: Any?) {
     super.orderOut(sender)
@@ -65,6 +108,7 @@ final class PasteQueuePanelController: NSWindowController, NSWindowDelegate {
         coordinator.queue.shortcutStateChanged?()
       }
     }
+    panel.didFinishDragging = { [weak self] in self?.keepWindowOnScreen() }
     panel.title = WorkflowText.value("Paste Queue", "粘贴队列")
     panel.titleVisibility = .hidden
     panel.titlebarAppearsTransparent = true
@@ -82,6 +126,9 @@ final class PasteQueuePanelController: NSWindowController, NSWindowDelegate {
     panel.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
     panel.minSize = NSSize(width: 316, height: 230)
     panel.delegate = self
+    NotificationCenter.default.addObserver(
+      self, selector: #selector(screenParametersDidChange),
+      name: NSApplication.didChangeScreenParametersNotification, object: nil)
     configureContent()
     coordinator.onCommandReview = { [weak self] useID, review in
       guard let self else { return }
@@ -96,6 +143,8 @@ final class PasteQueuePanelController: NSWindowController, NSWindowDelegate {
 
   required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
+  isolated deinit { NotificationCenter.default.removeObserver(self) }
+
   func show() {
     guard let window else { return }
     isPresented = true
@@ -109,6 +158,7 @@ final class PasteQueuePanelController: NSWindowController, NSWindowDelegate {
           y: visible.midY - window.frame.height / 2))
       hasPositionedWindow = true
     }
+    keepWindowOnScreen()
     if NSApp.isHidden { NSApp.unhideWithoutActivation() }
     window.orderFrontRegardless()
     coordinator.queue.shortcutStateChanged?()
@@ -116,6 +166,10 @@ final class PasteQueuePanelController: NSWindowController, NSWindowDelegate {
 
   func windowWillClose(_ notification: Notification) {
     endPresentation()
+  }
+
+  @objc private func screenParametersDidChange() {
+    keepWindowOnScreen()
   }
 
   private func endPresentation() {
@@ -495,13 +549,27 @@ final class PasteQueuePanelController: NSWindowController, NSWindowDelegate {
         || abs(window.frame.width - targetSize.width) > 0.5
     else { return }
     let current = window.frame
-    window.setFrame(
-      NSRect(
-        x: current.minX, y: current.maxY - targetSize.height, width: targetSize.width,
-        height: targetSize.height),
-      display: window.isVisible,
-      animate: false
-    )
+    let resized = NSRect(
+      x: current.minX, y: current.maxY - targetSize.height, width: targetSize.width,
+      height: targetSize.height)
+    let frame = (window as? PasteQueueWindow)?.isBeingDragged == true ? resized : fittedWindowFrame(resized)
+    window.setFrame(frame, display: window.isVisible, animate: false)
+  }
+
+  private func keepWindowOnScreen() {
+    guard isPresented, let window else { return }
+    guard (window as? PasteQueueWindow)?.isBeingDragged != true else { return }
+    let fitted = fittedWindowFrame(window.frame)
+    guard fitted != window.frame else { return }
+    window.setFrame(fitted, display: window.isVisible, animate: false)
+  }
+
+  private func fittedWindowFrame(_ frame: NSRect) -> NSRect {
+    let visibleFrames = NSScreen.screens.map(\.visibleFrame)
+    guard let visible = QueueWindowPlacement.visibleFrame(for: frame, among: visibleFrames) else {
+      return frame
+    }
+    return QueueWindowPlacement.fitted(frame, to: visible)
   }
 
   private func take(entry: PasteQueueEntry, action: PasteQueueAction, target: PasteTarget?) {
@@ -648,6 +716,7 @@ final class PasteQueuePanelController: NSWindowController, NSWindowDelegate {
       endPresentation()
       return
     }
+    keepWindowOnScreen()
     window?.orderFront(nil)
     coordinator.queue.shortcutStateChanged?()
   }
@@ -1110,9 +1179,23 @@ private final class QueuePanelBackgroundView: NSView {
 
 @MainActor
 private final class QueueHeaderStackView: NSStackView {
-  // The full-size content view covers AppKit's normal title bar. Explicitly
-  // expose the header's non-control area as a native window drag handle.
-  override var mouseDownCanMoveWindow: Bool { true }
+  private let dragTracker = QueueWindowDragTracker()
+
+  override var mouseDownCanMoveWindow: Bool { false }
+
+  override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+  override func mouseDown(with event: NSEvent) {
+    dragTracker.mouseDown(event, in: window)
+  }
+
+  override func mouseDragged(with event: NSEvent) {
+    dragTracker.mouseDragged(event, in: window)
+  }
+
+  override func mouseUp(with event: NSEvent) {
+    dragTracker.mouseUp(in: window)
+  }
 }
 
 @MainActor
@@ -1142,7 +1225,7 @@ private final class QueueDragHandleView: NSButton {
   }
 
   override func mouseUp(with event: NSEvent) {
-    dragTracker.mouseUp()
+    dragTracker.mouseUp(in: window)
   }
 }
 
@@ -1163,7 +1246,7 @@ private final class QueueDragTitleField: NSTextField {
   }
 
   override func mouseUp(with event: NSEvent) {
-    dragTracker.mouseUp()
+    dragTracker.mouseUp(in: window)
   }
 }
 
@@ -1174,6 +1257,7 @@ private final class QueueWindowDragTracker {
 
   func mouseDown(_ event: NSEvent, in window: NSWindow?) {
     guard let window else { return }
+    (window as? PasteQueueWindow)?.isBeingDragged = true
     windowOrigin = window.frame.origin
     pointerOrigin = window.convertPoint(toScreen: event.locationInWindow)
   }
@@ -1188,7 +1272,9 @@ private final class QueueWindowDragTracker {
       ))
   }
 
-  func mouseUp() {
+  func mouseUp(in window: NSWindow?) {
+    (window as? PasteQueueWindow)?.isBeingDragged = false
+    (window as? PasteQueueWindow)?.didFinishDragging?()
     windowOrigin = nil
     pointerOrigin = nil
   }

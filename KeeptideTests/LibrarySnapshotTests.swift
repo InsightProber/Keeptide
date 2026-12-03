@@ -52,7 +52,17 @@ final class LibrarySnapshotTests: XCTestCase {
                 controller.commands.requestTitleFocus(for: ref)
             }
             try await Task.sleep(for: .milliseconds(550))
+            if ref == template, let field = (window.firstResponder as? NSTextView)?.delegate as? NSTextField {
+                XCTAssertNotEqual(field.accessibilityIdentifier(), "SnippetTitleEditor",
+                                  "A rename request for the previous selection must not follow the new snippet.")
+            }
             try await attachWindow(window, name: name)
+            if ref == template {
+                controller.toggleLibraryInspector(nil)
+                try await Task.sleep(for: .milliseconds(550))
+                try await attachWindow(window, name: "07-template-inspector")
+                controller.toggleLibraryInspector(nil)
+            }
         }
         if let clip = session.recent.first(where: { $0.kind == .image })?.history {
             controller.open(clip)

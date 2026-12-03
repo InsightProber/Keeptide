@@ -857,6 +857,39 @@ final class QuickAccessStripViewTests: XCTestCase {
         XCTAssertEqual(asked, [rows[4].id])
     }
 
+    func testHoverQueueActionIsAQuietTrailingIconAlignedToTheFooter() throws {
+        let strip = makeStrip(focused)
+        let rows = makeRows(5)
+        var enqueued: [QuickAccessRow.ID] = []
+        strip.onEnqueue = { enqueued.append($0) }
+        strip.show(rows, selection: rows[2].id, details: [:], metrics: focused,
+                   applicationNames: ApplicationNames())
+        let drawing = try XCTUnwrap(drawings(in: strip).first { title(of: $0) == "Row 2" })
+        let host = try XCTUnwrap(drawing.superview)
+        let button = try XCTUnwrap(host.subviews.compactMap { $0 as? NSButton }.first {
+            $0.accessibilityIdentifier() == "QuickAccessCardAddToQueue"
+        })
+        XCTAssertTrue(button.isHidden)
+
+        let point = host.convert(NSPoint(x: host.bounds.midX, y: host.bounds.midY), to: nil)
+        strip.mouseMoved(with: try XCTUnwrap(NSEvent.mouseEvent(
+            with: .mouseMoved, location: point, modifierFlags: [], timestamp: 0,
+            windowNumber: try XCTUnwrap(strip.window).windowNumber, context: nil,
+            eventNumber: 0, clickCount: 0, pressure: 0)))
+
+        XCTAssertFalse(button.isHidden)
+        XCTAssertEqual(button.title, "")
+        XCTAssertEqual(button.imagePosition, .imageOnly)
+        XCTAssertEqual(button.frame.size, NSSize(width: 28, height: focused.footerHeight))
+        XCTAssertEqual(button.frame.maxX, host.bounds.maxX - 4, accuracy: 0.5)
+        XCTAssertEqual(button.frame.minY, 0, accuracy: 0.5)
+        XCTAssertEqual(button.accessibilityLabel(), WorkflowText.value("Add to Paste Queue", "加入粘贴队列"))
+        XCTAssertEqual(button.toolTip, WorkflowText.value("Add to Paste Queue", "加入粘贴队列"))
+
+        button.performClick(nil)
+        XCTAssertEqual(enqueued, [rows[2].id])
+    }
+
     func testADoubleClickActsOnTheFirstClicksClipOnceTheButtonIsUp() throws {
         let strip = makeStrip()
         let rows = makeRows(20)

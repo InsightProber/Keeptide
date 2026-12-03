@@ -126,14 +126,10 @@ struct LibraryView: View {
                                 ideal: availableWidth < 1_000 ? 190 : 250,
                                 max: availableWidth < 1_000 ? 210 : 320
                             )
+                            .toolbar { inspectorToolbar }
                     }
                     .toolbar { detailToolbar }
             }
-            // The system search field at the toolbar's trailing end, and under it while searching, All Content or
-            // This View. The scopes modifier must follow the searchable one.
-            .searchable(text: searchBinding, isPresented: $searchPresented, placement: .toolbar,
-                        prompt: Text(searchPrompt))
-            .searchScopes($searchScope, activation: .onSearchPresentation) { searchScopeOptions }
             .onAppear {
                 availableWidth = geometry.size.width
                 updateSidebar(for: geometry.size.width)
@@ -587,8 +583,36 @@ struct LibraryView: View {
                     .background(.regularMaterial)
                     .accessibilityIdentifier("RecentlyDeletedMessage")
             }
+            librarySearchBar
             scopeColumn
         }
+    }
+
+    /// Search belongs to the list it filters. Keeping it in that column prevents the inspector's tracking separator
+    /// from crossing the field, and leaves the detail toolbar for actions on the open item.
+    private var librarySearchBar: some View {
+        VStack(spacing: 6) {
+            LibrarySearchField(
+                text: searchBinding,
+                isPresented: $searchPresented,
+                prompt: searchPrompt,
+                focusRequest: commands.searchRequest
+            )
+            .frame(height: 28)
+            if searchPresented, selectedScope != .recentlyDeleted {
+                Picker("Search Scope", selection: $searchScope) {
+                    searchScopeOptions
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .accessibilityIdentifier("LibrarySearchScope")
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(.bar)
+        .overlay(alignment: .bottom) { Divider() }
+        .accessibilityIdentifier("LibrarySearchBar")
     }
 
     @ViewBuilder
@@ -641,6 +665,14 @@ struct LibraryView: View {
     /// or none.
     @ViewBuilder
     private var detailColumn: some View {
+        VStack(spacing: 0) {
+            detailActionBar
+            detailContent
+        }
+    }
+
+    @ViewBuilder
+    private var detailContent: some View {
         if selectedScope == .recentlyDeleted {
             if let row = selectedDeletedRow {
                 deletedItemCard(row)
@@ -674,7 +706,7 @@ struct LibraryView: View {
                 fileAccessStore: session.fileAccessStore,
                 fileAccessIdentity: session.fileAccessIdentity,
                 applicationNames: applicationNames,
-                titleFocusRequest: commands.openRequest?.focusTitle == true
+                titleFocusRequest: commands.openRequest?.focusTitle == true && commands.openRequest?.ref == editor.ref
                     ? commands.openRequest?.generation ?? 0 : 0,
                 bodyFocusRequest: focusRequest,
                 shouldFocusBody: {
@@ -796,34 +828,48 @@ struct LibraryView: View {
         ToolbarItem { filterMenu }
     }
 
-    /// Over the detail: what acts on the selection, the same five items whatever is selected, then Info and the
-    /// system's search item, which the system keeps last.
+    /// The window toolbar keeps only the inspector control. Actions on the current item live in the detail header,
+    /// where the inspector's tracking separator cannot divide their group.
     @ToolbarContentBuilder
     private var detailToolbar: some ToolbarContent {
-        let state = selectionState
         ToolbarSpacer(.flexible)
-        if selectedScope == .recentlyDeleted {
-            deletedToolbar
-        } else {
-            itemToolbar(state)
+        if !inspectorPresented {
+            ToolbarItem { inspectorToggle }
         }
-        ToolbarSpacer(.fixed)
-        ToolbarItem {
-            Button { inspectorPresented.toggle() } label: {
-                Label("Info", systemImage: "info.circle")
-            }
-            .help(inspectorPresented ? "Hide Inspector" : "Show Inspector")
-            .accessibilityIdentifier("ToggleInspector")
-        }
-        DefaultToolbarItem(kind: .search)
     }
 
-    /// Recently Deleted's group: the same place, its own two actions on the selected facet.
+    /// The inspector owns its visible toggle while open, as native split-column toolbars own controls on each side
+    /// of their separator. A flexible spacer keeps it at the inspector's trailing edge.
     @ToolbarContentBuilder
-    private var deletedToolbar: some ToolbarContent {
+    private var inspectorToolbar: some ToolbarContent {
+        if inspectorPresented {
+            ToolbarSpacer(.flexible)
+            ToolbarItem { inspectorToggle }
+        }
+    }
+
+    private var inspectorToggle: some View {
+        Button { inspectorPresented.toggle() } label: {
+            Label("Info", systemImage: "info.circle")
+        }
+        .help(inspectorPresented ? "Hide Inspector" : "Show Inspector")
+        .accessibilityIdentifier("ToggleInspector")
+    }
+
+    @ViewBuilder
+    private var detailActionBar: some View {
+        if selectedScope == .recentlyDeleted {
+            deletedActionBar
+        } else if session.libraryWorkspace?.editor != nil || !selectionState.refs.isEmpty {
+            itemActionBar(selectionState)
+        }
+    }
+
+    /// Recently Deleted keeps its actions with the selected deleted item.
+    private var deletedActionBar: some View {
         let row = selectedDeletedRow
         let isWorking = session.maintenance?.isWorking == true
-        ToolbarItemGroup {
+        return actionBar {
             Button { if let row { recover(row) } } label: {
                 Label("Recover", systemImage: "arrow.uturn.backward.circle")
             }
@@ -841,9 +887,9 @@ struct LibraryView: View {
         }
     }
 
-    @ToolbarContentBuilder
-    private func itemToolbar(_ state: LibrarySelectionState) -> some ToolbarContent {
-        ToolbarItemGroup {
+    /// Commands for the current selection stay together inside the detail column at every window width.
+    private func itemActionBar(_ state: LibrarySelectionState) -> some View {
+        actionBar {
             if let editor = session.libraryWorkspace?.editor, !editor.isReadOnly, let ref = editor.ref {
                 Button { commands.requestTitleFocus(for: ref) } label: {
                     adaptiveToolbarLabel(
@@ -899,6 +945,21 @@ struct LibraryView: View {
             .accessibilityIdentifier("TranslateLibraryItem")
             .disabled(!canTranslate(state))
         }
+    }
+
+    private func actionBar<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        HStack(spacing: 8) {
+            content()
+            Spacer(minLength: 0)
+        }
+        .labelStyle(.iconOnly)
+        .controlSize(.regular)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 7)
+        .background(.bar)
+        .overlay(alignment: .bottom) { Divider() }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("LibraryItemActionBar")
     }
 
     /// The toolbar's Translate says why the selection can't be translated, where it can't.
@@ -2065,10 +2126,6 @@ private struct MemoEditorView: View {
                 // The editor keeps its place as a translation opens beside it.
                 LibraryResultSplit(showsColumn: resultColumn.ref == editor.ref
                                     && resultColumn.showing == .translation) {
-                    VStack(spacing: 0) {
-                        if editor.kind == .promptTemplate, canEditSource {
-                            templateControls
-                        }
                     ZStack {
                         EditorBridge(
                             documentID: editor.draftID,
@@ -2098,35 +2155,6 @@ private struct MemoEditorView: View {
                             MarkdownReadingView(documentID: editor.draftID, source: body)
                                 .background(Color(nsColor: .textBackgroundColor))
                         }
-                    }
-                    .frame(minHeight: editor.kind == .promptTemplate ? 220 : nil,
-                           idealHeight: editor.kind == .promptTemplate ? 300 : nil,
-                           maxHeight: editor.kind == .promptTemplate ? 360 : .infinity)
-                    .overlay {
-                        if editor.kind == .promptTemplate, canEditSource {
-                            RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                .stroke(Color(nsColor: .separatorColor), lineWidth: 1)
-                        }
-                    }
-                    .padding(.horizontal, editor.kind == .promptTemplate && canEditSource ? 18 : 0)
-                    if editor.kind == .promptTemplate, canEditSource {
-                        HStack {
-                            if let template = compiledTemplate {
-                                Text(WorkflowText.value("\(template.fieldSourceRanges.count) references · \(template.fields.count) fields · All required",
-                                                        "\(template.fieldSourceRanges.count) 个引用 · \(template.fields.count) 个字段 · 全部必填"))
-                                    .font(.caption).foregroundStyle(.secondary)
-                            }
-                            Spacer()
-                            Button { Task { _ = try? await workspace.flush() } } label: {
-                                Label(WorkflowText.value("Save", "保存"), systemImage: "checkmark")
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .disabled(editor.isComposing)
-                            .accessibilityIdentifier("SaveTemplateEditor")
-                        }
-                        .padding(.horizontal, 18).padding(.vertical, 10)
-                        Spacer(minLength: 0)
-                    }
                     }
                 } column: {
                     LibraryResultColumnView(resultColumn: resultColumn, returnFocusToList: returnFocusToList,
@@ -2179,70 +2207,37 @@ private struct MemoEditorView: View {
         return try? PromptTemplate(source: body)
     }
 
-    private var templateControls: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                Button(action: onShowInspector) {
-                    Label(WorkflowText.value("Prompt Template", "Prompt 模板"), systemImage: "curlybraces")
-                        .foregroundStyle(.purple).padding(.horizontal, 8).padding(.vertical, 4)
-                        .background(.purple.opacity(0.12), in: Capsule())
-                }
-                .buttonStyle(.plain)
-                ForEach(templateCollections.prefix(2), id: \.id) { collection in
-                    HStack(spacing: 5) {
-                        Circle()
-                            .fill(Color.collection(collection.color))
-                            .frame(width: 7, height: 7)
-                        Text(collection.name)
-                    }
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(.quaternary, in: Capsule())
-                    .accessibilityElement(children: .combine)
-                }
-                Spacer()
-                Menu {
-                    Button(WorkflowText.value("New Field…", "新建填写字段…")) { showsFieldInsertion = true }
-                    if let fields = compiledTemplate?.fields, !fields.isEmpty {
-                        Divider()
-                        ForEach(fields, id: \.name) { field in
-                            Button(field.name) { fieldName = field.name; insertTemplateField() }
-                        }
-                    }
-                } label: {
-                    Label(WorkflowText.value("Insert Field…", "插入字段…"), systemImage: "plus")
-                }
-                .fixedSize()
-                .disabled(editor.isComposing)
-                .accessibilityIdentifier("InsertTemplateField")
-                .popover(isPresented: $showsFieldInsertion) {
-                    VStack(alignment: .leading, spacing: 12) {
-                        Text(WorkflowText.value("Field name", "字段名称")).font(.headline)
-                        TextField(WorkflowText.value("For example, audience", "例如：语言"), text: $fieldName)
-                            .frame(width: 240)
-                        HStack {
-                            Button(WorkflowText.value("Cancel", "取消"), role: .cancel) { showsFieldInsertion = false }
-                            Spacer()
-                            Button(WorkflowText.value("Insert", "插入")) { insertTemplateField() }
-                                .keyboardShortcut(.defaultAction).disabled(!isValidTemplateFieldName)
-                        }
-                    }.padding(16)
+    private var insertFieldMenu: some View {
+        Menu {
+            Button(WorkflowText.value("New Field…", "新建填写字段…")) { showsFieldInsertion = true }
+            if let fields = compiledTemplate?.fields, !fields.isEmpty {
+                Divider()
+                ForEach(fields, id: \.name) { field in
+                    Button(field.name) { fieldName = field.name; insertTemplateField() }
                 }
             }
-            if let message = promptTemplateDiagnostic(for: editor) {
-                Label(message, systemImage: "exclamationmark.triangle.fill")
-                    .font(.callout).foregroundStyle(.orange)
-                    .accessibilityIdentifier("PromptTemplateDiagnostic")
-            }
+        } label: {
+            Label(WorkflowText.value("Insert Field…", "插入字段…"), systemImage: "text.badge.plus")
+                .labelStyle(.iconOnly)
         }
-        .padding(.horizontal, 18).padding(.vertical, 8)
-    }
-
-    private var templateCollections: [CollectionValue] {
-        let ids = editor.ref == nil ? editor.collectionIDs : editor.details?.collectionIDs ?? []
-        return CollectionBadge.collections(ids, in: workspace.collections.map(\.value))
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .help(WorkflowText.value("Insert Field…", "插入字段…"))
+        .disabled(editor.isComposing)
+        .accessibilityIdentifier("InsertTemplateField")
+        .popover(isPresented: $showsFieldInsertion) {
+            VStack(alignment: .leading, spacing: 12) {
+                Text(WorkflowText.value("Field name", "字段名称")).font(.headline)
+                TextField(WorkflowText.value("For example, audience", "例如：语言"), text: $fieldName)
+                    .frame(width: 240)
+                HStack {
+                    Button(WorkflowText.value("Cancel", "取消"), role: .cancel) { showsFieldInsertion = false }
+                    Spacer()
+                    Button(WorkflowText.value("Insert", "插入")) { insertTemplateField() }
+                        .keyboardShortcut(.defaultAction).disabled(!isValidTemplateFieldName)
+                }
+            }.padding(16)
+        }
     }
 
     private var isValidTemplateFieldName: Bool {
@@ -2268,11 +2263,14 @@ private struct MemoEditorView: View {
                 isEditable: !editor.isReadOnly,
                 font: .systemFont(ofSize: NSFont.preferredFont(forTextStyle: .title2).pointSize, weight: .semibold),
                 focusRequest: titleFocusRequest,
-                showsActiveOutline: true,
                 fieldAccessibilityIdentifier: "SnippetTitleEditor",
                 onFocusChange: { titleHasFocus = $0 },
                 onChange: editor.setTitle
             )
+            // Keep the native field editor at its single-line height. Stretching it to the focus outline's
+            // height pins its text and insertion point to the top of the header.
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.horizontal, 7)
             .frame(minWidth: 160, idealWidth: titleFieldWidth, maxWidth: titleFieldWidth,
                    minHeight: 34, idealHeight: 34, maxHeight: 34, alignment: .leading)
             .background(
@@ -2281,12 +2279,17 @@ private struct MemoEditorView: View {
             )
             .overlay {
                 RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .stroke(Color.accentColor, lineWidth: titleHasFocus ? 2 : 0)
+                    .strokeBorder(Color.accentColor, lineWidth: titleHasFocus ? 2 : 0)
             }
+            .padding(.leading, -7)
             .accessibilityIdentifier("SnippetTitleEditor")
 
-            if editor.kind != .promptTemplate {
-                metadataLine
+            metadataLine
+            if let message = promptTemplateDiagnostic(for: editor) {
+                Label(message, systemImage: "exclamationmark.triangle.fill")
+                    .font(.callout)
+                    .foregroundStyle(.orange)
+                    .accessibilityIdentifier("PromptTemplateDiagnostic")
             }
         }
         .padding(.horizontal, 24)
@@ -2326,6 +2329,21 @@ private struct MemoEditorView: View {
                 .buttonStyle(.plain)
                 .help("Show Inspector")
                 .accessibilityIdentifier("SnippetMetadata")
+                if canEnableTemplate {
+                    Button { editor.setKind(.promptTemplate) } label: {
+                        Label(
+                            WorkflowText.value("Enable Template", "启用模板"),
+                            systemImage: "curlybraces"
+                        )
+                    }
+                    .buttonStyle(.link)
+                    .disabled(editor.isComposing)
+                    .help(WorkflowText.value(
+                        "Turn the {{fields}} in this snippet into fillable values.",
+                        "将这个片段中的 {{字段}} 变成可填写的值。"
+                    ))
+                    .accessibilityIdentifier("UseAsPromptTemplate")
+                }
                 if !editor.note.isEmpty {
                     Button(action: onShowInspector) {
                         Label("Note", systemImage: "note.text")
@@ -2341,6 +2359,9 @@ private struct MemoEditorView: View {
                 }
             }
             Spacer(minLength: 0)
+            if editor.kind == .promptTemplate, canEditSource {
+                insertFieldMenu
+            }
             statusLabel
         }
         .font(.subheadline)
@@ -2373,6 +2394,14 @@ private struct MemoEditorView: View {
             line += AttributedString(WorkflowText.value(" · Created \(relative)", " · 创建于\(relative)"))
         }
         return line
+    }
+
+    private var canEnableTemplate: Bool {
+        guard canEditSource, !editor.isComposing,
+              editor.kind == .plainText || editor.kind == .prompt,
+              let body = editor.body, body.contains("{{"),
+              let template = try? PromptTemplate(source: body) else { return false }
+        return !template.fields.isEmpty
     }
 
     /// Source or Preview for a Markdown snippet, over its body, apart from the header.
@@ -2714,7 +2743,7 @@ enum LibraryItemText {
     }
 }
 
-/// What the selection allows. The toolbar's current-item group, the Item menu and a row's context menu all read
+/// What the selection allows. The detail action bar, the Item menu and a row's context menu all read
 /// this one answer. The editor speaks for the selection only while it holds the one item selected.
 struct LibrarySelectionState: Equatable {
     struct OpenItem: Equatable {
@@ -2732,7 +2761,7 @@ struct LibrarySelectionState: Equatable {
     var canFavorite = false
     var isFavorite = false
     var hasCollections = false
-    /// The toolbar's collection menu needs a collection to offer; the context menu also offers New Collection….
+    /// The action bar's collection menu needs a collection to offer; the context menu also offers New Collection….
     var canFile = false
     /// A clip not yet saved is saved into the collection chosen.
     var savesIntoCollection = false
@@ -2819,6 +2848,74 @@ enum LibraryContentPresentation {
     }
 }
 
+/// A native search field fixed to the list column. `focusRequest` carries ⇧⌘F even when the editor owns ⌘F.
+private struct LibrarySearchField: NSViewRepresentable {
+    @Binding var text: String
+    @Binding var isPresented: Bool
+    let prompt: String
+    let focusRequest: Int
+
+    func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
+
+    func makeNSView(context: Context) -> NSSearchField {
+        let field = NSSearchField()
+        field.controlSize = .regular
+        field.sendsSearchStringImmediately = true
+        field.delegate = context.coordinator
+        field.setAccessibilityIdentifier("LibrarySearchField")
+        return field
+    }
+
+    func updateNSView(_ field: NSSearchField, context: Context) {
+        context.coordinator.parent = self
+        if field.stringValue != text { field.stringValue = text }
+        field.placeholderString = prompt
+        guard context.coordinator.acceptedFocusRequest != focusRequest else { return }
+        context.coordinator.acceptedFocusRequest = focusRequest
+        DispatchQueue.main.async { [weak field] in
+            guard let field, let window = field.window else { return }
+            window.makeFirstResponder(field)
+        }
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, NSSearchFieldDelegate {
+        var parent: LibrarySearchField
+        var acceptedFocusRequest = 0
+
+        init(parent: LibrarySearchField) {
+            self.parent = parent
+        }
+
+        func controlTextDidBeginEditing(_ notification: Notification) {
+            parent.isPresented = true
+        }
+
+        func controlTextDidChange(_ notification: Notification) {
+            guard let field = notification.object as? NSSearchField else { return }
+            parent.text = field.stringValue
+        }
+
+        func controlTextDidEndEditing(_ notification: Notification) {
+            guard let field = notification.object as? NSSearchField else { return }
+            parent.text = field.stringValue
+        }
+
+        func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+            guard commandSelector == #selector(NSResponder.cancelOperation(_:)),
+                  let field = control as? NSSearchField else { return false }
+            if field.stringValue.isEmpty {
+                parent.isPresented = false
+                field.window?.makeFirstResponder(nil)
+            } else {
+                field.stringValue = ""
+                parent.text = ""
+            }
+            return true
+        }
+    }
+}
+
 private struct ComposingTextField: NSViewRepresentable {
     let text: String
     let placeholder: String
@@ -2827,13 +2924,12 @@ private struct ComposingTextField: NSViewRepresentable {
     /// A bordered field, as the inspector's rows have; the header's title is plain text that can be edited.
     var isBezeled = false
     var focusRequest = 0
-    var showsActiveOutline = false
     var fieldAccessibilityIdentifier: String?
     var onFocusChange: @MainActor (Bool) -> Void = { _ in }
     let onChange: @MainActor (String, Bool) -> Void
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(onChange: onChange, onFocusChange: onFocusChange, showsActiveOutline: showsActiveOutline)
+        Coordinator(onChange: onChange, onFocusChange: onFocusChange)
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSTextField, context: Context) -> CGSize? {
@@ -2854,10 +2950,6 @@ private struct ComposingTextField: NSViewRepresentable {
         field.font = font
         field.setAccessibilityIdentifier(fieldAccessibilityIdentifier)
         field.delegate = context.coordinator
-        if showsActiveOutline {
-            field.wantsLayer = true
-            field.layer?.cornerRadius = 7
-        }
         return field
     }
 
@@ -2882,26 +2974,18 @@ private struct ComposingTextField: NSViewRepresentable {
     final class Coordinator: NSObject, NSTextFieldDelegate {
         let onChange: @MainActor (String, Bool) -> Void
         let onFocusChange: @MainActor (Bool) -> Void
-        let showsActiveOutline: Bool
         var acceptedFocusRequest = 0
         var valueAtFocus: String?
 
         init(onChange: @escaping @MainActor (String, Bool) -> Void,
-             onFocusChange: @escaping @MainActor (Bool) -> Void,
-             showsActiveOutline: Bool) {
+             onFocusChange: @escaping @MainActor (Bool) -> Void) {
             self.onChange = onChange
             self.onFocusChange = onFocusChange
-            self.showsActiveOutline = showsActiveOutline
         }
 
         func controlTextDidBeginEditing(_ notification: Notification) {
             guard let field = notification.object as? NSTextField else { return }
             valueAtFocus = field.stringValue
-            if showsActiveOutline {
-                field.layer?.borderColor = NSColor.controlAccentColor.cgColor
-                field.layer?.borderWidth = 2
-                field.layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.06).cgColor
-            }
             DispatchQueue.main.async { [onFocusChange] in onFocusChange(true) }
         }
 
@@ -2914,10 +2998,6 @@ private struct ComposingTextField: NSViewRepresentable {
             guard let field = notification.object as? NSTextField else { return }
             onChange(field.stringValue, false)
             valueAtFocus = nil
-            if showsActiveOutline {
-                field.layer?.borderWidth = 0
-                field.layer?.backgroundColor = NSColor.clear.cgColor
-            }
             DispatchQueue.main.async { [onFocusChange] in onFocusChange(false) }
         }
 

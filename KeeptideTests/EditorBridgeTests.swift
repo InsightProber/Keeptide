@@ -5,6 +5,39 @@ import XCTest
 
 @MainActor
 final class EditorBridgeTests: XCTestCase {
+    func testPromptTemplateRangesBecomeVisibleImmediatelyAndClearAgain() throws {
+        let controller = EditorTextController()
+        let documentID = UUID()
+        let text = "Ticket {{ticket number}}"
+        let range = (text as NSString).range(of: "{{ticket number}}")
+
+        controller.update(
+            documentID: documentID, text: text, isCode: false, templateRanges: [range],
+            isEditable: true, focusRequest: 0
+        )
+
+        let layout = try XCTUnwrap(controller.textView.layoutManager)
+        XCTAssertEqual(
+            layout.temporaryAttribute(.foregroundColor, atCharacterIndex: range.location, effectiveRange: nil)
+                as? NSColor,
+            .systemPurple
+        )
+        XCTAssertNotNil(
+            layout.temporaryAttribute(.backgroundColor, atCharacterIndex: range.location, effectiveRange: nil)
+        )
+
+        controller.update(
+            documentID: documentID, text: text, isCode: false, templateRanges: [],
+            isEditable: true, focusRequest: 0
+        )
+        XCTAssertNil(
+            layout.temporaryAttribute(.foregroundColor, atCharacterIndex: range.location, effectiveRange: nil)
+        )
+        XCTAssertNil(
+            layout.temporaryAttribute(.backgroundColor, atCharacterIndex: range.location, effectiveRange: nil)
+        )
+    }
+
     func testEditorUsesNativePlainTextUndoAndLocalFindBarConfiguration() {
         let controller = EditorTextController()
         let editor = controller.textView

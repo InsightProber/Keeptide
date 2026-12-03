@@ -13,6 +13,27 @@ enum TemplateReturnPolicy {
     }
 }
 
+struct TemplateWindowPlacement {
+    static func resizedFrame(
+        from currentFrame: NSRect,
+        to newSize: NSSize,
+        among visibleFrames: [NSRect]
+    ) -> NSRect {
+        let proposed = NSRect(
+            x: currentFrame.minX,
+            y: currentFrame.maxY - newSize.height,
+            width: newSize.width,
+            height: newSize.height
+        )
+        guard let visible = QueueWindowPlacement.visibleFrame(
+            for: currentFrame, among: visibleFrames
+        ) else {
+            return proposed
+        }
+        return QueueWindowPlacement.fitted(proposed, to: visible)
+    }
+}
+
 @MainActor @Observable
 final class TemplateUseCoordinator {
     enum Phase: Equatable {
@@ -46,6 +67,7 @@ final class TemplateUseCoordinator {
     private(set) var previewFieldRanges: [NSRange] = []
     private(set) var templateTitle = ""
     private(set) var validationMessage: String?
+    private(set) var isPreviewExpanded = false
     @ObservationIgnored var prepareForDelivery: (@MainActor () -> Void)?
     @ObservationIgnored var presentationReturnIsDown: (@MainActor () -> Bool)?
     var requestedDelivery: PasteDelivery { delivery }
@@ -125,6 +147,11 @@ final class TemplateUseCoordinator {
 
     func occurrenceCount(for field: PromptTemplateField) -> Int {
         snapshot?.template.occurrenceCount(of: field.name) ?? 0
+    }
+
+    func togglePreview() {
+        guard phase == .filling else { return }
+        isPreviewExpanded.toggle()
     }
 
     func submit(delivery requestedDelivery: PasteDelivery? = nil,
@@ -246,6 +273,7 @@ final class TemplateUseCoordinator {
         prepareForDelivery = nil
         presentationReturnIsDown = nil
         validationMessage = nil
+        isPreviewExpanded = false
         requestGeneration = nil
         isSubmitting = false
         useID = UUID()
@@ -274,6 +302,8 @@ final class TemplateUseCoordinator {
 
 struct PromptTemplateForm: View {
     @Bindable var coordinator: TemplateUseCoordinator
+    var showsHeader = true
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var focusedField: String?
 
     var body: some View {
@@ -297,26 +327,24 @@ struct PromptTemplateForm: View {
 
     private var fillingForm: some View {
         VStack(spacing: 0) {
-            formHeader
-            Divider()
-            if coordinator.formPresentation == .expanded {
-                HSplitView {
-                    fieldsPane
-                        .frame(minWidth: 330, idealWidth: 390)
-                    previewPane
-                        .frame(minWidth: 360, idealWidth: 440)
-                }
-            } else {
-                fieldsPane
+            if showsHeader {
+                formHeader
+                Divider()
+            }
+            fieldsPane
+            if coordinator.isPreviewExpanded {
+                Divider()
+                previewPane
+                    .frame(height: 112)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                    .transition(.opacity.combined(with: .move(edge: .bottom)))
             }
             Divider()
             formFooter
         }
-        .frame(
-            minWidth: coordinator.formPresentation == .expanded ? 760 : 500,
-            idealWidth: coordinator.formPresentation == .expanded ? 880 : 540,
-            minHeight: coordinator.formPresentation == .expanded ? 470 : 340
-        )
+        .frame(width: formSize.width, height: formSize.height)
+        .animation(reduceMotion ? nil : .snappy(duration: 0.18), value: coordinator.isPreviewExpanded)
     }
 
     private var formHeader: some View {
@@ -325,29 +353,18 @@ struct PromptTemplateForm: View {
                 .font(.system(size: 17, weight: .semibold))
                 .foregroundStyle(.purple)
                 .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(formTitle)
-                    .font(.headline)
-                    .accessibilityAddTraits(.isHeader)
-                    .accessibilityLabel(formTitle)
-                Text(WorkflowText.value(
-                    "Values are used only for this copy or paste.",
-                    "临时填写内容只用于本次复制或粘贴。"
-                ))
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
-            }
+            Text(formTitle)
+                .font(.headline)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .help(formTitle)
+                .accessibilityAddTraits(.isHeader)
+                .accessibilityLabel(formTitle)
             Spacer(minLength: 12)
-            Label(WorkflowText.value("Prompt Template", "Prompt 模板"), systemImage: "curlybraces")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.purple)
-                .padding(.horizontal, 9)
-                .padding(.vertical, 5)
-                .background(.purple.opacity(0.12), in: Capsule())
         }
-        .padding(.leading, 88)
+        .padding(.leading, 20)
         .padding(.trailing, 20)
-        .padding(.vertical, 14)
+        .padding(.vertical, 12)
     }
 
     private var formTitle: String {
@@ -361,79 +378,98 @@ struct PromptTemplateForm: View {
     }
 
     private var fieldsPane: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text(WorkflowText.value("Fill Fields", "填写字段"))
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(.secondary)
-                .accessibilityAddTraits(.isHeader)
-            ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                    ForEach(Array(coordinator.fields.enumerated()), id: \.element.name) { index, field in
-                        VStack(alignment: .leading, spacing: 6) {
-                            HStack(alignment: .firstTextBaseline) {
-                                Text(field.name)
-                                    .font(.headline)
-                                Spacer(minLength: 8)
-                                let count = coordinator.occurrenceCount(for: field)
-                                if count > 1 {
-                                    Text(WorkflowText.value(
-                                        "Appears \(count) times in the template",
-                                        "正文中出现 \(count) 次"
-                                    ))
-                                    .font(.caption.weight(.medium))
-                                    .foregroundStyle(.purple)
+        VStack(alignment: .leading, spacing: 10) {
+            ScrollViewReader { proxy in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 12) {
+                        ForEach(coordinator.fields, id: \.name) { field in
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack(alignment: .firstTextBaseline) {
+                                    Text(field.name)
+                                        .font(.headline)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                        .help(field.name)
+                                        .accessibilityLabel(field.name)
+                                    Spacer(minLength: 8)
+                                    let count = coordinator.occurrenceCount(for: field)
+                                    if count > 1 {
+                                        Text(WorkflowText.value(
+                                            "Appears \(count) times in the template",
+                                            "正文中出现 \(count) 次"
+                                        ))
+                                        .font(.caption.weight(.medium))
+                                        .foregroundStyle(.purple)
+                                        .lineLimit(1)
+                                    }
                                 }
+                                TemplateValueEditor(
+                                    fieldName: field.name,
+                                    text: coordinator.values[field.name] ?? "",
+                                    isFocused: focusedField == field.name,
+                                    onChange: { coordinator.setValue($0, for: field.name) },
+                                    onTab: { moveFocus(from: field.name, backwards: $0) },
+                                    onSubmit: { Task { await coordinator.submit() } },
+                                    onFocus: { focusedField = field.name }
+                                )
+                                .frame(height: editorHeight(for: field))
+                                .background(
+                                    Color(nsColor: .textBackgroundColor),
+                                    in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                )
+                                .overlay {
+                                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                        .strokeBorder(
+                                            focusedField == field.name
+                                                ? Color(nsColor: .keyboardFocusIndicatorColor)
+                                                : Color(nsColor: .separatorColor),
+                                            lineWidth: focusedField == field.name ? 2 : 1
+                                        )
+                                }
+                                .accessibilityLabel(field.name)
+                                .accessibilityIdentifier("PromptTemplateField.\(field.name)")
                             }
-                            TemplateValueEditor(
-                                fieldName: field.name,
-                                text: coordinator.values[field.name] ?? "",
-                                isFocused: focusedField == field.name,
-                                onChange: { coordinator.setValue($0, for: field.name) },
-                                onTab: { moveFocus(from: field.name, backwards: $0) },
-                                onSubmit: { Task { await coordinator.submit() } },
-                                onFocus: { focusedField = field.name }
-                            )
-                            .frame(height: editorHeight(for: field, at: index))
-                            .accessibilityLabel(field.name)
-                            .accessibilityIdentifier("PromptTemplateField.\(field.name)")
+                            .id(field.name)
+                        }
+                    }
+                }
+                .onChange(of: focusedField) { _, field in
+                    guard let field else { return }
+                    if reduceMotion {
+                        proxy.scrollTo(field, anchor: .center)
+                    } else {
+                        withAnimation(.easeOut(duration: 0.15)) {
+                            proxy.scrollTo(field, anchor: .center)
                         }
                     }
                 }
             }
+            .frame(maxHeight: fieldListHeight)
             if let validationMessage = coordinator.validationMessage {
-                Label(validationMessage, systemImage: "exclamationmark.circle.fill")
+                Label(
+                    TemplateFormPolicy.validationSummary(validationMessage),
+                    systemImage: "exclamationmark.circle.fill"
+                )
                     .font(.callout)
                     .foregroundStyle(.red)
+                    .lineLimit(2)
+                    .help(validationMessage)
+                    .accessibilityLabel(validationMessage)
                     .accessibilityIdentifier("PromptTemplateValidation")
-            } else {
-                Label(
-                    WorkflowText.value(
-                        "Fields with the same name are filled once and replaced everywhere.",
-                        "同名字段只填写一次，所有位置会同步替换。"
-                    ),
-                    systemImage: "info.circle"
-                )
-                .font(.caption)
-                .foregroundStyle(.secondary)
             }
         }
-        .padding(20)
+        .padding(.horizontal, 18)
+        .padding(.vertical, 12)
     }
 
-    private func editorHeight(for field: PromptTemplateField, at index: Int) -> CGFloat {
+    private func editorHeight(for field: PromptTemplateField) -> CGFloat {
         let value = coordinator.values[field.name] ?? ""
         let lineCount = max(1, value.split(separator: "\n", omittingEmptySubsequences: false).count)
-        let isLast = index == coordinator.fields.count - 1
-        let initial: CGFloat = coordinator.fields.count == 1 ? 110 : (isLast ? 142 : 52)
-        return min(180, max(initial, CGFloat(lineCount) * 22 + 28))
+        return min(90, max(42, CGFloat(lineCount) * 22 + 18))
     }
 
     private var previewPane: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text(WorkflowText.value("Final Content Preview", "最终内容预览"))
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(.secondary)
-                .accessibilityAddTraits(.isHeader)
+        VStack(alignment: .leading, spacing: 8) {
             TemplatePreviewText(
                 text: coordinator.preview,
                 fieldRanges: coordinator.previewFieldRanges,
@@ -445,18 +481,25 @@ struct PromptTemplateForm: View {
                     .strokeBorder(Color(nsColor: .separatorColor), lineWidth: 1)
             }
         }
-        .padding(20)
-        .background(Color(nsColor: .underPageBackgroundColor).opacity(0.35))
+        .accessibilityIdentifier("PromptTemplateExpandedPreview")
     }
 
     private var formFooter: some View {
         HStack(spacing: 10) {
-            HStack(spacing: 12) {
-                keyboardHint("Tab", WorkflowText.value("Next field", "下一个字段"))
-                keyboardHint("Esc", WorkflowText.value("Cancel", "取消"))
+            Button {
+                coordinator.togglePreview()
+            } label: {
+                Label(
+                    WorkflowText.value("Preview", "预览"),
+                    systemImage: coordinator.isPreviewExpanded ? "chevron.down" : "chevron.right"
+                )
             }
-            .foregroundStyle(.secondary)
-            Spacer(minLength: 16)
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("PromptTemplatePreviewToggle")
+            .accessibilityValue(coordinator.isPreviewExpanded
+                ? WorkflowText.value("Expanded", "已展开")
+                : WorkflowText.value("Collapsed", "已收起"))
+            Spacer(minLength: 12)
             Button(WorkflowText.value("Cancel", "取消"), role: .cancel) { coordinator.cancel() }
                 .keyboardShortcut(.cancelAction)
             if TemplateFormPolicy.showsSecondaryCopy(delivery: coordinator.requestedDelivery) {
@@ -472,9 +515,23 @@ struct PromptTemplateForm: View {
             .accessibilityIdentifier("PromptTemplatePrimaryAction")
             .keyboardShortcut(.return, modifiers: .command)
         }
-        .controlSize(.large)
-        .padding(.horizontal, 20)
-        .padding(.vertical, 12)
+        .controlSize(.regular)
+        .padding(.horizontal, 18)
+        .padding(.vertical, 10)
+    }
+
+    private var formSize: CGSize {
+        TemplateFormPolicy.formSize(
+            fieldCount: coordinator.fields.count,
+            showsPreview: coordinator.isPreviewExpanded,
+            hasValidation: coordinator.validationMessage != nil,
+            presentation: coordinator.formPresentation,
+            showsHeader: showsHeader
+        )
+    }
+
+    private var fieldListHeight: CGFloat {
+        TemplateFormPolicy.fieldListHeight(fieldCount: coordinator.fields.count)
     }
 
     private func terminalReview(_ review: CommandReview) -> some View {
@@ -593,21 +650,6 @@ struct PromptTemplateForm: View {
         .frame(minWidth: 420, idealWidth: 500, minHeight: 180)
     }
 
-    private func keyboardHint(_ key: String, _ action: String) -> some View {
-        HStack(spacing: 5) {
-            Text(key)
-                .font(.caption.monospaced())
-                .padding(.horizontal, 5)
-                .padding(.vertical, 2)
-                .overlay {
-                    RoundedRectangle(cornerRadius: 4)
-                        .strokeBorder(Color(nsColor: .separatorColor), lineWidth: 1)
-                }
-            Text(action).font(.caption)
-        }
-        .accessibilityElement(children: .combine)
-    }
-
     private func reviewTitle(_ command: TerminalCommand) -> String {
         let count = TemplateFormPolicy.reviewLineCount(command)
         return count == 1
@@ -646,7 +688,33 @@ enum TemplateFormPolicy {
         return .expanded
     }
 
+    static func fieldListHeight(fieldCount: Int) -> CGFloat {
+        min(286, max(74, CGFloat(max(1, fieldCount)) * 76))
+    }
+
+    static func formSize(
+        fieldCount: Int,
+        showsPreview: Bool,
+        hasValidation: Bool = false,
+        presentation: TemplateFormPresentation,
+        showsHeader: Bool = false
+    ) -> CGSize {
+        let width: CGFloat = presentation == .queueCompact ? 440 : 480
+        let baseHeight: CGFloat = showsHeader ? 126 : 74
+        let previewHeight: CGFloat = showsPreview ? 133 : 0
+        let validationHeight: CGFloat = hasValidation ? 24 : 0
+        return CGSize(
+            width: width,
+            height: baseHeight + fieldListHeight(fieldCount: fieldCount) + previewHeight + validationHeight
+        )
+    }
+
     static func reviewLineCount(_ command: TerminalCommand) -> Int { command.lineCount }
+
+    static func validationSummary(_ message: String, limit: Int = 72) -> String {
+        guard message.count > limit else { return message }
+        return String(message.prefix(max(1, limit - 1))) + "…"
+    }
 
     static func terminalDeliveryDetail(for delivery: PasteDelivery) -> String {
         delivery == .paste
@@ -726,13 +794,17 @@ private struct TemplateValueEditor: NSViewRepresentable {
     func makeNSView(context: Context) -> NSScrollView {
         let scroll = NSScrollView()
         scroll.hasVerticalScroller = true
-        scroll.borderType = .bezelBorder
+        scroll.autohidesScrollers = true
+        scroll.borderType = .noBorder
+        scroll.drawsBackground = false
         let editor = TemplateFieldTextView()
         editor.isRichText = false
         editor.allowsUndo = true
         editor.isAutomaticQuoteSubstitutionEnabled = false
         editor.isAutomaticDashSubstitutionEnabled = false
         editor.font = .preferredFont(forTextStyle: .body)
+        editor.drawsBackground = false
+        editor.textContainerInset = NSSize(width: 8, height: 8)
         editor.delegate = context.coordinator
         editor.onCommandReturn = { [weak coordinator = context.coordinator] in coordinator?.onSubmit() }
         editor.setAccessibilityIdentifier("PromptTemplateField.\(fieldName)")
@@ -844,23 +916,26 @@ final class PromptTemplateWindowController: NSWindowController, NSWindowDelegate
     func show(_ coordinator: TemplateUseCoordinator, adjacentTo anchor: NSWindow? = nil) {
         self.coordinator?.cancel()
         self.coordinator = coordinator
-        let hosting = NSHostingController(rootView: PromptTemplateForm(coordinator: coordinator))
+        let hosting = NSHostingController(
+            rootView: PromptTemplateForm(coordinator: coordinator, showsHeader: false)
+        )
         let size = Self.contentSize(for: coordinator)
         let window = PromptTemplatePanel(
             contentRect: NSRect(origin: .zero, size: size),
-            styleMask: [.titled, .closable, .nonactivatingPanel, .fullSizeContentView],
+            styleMask: [.titled, .closable, .nonactivatingPanel],
             backing: .buffered, defer: false
         )
         window.contentViewController = hosting
         window.setContentSize(size)
         window.title = Self.windowTitle(for: coordinator)
-        window.titleVisibility = .hidden
-        window.titlebarAppearsTransparent = true
+        window.titleVisibility = .visible
+        window.titlebarAppearsTransparent = false
         window.isMovableByWindowBackground = true
         window.isFloatingPanel = true
         window.becomesKeyOnlyIfNeeded = false
         window.hidesOnDeactivate = false
-        window.contentMinSize = NSSize(width: 500, height: 340)
+        window.contentMinSize = size
+        window.contentMaxSize = NSSize(width: size.width, height: 760)
         window.delegate = self
         if coordinator.formPresentation == .queueCompact, let anchor, anchor.isVisible {
             Self.place(window, adjacentTo: anchor)
@@ -890,6 +965,8 @@ final class PromptTemplateWindowController: NSWindowController, NSWindowDelegate
     private func follow(_ coordinator: TemplateUseCoordinator) {
         withObservationTracking {
             _ = coordinator.phase
+            _ = coordinator.isPreviewExpanded
+            _ = coordinator.validationMessage
         } onChange: { [weak self, weak coordinator] in
             Task { @MainActor in
                 guard let self, let coordinator, self.coordinator === coordinator else { return }
@@ -909,19 +986,34 @@ final class PromptTemplateWindowController: NSWindowController, NSWindowDelegate
         guard let window else { return }
         let size = Self.contentSize(for: coordinator)
         guard window.contentLayoutRect.size != size else { return }
-        window.setContentSize(size)
+        let desiredFrame = window.frameRect(
+            forContentRect: NSRect(origin: .zero, size: size)
+        )
+        let fittedFrame = TemplateWindowPlacement.resizedFrame(
+            from: window.frame,
+            to: desiredFrame.size,
+            among: NSScreen.screens.map(\.visibleFrame)
+        )
+        window.contentMinSize = size
+        window.contentMaxSize = NSSize(width: size.width, height: 760)
+        window.setFrame(fittedFrame, display: true)
     }
 
     private static func contentSize(for coordinator: TemplateUseCoordinator) -> NSSize {
         switch coordinator.phase {
         case .confirming:
-            NSSize(width: 620, height: 560)
+            return NSSize(width: 620, height: 560)
         case .failed:
-            NSSize(width: 500, height: 220)
+            return NSSize(width: 500, height: 220)
         default:
-            coordinator.formPresentation == .expanded
-                ? NSSize(width: 880, height: 560)
-                : NSSize(width: 540, height: 560)
+            let size = TemplateFormPolicy.formSize(
+                fieldCount: coordinator.fields.count,
+                showsPreview: coordinator.isPreviewExpanded,
+                hasValidation: coordinator.validationMessage != nil,
+                presentation: coordinator.formPresentation,
+                showsHeader: false
+            )
+            return NSSize(width: size.width, height: size.height)
         }
     }
 

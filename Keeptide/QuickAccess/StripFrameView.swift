@@ -851,15 +851,25 @@ struct StripFrameView: View {
 
     /// The length, size, host or type of the clip, centred under a hairline.
     private var footer: some View {
-        Text(isInPasteQueue ? WorkflowText.value("In queue", "已加入队列") : (content.info ?? ""))
+        Text(content.info ?? "")
             .font(.system(size: 11))
             .monospacedDigit()
             .lineLimit(1)
             .truncationMode(.middle)
             .foregroundStyle(footerText)
-            .padding(.horizontal, textPadding)
-            .opacity(showsQueueButton ? 0 : 1)
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: isInPasteQueue ? .leading : .center)
+            .padding(.horizontal, isInPasteQueue || showsQueueButton
+                     ? StripMetrics.queueActionWidth + StripMetrics.queueActionInset : textPadding)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .overlay(alignment: .trailing) {
+                if isInPasteQueue {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(footerText)
+                        .frame(width: StripMetrics.queueActionWidth)
+                        .padding(.trailing, StripMetrics.queueActionInset)
+                        .help(WorkflowText.value("In queue", "已加入队列"))
+                }
+            }
             .overlay(alignment: .top) {
                 Rectangle()
                     .fill(Palette.separator(isDark))

@@ -488,6 +488,7 @@ final class CaptureSession {
     }
 
     var queueCopyTarget: PasteTarget? { directPaste.frontmostTarget() }
+    var hasPendingQueueCopyRequests: Bool { monitor?.hasPendingQueueCopyRequests == true }
 
     func copySelectionToQueue(from pressedTarget: PasteTarget?, while isCurrentSource: @escaping () -> Bool = { true },
                               completion: @escaping (String) -> Void) {
@@ -509,7 +510,8 @@ final class CaptureSession {
             guard let self, let queue, pasteQueue === queue, queue.acceptsRequest(generation: generation), isCurrentSource()
             else { return false }
             return directPaste.frontmostTarget() == target && directPaste.canPostEvents() && !directPaste.isSecureInputEnabled()
-        }, send: { directPaste.copySelection(target.processIdentifier) }) { [weak self, weak queue] result in
+        }, send: { [weak self] in self?.directPaste.copySelection(target.processIdentifier) == true }) {
+            [weak self, weak queue] result in
             guard let self, let queue, pasteQueue === queue, queue.acceptsRequest(generation: generation) else { return }
             let added = result.map { enqueueCaptured($0, source: .manual) } ?? false
             completion(added ? WorkflowText.value("Added to Paste Queue", "已加入粘贴队列") : unavailable)

@@ -95,9 +95,22 @@ final class LibraryUITests: XCTestCase {
         XCTAssertTrue(field.waitForExistence(timeout: 8), app.debugDescription)
         field.click()
         field.typeText("Ada")
+        let previewToggle = form.descendants(matching: .any)["PromptTemplatePreviewToggle"].firstMatch
+        XCTAssertTrue(previewToggle.waitForExistence(timeout: 5), app.debugDescription)
+        let collapsedHeight = form.frame.height
+        previewToggle.click()
         let preview = form.textViews["PromptTemplatePreview"].firstMatch
         XCTAssertTrue(preview.waitForExistence(timeout: 5), app.debugDescription)
         XCTAssertEqual(preview.value as? String, "Ada / Ada")
+        let grew = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            form.frame.height > collapsedHeight + 80
+        }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [grew], timeout: 4), .completed)
+        previewToggle.click()
+        let collapsed = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            abs(form.frame.height - collapsedHeight) < 2
+        }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [collapsed], timeout: 4), .completed)
         let copy = form.buttons["PromptTemplatePrimaryAction"]
         XCTAssertTrue(copy.waitForExistence(timeout: 5), app.debugDescription)
         XCTAssertTrue(["Copy", "复制"].contains(copy.label), copy.label)
@@ -114,6 +127,84 @@ final class LibraryUITests: XCTestCase {
         let reopenedField = reopenedForm.textViews["PromptTemplateField.Name"].firstMatch
         XCTAssertTrue(reopenedField.waitForExistence(timeout: 8), app.debugDescription)
         XCTAssertEqual(reopenedField.value as? String, "")
+    }
+
+    func testValidFieldsInATextSnippetOfferOneClickTemplateConversion() {
+        continueAfterFailure = false
+        let id = UUID()
+        let app = launchKeeptide(sessionID: id)
+        let library = requireLibrary(in: app)
+        app.typeKey("n", modifierFlags: .command)
+        let body = library.textViews["SnippetBodyTextView"]
+        XCTAssertTrue(body.waitForExistence(timeout: 8), app.debugDescription)
+        replaceText(in: body, with: "Look up {{ticket number}}")
+
+        let plainBodyFrame = body.frame
+        let convert = library.links["UseAsPromptTemplate"]
+        XCTAssertTrue(convert.waitForExistence(timeout: 5), app.debugDescription)
+        convert.click()
+
+        XCTAssertTrue(convert.waitForNonExistence(timeout: 5), app.debugDescription)
+        XCTAssertTrue(library.descendants(matching: .any)["InsertTemplateField"].firstMatch.waitForExistence(timeout: 5), app.debugDescription)
+        XCTAssertEqual(body.value as? String, "Look up {{ticket number}}")
+        XCTAssertEqual(body.frame.minX, plainBodyFrame.minX, accuracy: 1)
+        XCTAssertEqual(body.frame.minY, plainBodyFrame.minY, accuracy: 1)
+        XCTAssertEqual(body.frame.height, plainBodyFrame.height, accuracy: 1)
+        XCTAssertTrue(library.buttons["SnippetMetadata"].exists)
+        let fill = library.buttons["FillPromptTemplate"]
+        XCTAssertTrue(fill.waitForExistence(timeout: 8), app.debugDescription)
+        fill.click()
+        XCTAssertTrue(
+            library.sheets.firstMatch.textViews["PromptTemplateField.ticket number"].firstMatch
+                .waitForExistence(timeout: 8),
+            app.debugDescription
+        )
+    }
+
+    func testSixFieldTemplateKeepsTabFocusedFieldsVisible() {
+        continueAfterFailure = false
+        let app = launchKeeptide(sessionID: UUID())
+        let library = requireLibrary(in: app)
+        app.typeKey("n", modifierFlags: .command)
+        let body = library.textViews["SnippetBodyTextView"]
+        XCTAssertTrue(body.waitForExistence(timeout: 8), app.debugDescription)
+        let fieldNames = ["One", "Two", "Three", "Four", "Five", "Six"]
+        replaceText(in: body, with: fieldNames.map { "{{\($0)}}" }.joined(separator: "\n"))
+
+        let convert = library.links["UseAsPromptTemplate"]
+        XCTAssertTrue(convert.waitForExistence(timeout: 5), app.debugDescription)
+        convert.click()
+        let fill = library.buttons["FillPromptTemplate"]
+        XCTAssertTrue(fill.waitForExistence(timeout: 8), app.debugDescription)
+        fill.click()
+
+        let form = library.sheets.firstMatch
+        XCTAssertTrue(form.waitForExistence(timeout: 8), app.debugDescription)
+        func field(_ name: String) -> XCUIElement {
+            form.textViews["PromptTemplateField.\(name)"].firstMatch
+        }
+        func requireFocusedAndVisible(_ name: String) {
+            let current = field(name)
+            XCTAssertTrue(current.waitForExistence(timeout: 5), app.debugDescription)
+            let focused = XCTNSPredicateExpectation(
+                predicate: NSPredicate(format: "hasKeyboardFocus == true"),
+                object: current
+            )
+            XCTAssertEqual(XCTWaiter.wait(for: [focused], timeout: 5), .completed,
+                           "Tab must focus field \(name).")
+            XCTAssertTrue(current.frame.intersects(form.frame),
+                          "The focused field \(name) must be scrolled into the visible form.")
+            XCTAssertTrue(current.isHittable,
+                          "The focused field \(name) must remain available to pointer and VoiceOver users.")
+        }
+
+        requireFocusedAndVisible("One")
+        for name in fieldNames.dropFirst() {
+            app.typeKey(.tab, modifierFlags: [])
+            requireFocusedAndVisible(name)
+        }
+        app.typeKey(.tab, modifierFlags: .shift)
+        requireFocusedAndVisible("Five")
     }
 
     func testRecentHistoryCanBeSavedAsAnEditableSnippet() {
@@ -331,6 +422,66 @@ final class LibraryUITests: XCTestCase {
         waitForExpectations(timeout: 5)
         librarySearch.typeText("a distinct library query")
         XCTAssertEqual(librarySearch.value as? String, "a distinct library query")
+        librarySearch.typeKey(.escape, modifierFlags: [])
+        XCTAssertEqual(librarySearch.value as? String, "")
+        librarySearch.typeKey(.escape, modifierFlags: [])
+        XCTAssertTrue(library.descendants(matching: .any)["LibrarySearchScope"].waitForNonExistence(timeout: 5))
+        XCTAssertTrue(librarySearch.exists)
+    }
+
+    func testInspectorSeparatorKeepsSearchAndItsToggleOnOppositeSides() {
+        continueAfterFailure = false
+        let app = launchKeeptide(sessionID: UUID())
+        let library = requireLibrary(in: app)
+        app.typeKey("n", modifierFlags: .command)
+        let body = library.textViews["SnippetBodyTextView"]
+        XCTAssertTrue(body.waitForExistence(timeout: 5), app.debugDescription)
+        replaceText(in: body, with: "Synthetic text for inspector layout")
+        body.typeKey("s", modifierFlags: .command)
+        XCTAssertTrue(library.buttons["RenameLibrarySnippet"].waitForExistence(timeout: 5), app.debugDescription)
+        app.typeKey("f", modifierFlags: [.command, .shift])
+        let search = librarySearchField(in: library)
+        XCTAssertTrue(search.waitForExistence(timeout: 5), app.debugDescription)
+
+        let closedToggle = library.buttons["ToggleInspector"]
+        XCTAssertTrue(closedToggle.waitForExistence(timeout: 5), app.debugDescription)
+        XCTAssertEqual(library.buttons.matching(identifier: "ToggleInspector").count, 1)
+        closedToggle.click()
+        let inspector = library.descendants(matching: .any)["LibraryInspector"].firstMatch
+        XCTAssertTrue(inspector.waitForExistence(timeout: 5), app.debugDescription)
+        let openToggles = library.buttons.matching(identifier: "ToggleInspector")
+        let settlesToOneToggle = XCTNSPredicateExpectation(
+            predicate: NSPredicate { object, _ in (object as? XCUIElementQuery)?.count == 1 },
+            object: openToggles
+        )
+        XCTAssertEqual(XCTWaiter.wait(for: [settlesToOneToggle], timeout: 5), .completed)
+        let openToggle = openToggles.firstMatch
+
+        XCTAssertLessThanOrEqual(search.frame.maxX, inspector.frame.minX + 1,
+                                 "The inspector separator must not pass through the search field.")
+        XCTAssertGreaterThanOrEqual(openToggle.frame.midX, inspector.frame.minX,
+                                    "The open inspector must own its toolbar toggle.")
+        let actionBar = library.descendants(matching: .any)["LibraryItemActionBar"].firstMatch
+        XCTAssertTrue(actionBar.waitForExistence(timeout: 5), app.debugDescription)
+        let attachment = XCTAttachment(screenshot: app.screenshot())
+        attachment.name = "Library inspector toolbar alignment"
+        attachment.lifetime = .keepAlways
+        add(attachment)
+        for identifier in [
+            "RenameLibrarySnippet", "CopyLibraryItem", "SaveHistoryAsSnippet",
+            "SnippetFavoriteToggle", "CollectionMenu", "TranslateLibraryItem"
+        ] {
+            let control = library.descendants(matching: .any)[identifier].firstMatch
+            XCTAssertTrue(control.waitForExistence(timeout: 5), "\(identifier): \(app.debugDescription)")
+            XCTAssertLessThanOrEqual(control.frame.maxX, inspector.frame.minX + 1,
+                                     "\(identifier) must remain wholly left of the inspector separator.")
+        }
+        openToggle.click()
+        XCTAssertTrue(inspector.waitForNonExistence(timeout: 5), app.debugDescription)
+        let restoredClosedToggle = library.buttons.matching(identifier: "ToggleInspector")
+        XCTAssertEqual(restoredClosedToggle.count, 1)
+        restoredClosedToggle.firstMatch.click()
+        XCTAssertTrue(inspector.waitForExistence(timeout: 5), app.debugDescription)
     }
 
     func testSearchWorksInRecentlyDeleted() {

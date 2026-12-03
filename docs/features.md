@@ -40,22 +40,26 @@ snippet. The title appears in the snippet list and is searchable. Changing it
 preserves the original clip and its clipboard formats. Clear the title to use
 the content preview again.
 
-Choose **Prompt Template** in the snippet editor to leave fields in a snippet.
-For example, `Summarize {{material}} in {{language}}.` asks for two values at
+Type a field such as `{{ticket number}}` in a text snippet, then choose **Enable Template**.
+Recognized fields are highlighted in the editor. You can also choose **Prompt Template**
+in the inspector. For example, `Summarize {{material}} in {{language}}.` asks for two values at
 use time. Repeating a field name uses the same value throughout the text. Open
 the template directly from Quick Access to fill it for the target app, or use
-**Fill and Copy…** in the library. A template added to the paste queue asks for
-its values when you use that row.
+**Fill and Copy…** in the library. Enter the values in the compact form and
+expand **Preview** to read the completed text before copying or pasting. A template
+added to the paste queue asks for its values when you use that row.
 
 Press ⇧⌘C to open the floating queue and add the current selection. The source
-app keeps keyboard focus. This shortcut uses the same send-keys permission as
+app keeps keyboard focus. Press the shortcut again on the same selection to add
+another queue entry. This shortcut uses the same send-keys permission as
 direct paste and can be changed in Settings. In Quick Access the shortcut opens
 the queue and adds the selected card. Choosing **Add to Paste Queue** from
 the card’s hover button or action menu also opens the queue.
 
 While the floating queue is open, each new ⌘C in the source app adds an item.
 Drag the window by its header to keep it next to your work. It stays open
-independently of Quick Access. Pause collection to copy without adding items.
+independently of Quick Access and fits within the available screen area when moved
+or when the queue grows. Pause collection to copy without adding items.
 
 Choose first-added-first or last-added-first to set the order. The highlighted
 row is next. Click any row to paste it immediately. Each paste removes that

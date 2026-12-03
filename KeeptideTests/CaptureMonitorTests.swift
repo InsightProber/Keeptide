@@ -26,6 +26,205 @@ final class CaptureMonitorTests: XCTestCase {
         }
     }
 
+    func testRequestedCopyAcceptsAnOwnershipChangeThatAdvancesByMoreThanOne() async throws {
+        try await withMonitor(clipboardChangeCount: 7) { monitor, reader, _, _ in
+            var results: [CaptureResult] = []
+            XCTAssertTrue(monitor.requestQueueCopy(source: "test.source", isCurrent: { true }, send: {
+                // Many pasteboard writers clear, declare types, and then write. The ownership count is not a
+                // one-operation receipt for Command-C.
+                reader.changeCount = 10
+                return true
+            }) {
+                if let result = $0 { results.append(result) }
+            })
+
+            await monitor.poll()
+
+            XCTAssertEqual(results.count, 1)
+            XCTAssertFalse(try XCTUnwrap(results.first).reused)
+        }
+    }
+
+    func testRequestedCopyFollowsAMultiStepPasteboardWriteUntilItsStableSnapshot() async throws {
+        try await withMonitor { monitor, reader, _, _ in
+            var results: [CaptureResult] = []
+            XCTAssertTrue(monitor.requestQueueCopy(source: "test.source", isCurrent: { true }, send: {
+                reader.changeCount = 1
+                reader.advanceCountOnRead = true
+                return true
+            }) {
+                if let result = $0 { results.append(result) }
+            })
+
+            await monitor.poll()
+            XCTAssertTrue(results.isEmpty)
+            reader.advanceCountOnRead = false
+            await monitor.poll()
+
+            XCTAssertEqual(results.count, 1)
+            XCTAssertFalse(try XCTUnwrap(results.first).reused)
+        }
+    }
+
+    func testConsecutiveRequestedCopiesOfTheSameContentEachCompleteAndReuseHistory() async throws {
+        try await withMonitor { monitor, reader, _, controller in
+            var results: [CaptureResult] = []
+            var sends = 0
+            let request: @MainActor () -> Bool = {
+                monitor.requestQueueCopy(source: "test.source", isCurrent: { true }, send: {
+                    sends += 1
+                    reader.changeCount += 2
+                    return true
+                }) {
+                    if let result = $0 { results.append(result) }
+                }
+            }
+            XCTAssertTrue(request())
+            XCTAssertTrue(request(), "A second deliberate shortcut press waits for the first capture.")
+            XCTAssertEqual(sends, 1)
+
+            await monitor.poll()
+            await monitor.poll()
+
+            XCTAssertEqual(sends, 2)
+            XCTAssertEqual(results.count, 2)
+            XCTAssertEqual(results.map(\.ref), [results[0].ref, results[0].ref])
+            XCTAssertEqual(results.map(\.reused), [false, true])
+            let rows = try await ContentRepository(controller: controller).recent(limit: 10)
+            XCTAssertEqual(rows.count, 1, "Clipboard history keeps its exact-content deduplication.")
+            let state = try await ContentRepository(controller: controller)
+                .recordState(.item(try XCTUnwrap(rows.first?.itemID)))
+            guard case .item(let item) = state.value else { return XCTFail("Expected item") }
+            XCTAssertEqual(item.copyCount, 2)
+        }
+    }
+
+    func testQueuedRequestedCopyRechecksTheTargetBeforeSending() async throws {
+        try await withMonitor { monitor, reader, _, _ in
+            var secondIsCurrent = true
+            var sends = 0
+            var outcomes: [Bool] = []
+            XCTAssertTrue(monitor.requestQueueCopy(source: "test.source", isCurrent: { true }, send: {
+                sends += 1
+                reader.changeCount += 1
+                return true
+            }) { outcomes.append($0 != nil) })
+            XCTAssertTrue(monitor.requestQueueCopy(source: "test.source", isCurrent: { secondIsCurrent }, send: {
+                sends += 1
+                reader.changeCount += 1
+                return true
+            }) { outcomes.append($0 != nil) })
+
+            secondIsCurrent = false
+            reader.foregroundSource = "other.source"
+            monitor.foregroundApplicationChanged(to: reader.foregroundSource)
+            secondIsCurrent = true
+            reader.foregroundSource = "test.source"
+            monitor.foregroundApplicationChanged(to: reader.foregroundSource)
+            await monitor.poll()
+
+            XCTAssertEqual(sends, 1)
+            XCTAssertEqual(outcomes.count, 2)
+            XCTAssertTrue(outcomes.allSatisfy { !$0 },
+                          "Leaving and returning to the same target cannot replay either earlier shortcut request.")
+        }
+    }
+
+    func testQueuedRequestedCopiesExpireFromTheirOriginalKeyPressWithoutSendingLateCopy() async throws {
+        try await withMonitor(clipboardChangeCount: 13) { monitor, _, _, _ in
+            let finished = expectation(description: "both requests expired")
+            finished.expectedFulfillmentCount = 2
+            var sends = 0
+            var outcomes: [Bool] = []
+            let completion: (CaptureResult?) -> Void = {
+                outcomes.append($0 != nil)
+                finished.fulfill()
+            }
+            XCTAssertTrue(monitor.requestQueueCopy(source: "test.source", isCurrent: { true }, send: {
+                sends += 1
+                return true
+            }, completion: completion))
+            XCTAssertTrue(monitor.requestQueueCopy(source: "test.source", isCurrent: { true }, send: {
+                sends += 1
+                return true
+            }, completion: completion))
+
+            await fulfillment(of: [finished], timeout: 3)
+
+            XCTAssertEqual(sends, 1, "The queued request must not synthesize Command-C after its key press expired.")
+            XCTAssertEqual(outcomes.count, 2)
+            XCTAssertTrue(outcomes.allSatisfy { !$0 })
+        }
+    }
+
+    func testQueuedSendFailureCompletesAfterTheActiveSuccess() async throws {
+        try await withMonitor { monitor, reader, _, _ in
+            var events: [String] = []
+            XCTAssertTrue(monitor.requestQueueCopy(source: "test.source", isCurrent: { true }, send: {
+                reader.changeCount = 1
+                return true
+            }) { events.append($0 == nil ? "first failed" : "first succeeded") })
+            XCTAssertTrue(monitor.requestQueueCopy(source: "test.source", isCurrent: { true }, send: {
+                false
+            }) { events.append($0 == nil ? "second failed" : "second succeeded") })
+
+            await monitor.poll()
+
+            XCTAssertEqual(events, ["first succeeded", "second failed"],
+                           "The successful result must reach the queue before a later failed request can close it.")
+            XCTAssertFalse(monitor.hasPendingQueueCopyRequests)
+        }
+    }
+
+    func testStoppingCompletesEveryRequestedCopyWithoutSendingAQueuedCopy() async throws {
+        try await withMonitor { monitor, _, _, _ in
+            var sends = 0
+            var outcomes: [Bool] = []
+            let completion: (CaptureResult?) -> Void = { outcomes.append($0 != nil) }
+            XCTAssertTrue(monitor.requestQueueCopy(source: "test.source", isCurrent: { true }, send: {
+                sends += 1
+                return true
+            }, completion: completion))
+            XCTAssertTrue(monitor.requestQueueCopy(source: "test.source", isCurrent: { true }, send: {
+                sends += 1
+                return true
+            }, completion: completion))
+
+            monitor.stop()
+
+            XCTAssertEqual(sends, 1)
+            XCTAssertEqual(outcomes, [false, false])
+            XCTAssertFalse(monitor.hasPendingQueueCopyRequests)
+        }
+    }
+
+    func testFatalCaptureFailureCompletesEveryRequestedCopyWithoutSendingAQueuedCopy() async throws {
+        try await withMonitor { monitor, reader, _, _ in
+            reader.unexpectedFailure = StoreError.operationDenied
+            var sends = 0
+            var outcomes: [Bool] = []
+            let completion: (CaptureResult?) -> Void = { outcomes.append($0 != nil) }
+            XCTAssertTrue(monitor.requestQueueCopy(source: "test.source", isCurrent: { true }, send: {
+                sends += 1
+                reader.changeCount = 1
+                return true
+            }, completion: completion))
+            XCTAssertTrue(monitor.requestQueueCopy(source: "test.source", isCurrent: { true }, send: {
+                sends += 1
+                return true
+            }, completion: completion))
+
+            await monitor.poll()
+
+            XCTAssertEqual(sends, 1)
+            XCTAssertEqual(outcomes, [false, false])
+            XCTAssertFalse(monitor.hasPendingQueueCopyRequests)
+            XCTAssertEqual(monitor.state, .failed(
+                "Keeping new copies requires a newer Keeptide version or library recovery. Existing content is preserved."
+            ))
+        }
+    }
+
     func testRequestedCopyFailsClosedForIgnoredSourceOrChangedWindow() async throws {
         try await withMonitor { monitor, reader, preferences, _ in
             var completions = [Bool]()

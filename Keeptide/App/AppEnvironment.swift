@@ -22,6 +22,7 @@ final class AppEnvironment {
     private var pasteQueueShortcut: PasteQueueShortcut?
     private var pasteQueueWindow: PasteQueuePanelController?
     private var promptTemplateWindow: PromptTemplateWindowController?
+    private var emptyQueueAutoClose: (queueID: ObjectIdentifier, generation: UInt64)?
     /// Shows the Enable Direct Paste alert and returns the button chosen. Tests replace it, since a real alert waits.
     var runDirectPasteAlert: (NSAlert) -> NSApplication.ModalResponse = { $0.runModal() }
     /// Brings Keeptide to the front for the Enable Direct Paste alert. Tests replace it, so that they never bring the
@@ -266,11 +267,17 @@ final class AppEnvironment {
 
     /// Nonactivating windows can have keyboard focus while macOS still calls the previous app frontmost.
     private var queueCopySource: QueueCopySource? {
-        if let panel, panel.isSessionOpen {
-            guard let window = panel.window, window.isVisible, !panel.isHiddenForPaste, window.attachedSheet == nil,
-                  panel.state.commandReview == nil, panel.state.resultColumn == nil else { return nil }
-            if let keyWindow = NSApp.keyWindow, keyWindow.isVisible, keyWindow !== window { return nil }
-            return panel.state.copyTarget.map(QueueCopySource.card)
+        if let panel {
+            if panel.isSessionOpen {
+                guard let window = panel.window, window.isVisible, !panel.isHiddenForPaste, window.attachedSheet == nil,
+                      panel.state.commandReview == nil, panel.state.resultColumn == nil else { return nil }
+                if let keyWindow = NSApp.keyWindow, keyWindow.isVisible, keyWindow !== window { return nil }
+                return panel.state.copyTarget.map(QueueCopySource.card)
+            }
+            // A visible Quick Access window is never permission to copy from the application behind it. This also
+            // fails closed during AppKit's brief show/close transitions, when window visibility and session state can
+            // be observed on adjacent event-loop turns.
+            if panel.window?.isVisible == true { return nil }
         }
         guard !NSApp.isActive, NSApp.keyWindow?.isVisible != true else { return nil }
         return captureSession.queueCopyTarget.map(QueueCopySource.external)
@@ -294,10 +301,22 @@ final class AppEnvironment {
                 closeIfStillEmpty()
             }
         case .external(let target):
+            if opening {
+                emptyQueueAutoClose = (ObjectIdentifier(queue), generation)
+            }
             captureSession.copySelectionToQueue(from: target, while: { [weak self] in self?.queueCopySource == source }) {
                 [weak self] message in
-                closeIfStillEmpty()
-                if let screen = NSScreen.main { self?.queueCopyToast.show(message, centeredOn: screen.visibleFrame) }
+                guard let self else { return }
+                if !self.captureSession.hasPendingQueueCopyRequests,
+                   let autoClose = self.emptyQueueAutoClose,
+                   autoClose.queueID == ObjectIdentifier(queue), autoClose.generation == generation {
+                    self.emptyQueueAutoClose = nil
+                    if self.captureSession.pasteQueue === queue,
+                       queue.acceptsRequest(generation: generation), queue.entries.isEmpty {
+                        self.pasteQueueWindow?.close()
+                    }
+                }
+                if let screen = NSScreen.main { self.queueCopyToast.show(message, centeredOn: screen.visibleFrame) }
             }
         }
     }

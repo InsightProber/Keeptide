@@ -24,15 +24,21 @@ final class PasteboardMonitor {
         let requestID: UUID?
     }
     private struct RequestedCopy {
+        let request: QueueCopyRequest
+        let baselineCount: Int
+        var observed = false
+        var invalidated = false
+    }
+    private struct QueueCopyRequest {
         let id = UUID()
         let source: String
-        let expectedCount: Int
         let deadline: ContinuousClock.Instant
         let isCurrent: () -> Bool
+        let send: () -> Bool
         let completion: (CaptureResult?) -> Void
-        var observed = false
     }
     @ObservationIgnored private var requestedCopy: RequestedCopy?
+    @ObservationIgnored private var queuedCopyRequests: [QueueCopyRequest] = []
     @ObservationIgnored private var samplingRequest: Task<Void, Never>?
     @ObservationIgnored private let reader: any SnapshotReading
     @ObservationIgnored private let service: CaptureService
@@ -57,6 +63,10 @@ final class PasteboardMonitor {
     @ObservationIgnored var onUnavailable: (() -> Void)?
     @ObservationIgnored var onStorageFull: (() async -> Void)?
     @ObservationIgnored private var retryAfter: ContinuousClock.Instant?
+
+    var hasPendingQueueCopyRequests: Bool {
+        requestedCopy != nil || !queuedCopyRequests.isEmpty
+    }
 
     /// What the clipboard already holds is never kept: only the copies made after this.
     init(reader: any SnapshotReading, service: CaptureService, preferences: CapturePreferences,
@@ -88,7 +98,7 @@ final class PasteboardMonitor {
     /// Stops watching, and lets go of the copy being read: nothing of it is kept.
     func stop() {
         stopping = true
-        finishRequest(requestedCopy?.id, result: nil)
+        failAllRequests()
         pollingTask?.cancel(); pollingTask = nil
         permit?.revoke(); captureTask?.cancel()
         state = .stopped
@@ -107,6 +117,7 @@ final class PasteboardMonitor {
     func foregroundApplicationChanged(to bundleIdentifier: String?) {
         observeCurrentCopy()
         observedSource = bundleIdentifier
+        invalidateRequests(for: bundleIdentifier)
     }
 
     func observeCurrentCopy() {
@@ -120,22 +131,46 @@ final class PasteboardMonitor {
 
     /// Only a new ownership change from this window, immediately following the posted Copy, can qualify. Its
     /// payload goes through the same reader, privacy filtering and store transaction as an ordinary copy.
-    func requestQueueCopy(source: String, isCurrent: @escaping () -> Bool, send: () -> Bool,
+    func requestQueueCopy(source: String, isCurrent: @escaping () -> Bool, send: @escaping () -> Bool,
                           completion: @escaping (CaptureResult?) -> Void) -> Bool {
-        guard !stopping, requestedCopy == nil, sourceApp() == source, sourceIsAllowed(source), isCurrent() else {
+        guard !stopping, sourceApp() == source, sourceIsAllowed(source), isCurrent() else {
             return false
         }
         if case .failed = state { return false }
-        let request = RequestedCopy(source: source, expectedCount: reader.changeCount &+ 1,
-                                    deadline: .now.advanced(by: .milliseconds(650)),
-                                    isCurrent: isCurrent, completion: completion)
-        requestedCopy = request
-        guard send() else { requestedCopy = nil; return false }
+        let request = QueueCopyRequest(
+            source: source, deadline: .now.advanced(by: .milliseconds(650)),
+            isCurrent: isCurrent, send: send, completion: completion)
+        guard requestedCopy == nil else {
+            queuedCopyRequests.append(request)
+            return true
+        }
+        return start(request, reportsFailure: false)
+    }
+
+    private func start(_ request: QueueCopyRequest, reportsFailure: Bool) -> Bool {
+        guard !stopping, .now < request.deadline, sourceApp() == request.source,
+              sourceIsAllowed(request.source), request.isCurrent()
+        else {
+            if reportsFailure { request.completion(nil) }
+            return false
+        }
+        if case .failed = state {
+            if reportsFailure { request.completion(nil) }
+            return false
+        }
+        let active = RequestedCopy(request: request, baselineCount: reader.changeCount)
+        requestedCopy = active
+        guard request.send() else {
+            requestedCopy = nil
+            if reportsFailure { request.completion(nil) }
+            return false
+        }
         samplingRequest = Task { [weak self] in
             while !Task.isCancelled {
-                guard let self, let current = self.requestedCopy, current.id == request.id, !current.observed else { return }
-                if .now >= current.deadline || !current.isCurrent() {
-                    self.finishRequest(current.id, result: nil)
+                guard let self, let current = self.requestedCopy,
+                      current.request.id == request.id, !current.observed else { return }
+                if .now >= current.request.deadline || !current.request.isCurrent() {
+                    self.finishRequest(current.request.id, result: nil)
                     return
                 }
                 self.sampleAndStart()
@@ -147,12 +182,51 @@ final class PasteboardMonitor {
 
     @discardableResult
     private func finishRequest(_ id: UUID?, result: CaptureResult?) -> Bool {
-        guard let id, let request = requestedCopy, request.id == id else { return false }
+        guard let id, let active = requestedCopy, active.request.id == id else { return false }
         requestedCopy = nil
         samplingRequest?.cancel()
         samplingRequest = nil
-        request.completion(result != nil && request.isCurrent() ? result : nil)
+        active.request.completion(result != nil && !active.invalidated && active.request.isCurrent() ? result : nil)
+        startNextRequest()
         return true
+    }
+
+    private func startNextRequest() {
+        guard !stopping, requestedCopy == nil else { return }
+        while !queuedCopyRequests.isEmpty {
+            let next = queuedCopyRequests.removeFirst()
+            if start(next, reportsFailure: true) { return }
+        }
+    }
+
+    private func failAllRequests() {
+        let active = requestedCopy
+        requestedCopy = nil
+        samplingRequest?.cancel()
+        samplingRequest = nil
+        let queued = queuedCopyRequests
+        queuedCopyRequests.removeAll()
+        active?.request.completion(nil)
+        queued.forEach { $0.completion(nil) }
+    }
+
+    private func invalidateRequests(for source: String?) {
+        var kept: [QueueCopyRequest] = []
+        var invalid: [QueueCopyRequest] = []
+        for request in queuedCopyRequests {
+            if .now < request.deadline, source == request.source, request.isCurrent() {
+                kept.append(request)
+            } else {
+                invalid.append(request)
+            }
+        }
+        queuedCopyRequests = kept
+        if let active = requestedCopy,
+           source != active.request.source || !active.request.isCurrent() {
+            requestedCopy?.invalidated = true
+            if !active.observed { finishRequest(active.request.id, result: nil) }
+        }
+        invalid.forEach { $0.completion(nil) }
     }
 
     private func observe(count: Int, source: String?) {
@@ -160,12 +234,12 @@ final class PasteboardMonitor {
         observedCount = count
         var requestID: UUID?
         if let request = requestedCopy {
-            if source == request.source, count == request.expectedCount, .now < request.deadline,
-               !request.observed, request.isCurrent() {
+            if source == request.request.source, count != request.baselineCount, .now < request.request.deadline,
+               request.request.isCurrent() {
                 requestedCopy?.observed = true
-                requestID = request.id
-            } else if count != request.expectedCount &- 1 || request.observed {
-                finishRequest(request.id, result: nil)
+                requestID = request.request.id
+            } else if count != request.baselineCount {
+                finishRequest(request.request.id, result: nil)
             }
         }
         pending = CopyObservation(count: count, source: source, collectionGeneration: readCollectionGeneration(),
@@ -180,6 +254,7 @@ final class PasteboardMonitor {
         retryAfter = nil
         let source = sourceApp()
         if source != observedSource { foregroundApplicationChanged(to: source) }
+        invalidateRequests(for: source)
         observe(count: reader.changeCount, source: observedSource)
         guard captureTask == nil, let observation = pending,
               observation.count != processedCount else { return }
@@ -234,11 +309,35 @@ final class PasteboardMonitor {
                 await onCapturedObservation?(result, observation.collectionGeneration)
             }
         } catch {
-            if (error as? StoreError) != .maintenanceInProgress { finishRequest(observation.requestID, result: nil) }
+            let readChanged: Bool = switch error as? SnapshotReaderError {
+            case .changedDuringRead: true
+            default: false
+            }
+            let storeError = error as? StoreError
+            let replaced = error is CancellationError || error as? CaptureError == .staleSnapshot || readChanged
+            let terminalFailure = storeError == .operationDenied || (
+                !replaced && storeError != .maintenanceInProgress
+                    && !DiskPressurePolicy.isOutOfSpace(error) && Self.reasonNotKept(error) == nil
+                    && !Self.isSkippedQuietly(error)
+            )
+            let keepsExplicitRequest = if let id = observation.requestID,
+                let request = requestedCopy, request.request.id == id {
+                replaced && .now < request.request.deadline && request.request.isCurrent()
+                    && sourceApp() == request.request.source
+            } else {
+                false
+            }
+            if terminalFailure {
+                failAllRequests()
+            } else if keepsExplicitRequest {
+                requestedCopy?.observed = false
+            } else if (error as? StoreError) != .maintenanceInProgress {
+                finishRequest(observation.requestID, result: nil)
+            }
             // A stop and a replacement own the final state, including when a provider reports a late error after its
             // permission was revoked.
             guard admission.isValid, !Task.isCancelled, !stopping else { return }
-            if error is CancellationError || error as? CaptureError == .staleSnapshot {
+            if replaced {
                 // A newer copy replaced this one, and is read in its place.
             } else if error as? StoreError == .maintenanceInProgress {
                 // Retry only this observed copy. A newer clipboard count, or a
