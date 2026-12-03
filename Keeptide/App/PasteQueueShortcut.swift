@@ -47,6 +47,7 @@ struct QueueShortcutRegistration {
 
 enum QueueShortcutStop: Equatable {
     case servicesUnavailable
+    case queueWindowHidden
     case queueEmpty
     case keeptideActive
     case queueUnavailable
@@ -62,6 +63,7 @@ enum QueueShortcutDecision: Equatable {
 struct QueueShortcutEligibility {
     static func decide(
         servicesAvailable: Bool,
+        windowVisible: Bool,
         hasEntries: Bool,
         phase: PasteQueuePhase,
         applicationIsEditing: () -> Bool,
@@ -70,6 +72,7 @@ struct QueueShortcutEligibility {
     ) -> QueueShortcutDecision {
         guard servicesAvailable else { return .stop(.servicesUnavailable) }
         guard hasEntries else { return .stop(.queueEmpty) }
+        guard windowVisible else { return .stop(.queueWindowHidden) }
         guard !applicationIsEditing() else { return .stop(.keeptideActive) }
         switch phase {
         case .active, .using:
@@ -204,6 +207,9 @@ final class PasteQueueShortcut: NSObject {
         let input = DistributedNotificationCenter.default()
         notificationCenters = [desktop, local, input]
         desktop.addObserver(self, selector: #selector(refresh), name: NSWorkspace.didActivateApplicationNotification, object: nil)
+        desktop.addObserver(self, selector: #selector(refresh), name: NSWorkspace.didHideApplicationNotification, object: nil)
+        desktop.addObserver(self, selector: #selector(refresh), name: NSWorkspace.didUnhideApplicationNotification, object: nil)
+        desktop.addObserver(self, selector: #selector(refresh), name: NSWorkspace.activeSpaceDidChangeNotification, object: nil)
         for name in [NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification,
                      NSApplication.didBecomeActiveNotification, NSApplication.didResignActiveNotification] {
             local.addObserver(self, selector: #selector(refresh), name: name, object: nil)
@@ -235,6 +241,7 @@ final class PasteQueueShortcut: NSObject {
         let paste = session?.pasteService
         let decision = QueueShortcutEligibility.decide(
             servicesAvailable: handler != nil && queue != nil && paste != nil,
+            windowVisible: queue?.isWindowVisible() == true,
             hasEntries: queue?.entries.isEmpty == false,
             phase: queue?.phase ?? .inactive,
             applicationIsEditing: { NSApp.keyWindow != nil || NSApp.isActive },
@@ -256,6 +263,8 @@ final class PasteQueueShortcut: NSObject {
         switch decision {
         case .stop(.servicesUnavailable):
             return .servicesUnavailable
+        case .stop(.queueWindowHidden):
+            return .queueUnavailable
         case .stop(.queueEmpty):
             return .queueEmpty
         case .stop(.keeptideActive):

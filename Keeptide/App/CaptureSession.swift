@@ -136,11 +136,14 @@ final class CaptureSession {
     /// Builds the two real, store-backed queue entries used by the opt-in physical Command-V acceptance run. The
     /// capture-test library is already isolated, and these memos therefore never appear in ordinary user state.
     func preparePhysicalQueueQA() async -> Bool {
-        guard isReady, let library = libraryService, let queue = pasteQueue, queue.entries.isEmpty else { return false }
+        guard isReady, let library = libraryService, let queue = pasteQueue, queue.isWindowVisible(),
+              queue.entries.isEmpty else { return false }
+        let generation = queue.requestGeneration
         do {
             for value in ["A", "C"] {
                 let ref = try await library.create(MemoDraft(title: "Physical Queue \(value)", body: value))
                 let snapshot = try await library.editingSnapshot(ref)
+                guard queue.acceptsRequest(generation: generation) else { return false }
                 queue.enqueue(PasteQueueEntry(
                     storeIdentity: queue.storeIdentity, ref: ref, expectedKind: .text,
                     expectedMemoKind: snapshot.kind, memoFingerprint: snapshot.memoFingerprint,
@@ -149,7 +152,7 @@ final class CaptureSession {
             }
             return queue.entries.map(\.displayTitle) == ["A", "C"]
         } catch {
-            queue.clear()
+            if queue.acceptsRequest(generation: generation) { queue.clear() }
             return false
         }
     }
@@ -256,6 +259,8 @@ final class CaptureSession {
                                     })
                 : nil
             monitor?.onCapture = { [weak self] in await self?.captured($0) }
+            // Associate changes made before opening the queue with history, even between polling ticks.
+            pasteQueue.willStartCollecting = { [weak monitor] in monitor?.observeCurrentCopy() }
             monitor?.onCapturedObservation = { [weak self] result, generation in
                 await self?.enqueueCaptured(result, observationGeneration: generation)
             }
@@ -475,7 +480,7 @@ final class CaptureSession {
     }
 
     private func enqueueCaptured(_ result: CaptureResult, source: PasteQueueEntrySource) -> Bool {
-        guard let pasteQueue, let item = recent.first(where: { $0.history == result.ref }) else { return false }
+        guard let pasteQueue, pasteQueue.isWindowVisible(), let item = recent.first(where: { $0.history == result.ref }) else { return false }
         pasteQueue.enqueue(PasteQueueEntry(storeIdentity: pasteQueue.storeIdentity, ref: result.ref,
                                            expectedKind: item.kind, displayTitle: item.memoTitle ?? item.title,
                                            displaySubtitle: item.memoTitle == nil ? nil : item.title, source: source))
@@ -487,7 +492,8 @@ final class CaptureSession {
     func copySelectionToQueue(from pressedTarget: PasteTarget?, while isCurrentSource: @escaping () -> Bool = { true },
                               completion: @escaping (String) -> Void) {
         let unavailable = WorkflowText.value("No new selection was added to the queue.", "未将新选区加入队列。")
-        guard isCurrentSource(), isReady, let monitor, let queue = pasteQueue, let target = pressedTarget, queueCopyTarget == target,
+        guard isCurrentSource(), isReady, let monitor, let queue = pasteQueue, queue.isWindowVisible(),
+              let target = pressedTarget, queueCopyTarget == target,
               let source = target.bundleIdentifier, queueCopyAllowedTarget == nil || queueCopyAllowedTarget == source,
               !directPaste.isSecureInputEnabled() else {
             completion(unavailable)

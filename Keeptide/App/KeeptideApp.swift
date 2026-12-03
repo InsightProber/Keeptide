@@ -119,8 +119,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         seedSyntheticSnippets: launchConfiguration.shouldSeedSyntheticSnippets,
                         fakeTextRecognition: launchConfiguration.usesFakeTextRecognition
                     )
+                    if launchConfiguration.shouldSeedSyntheticClips,
+                       processInfo.arguments.contains("--seed-paste-queue") {
+                        environment.showPasteQueue()
+                        _ = await environment.captureSession.preparePhysicalQueueQA()
+                    }
                     if launchConfiguration.shouldStartPhysicalQueueQA,
                        let sessionID = launchConfiguration.captureTestSessionID {
+                        environment.showPasteQueue()
                         let prepared = await environment.captureSession.preparePhysicalQueueQA()
                         self.physicalQueueQAPrepared = prepared
                         Self.publishPhysicalQueueQAStatus(

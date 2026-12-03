@@ -50,8 +50,8 @@ its values when you use that row.
 Press ⇧⌘C to open the floating queue and add the current selection. The source
 app keeps keyboard focus. This shortcut uses the same send-keys permission as
 direct paste and can be changed in Settings. In Quick Access the shortcut opens
-the queue and adds the selected card. Its hover button and action menu also
-offer **Add to Paste Queue**.
+the queue and adds the selected card. Choosing **Add to Paste Queue** from
+the card’s hover button or action menu also opens the queue.
 
 While the floating queue is open, each new ⌘C in the source app adds an item.
 Drag the window by its header to keep it next to your work. It stays open
@@ -61,7 +61,8 @@ Choose first-added-first or last-added-first to set the order. The highlighted
 row is next. Click any row to paste it immediately. Each paste removes that
 row, and the window closes when the last row leaves the queue. When Keeptide
 can only copy, the row stays available for a manual paste. Closing the window
-ends collection and clears the remaining entries.
+ends collection, clears the remaining entries and cancels pending queue actions.
+With the queue window closed, ordinary ⌘V pastes the current system clipboard.
 
 Space opens a preview over the stationary quick-access band, with a brief zoom
 that respects Reduce Motion. Its close button, a click on the exposed band, or

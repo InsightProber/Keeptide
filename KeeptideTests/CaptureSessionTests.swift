@@ -6,6 +6,40 @@ import XCTest
 
 @MainActor
 final class CaptureSessionTests: XCTestCase {
+    func testAddingACardWithItsHoverButtonOpensTheQueueBeforeEnqueuing() async throws {
+        let configuration = try makeIsolatedSession()
+        let session = CaptureSession()
+        await session.initialize(testSessionID: configuration.id, seedSyntheticClips: true)
+        addTeardownBlock { await session.shutdown() }
+        let environment = AppEnvironment(captureSession: session)
+        let panel = environment.panelController
+        let queue = try XCTUnwrap(session.pasteQueue)
+        panel.show()
+        defer { panel.close() }
+        try await SearchTestSupport.waitUntil { panel.state.copyTarget != nil }
+
+        func addButton(in view: NSView) -> NSButton? {
+            if let button = view as? NSButton, button.accessibilityIdentifier() == "QuickAccessCardAddToQueue" {
+                return button
+            }
+            for child in view.subviews {
+                if let button = addButton(in: child) { return button }
+            }
+            return nil
+        }
+        let content = try XCTUnwrap(panel.window?.contentView)
+        try await SearchTestSupport.waitUntil { addButton(in: content) != nil }
+        let button = try XCTUnwrap(addButton(in: content))
+        XCTAssertFalse(queue.isWindowVisible())
+        button.performClick(nil)
+        XCTAssertTrue(queue.isWindowVisible())
+        try await SearchTestSupport.waitUntil { queue.entries.count == 1 }
+        XCTAssertEqual(queue.nextEntry?.ref, panel.state.copyTarget?.ref)
+        let window = try XCTUnwrap(NSApp.windows.first { $0.identifier?.rawValue == "KeeptidePasteQueuePanel" && $0.isVisible })
+        window.close()
+        XCTAssertTrue(queue.entries.isEmpty)
+    }
+
     func testQueueCopyFromQuickAccessUsesTheCardAndNeverCopiesFromTheAppBehindIt() async throws {
         let configuration = try makeIsolatedSession()
         var externalCopies = 0
@@ -81,12 +115,21 @@ final class CaptureSessionTests: XCTestCase {
         environment.showPasteQueue()
         XCTAssertFalse(queue.isCollecting, "Raising a visible, paused queue must preserve the user's choice")
         window.close()
+        let board = NSPasteboard(name: .init(configuration.pasteboardName))
+        board.clearContents()
+        board.setString("copied before reopening", forType: .string)
+        // Reopen in the same event turn, before the next clipboard poll.
         environment.showPasteQueue()
         XCTAssertTrue(window.isVisible)
         XCTAssertTrue(queue.isCollecting, "Opening a new queue window resumes ordinary copy collection")
+        try await SearchTestSupport.waitUntil { session.recent.first?.title == "copied before reopening" }
+        board.clearContents()
+        board.setString("copied while visible", forType: .string)
+        try await SearchTestSupport.waitUntil { queue.nextEntry?.displayTitle == "copied while visible" }
+        XCTAssertEqual(queue.entries.map(\.displayTitle), ["copied while visible"])
     }
 
-    func testCopySelectionShortcutEnqueuesThroughTheRealCapturePipelineWithThePanelClosed() async throws {
+    func testCopySelectionShortcutEnqueuesWhileVisibleButNotAfterPanelCloses() async throws {
         let configuration = try makeIsolatedSession()
         let board = NSPasteboard(name: .init(configuration.pasteboardName))
         board.clearContents()
@@ -102,8 +145,14 @@ final class CaptureSessionTests: XCTestCase {
         }
         let session = CaptureSession(directPaste: system, sourceApplication: { PasteTarget.testHost.bundleIdentifier })
         await session.initialize(testSessionID: configuration.id)
+        let environment = AppEnvironment(captureSession: session)
+        environment.showPasteQueue()
         let queue = try XCTUnwrap(session.pasteQueue)
-        XCTAssertFalse(queue.isCollecting)
+        let queueWindow = try XCTUnwrap(NSApp.windows.first {
+            $0.identifier?.rawValue == "KeeptidePasteQueuePanel" && $0.isVisible
+        })
+        defer { queueWindow.close() }
+        XCTAssertTrue(queue.isCollecting)
         let added = expectation(description: "selection added")
         session.copySelectionToQueue(from: session.queueCopyTarget) { _ in added.fulfill() }
         await fulfillment(of: [added], timeout: 5)
@@ -111,6 +160,14 @@ final class CaptureSessionTests: XCTestCase {
         XCTAssertEqual(queue.entries.map(\.displayTitle), ["fresh selection"])
         XCTAssertEqual(queue.entries.map(\.source), [.manual])
         XCTAssertEqual(session.recent.first?.history, queue.entries.first?.ref)
+        queueWindow.performClose(nil)
+        XCTAssertTrue(queue.entries.isEmpty)
+        sent.removeAll()
+        let closedCompletion = expectation(description: "closed queue does not copy selection")
+        session.copySelectionToQueue(from: session.queueCopyTarget) { _ in closedCompletion.fulfill() }
+        await fulfillment(of: [closedCompletion], timeout: 5)
+        XCTAssertTrue(sent.isEmpty, "A closed queue must not post the system copy-selection keystroke.")
+        XCTAssertTrue(queue.entries.isEmpty)
         await session.shutdown()
     }
 
@@ -211,6 +268,16 @@ final class CaptureSessionTests: XCTestCase {
         XCTAssertFalse(queueWindow.isVisible, "Releasing a shortcut started in a closed queue must not reopen it.")
         XCTAssertTrue(queue.entries.isEmpty)
 
+        // A normal copy after the queue window closes belongs to recent history only. It must not
+        // repopulate the closed queue or leave the stale item available to ordinary Command-V.
+        board.clearContents()
+        board.setString("ordinary copy after queue close", forType: .string)
+        try await SearchTestSupport.waitUntil {
+            session.recent.first?.title == "ordinary copy after queue close"
+        }
+        XCTAssertTrue(queue.entries.isEmpty)
+        XCTAssertFalse(queue.isCollecting)
+
         canCopySelection = false
         shortcut.onCopyKeyDown?()
         shortcut.onInvoke?()
@@ -279,6 +346,12 @@ final class CaptureSessionTests: XCTestCase {
         let configuration = try makeIsolatedSession()
         let session = CaptureSession()
         await session.initialize(testSessionID: configuration.id)
+        let environment = AppEnvironment(captureSession: session)
+        environment.showPasteQueue()
+        let queueWindow = try XCTUnwrap(NSApp.windows.first {
+            $0.identifier?.rawValue == "KeeptidePasteQueuePanel" && $0.isVisible
+        })
+        defer { queueWindow.close() }
 
         let prepared = await session.preparePhysicalQueueQA()
         XCTAssertTrue(prepared)
@@ -301,6 +374,12 @@ final class CaptureSessionTests: XCTestCase {
         let configuration = try makeIsolatedSession()
         let session = CaptureSession()
         await session.initialize(testSessionID: configuration.id)
+        let environment = AppEnvironment(captureSession: session)
+        environment.showPasteQueue()
+        let queueWindow = try XCTUnwrap(NSApp.windows.first {
+            $0.identifier?.rawValue == "KeeptidePasteQueuePanel" && $0.isVisible
+        })
+        defer { queueWindow.close() }
         let library = try XCTUnwrap(session.libraryService)
         let queue = try XCTUnwrap(session.pasteQueue)
         let coordinator = try XCTUnwrap(session.pasteQueueCoordinator)
@@ -340,6 +419,9 @@ final class CaptureSessionTests: XCTestCase {
         let session = CaptureSession()
         await session.initialize(testSessionID: configuration.id)
         let library = try XCTUnwrap(session.libraryService)
+        let environment = AppEnvironment(captureSession: session)
+        environment.showPasteQueue()
+        defer { withExtendedLifetime(environment) {} }
         let oldQueue = try XCTUnwrap(session.pasteQueue)
         let oldCoordinator = try XCTUnwrap(session.pasteQueueCoordinator)
         let oldTemplate = try XCTUnwrap(session.templateUseCoordinator)

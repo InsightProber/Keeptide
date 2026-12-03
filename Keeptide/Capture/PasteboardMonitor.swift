@@ -105,8 +105,12 @@ final class PasteboardMonitor {
     // Sample at the workspace notification boundary, before replacing the old
     // foreground identity. Attribution remains observational, never authenticated.
     func foregroundApplicationChanged(to bundleIdentifier: String?) {
-        observe(count: reader.changeCount, source: observedSource)
+        observeCurrentCopy()
         observedSource = bundleIdentifier
+    }
+
+    func observeCurrentCopy() {
+        observe(count: reader.changeCount, source: observedSource)
     }
 
     func poll() async {

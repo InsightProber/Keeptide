@@ -121,7 +121,7 @@ final class DirectPasteHostUITests: XCTestCase {
         XCTAssertTrue(queued.waitForExistence(timeout: 5), queue.debugDescription)
         XCTAssertTrue(queued.label.hasPrefix("Synthetic alpha note"), queue.debugDescription)
 
-        clickNonactivatingQueueRow(queued, through: host)
+        clickNonactivatingQueueControl(queued, through: host)
 
         let count = host.staticTexts["ReceivedPasteCount"]
         let received = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", "1"), object: count)
@@ -147,14 +147,52 @@ final class DirectPasteHostUITests: XCTestCase {
         XCTAssertEqual(text(of: host.staticTexts["ReceivedPasteSequence"]), "1\t⌘\tSynthetic alpha note")
     }
 
+    func testClosingQueueRestoresOrdinaryPasteOfAHostCopy() throws {
+        continueAfterFailure = false
+        let sessionID = UUID()
+        let app = XCUIApplication()
+        app.launchArguments = ["--ui-testing", "--queue-shortcut-trial", "--disable-global-hotkey",
+                               "--capture-test-session", sessionID.uuidString, "--seed-synthetic-clips", "--seed-paste-queue"]
+        self.sessionID = sessionID
+        application = app
+        app.launch()
+
+        let queue = app.descendants(matching: .any)["KeeptidePasteQueuePanel"].firstMatch
+        let first = queue.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "A,")).firstMatch
+        XCTAssertTrue(first.waitForExistence(timeout: 10), queue.debugDescription)
+
+        let hostURL = Bundle.main.bundleURL.deletingLastPathComponent().appendingPathComponent("KeeptideSystemTestHost.app")
+        let host = XCUIApplication(url: hostURL)
+        host.launchArguments = ["--capture-test-session", sessionID.uuidString]
+        self.host = host
+        host.launch()
+        let receiver = host.textViews["DirectPasteReceiver"]
+        XCTAssertTrue(receiver.waitForExistence(timeout: 5), host.debugDescription)
+
+        let close = queue.buttons["PasteQueueClose"]
+        XCTAssertTrue(close.waitForExistence(timeout: 5), queue.debugDescription)
+        receiver.click()
+        clickNonactivatingQueueControl(close, through: host)
+        XCTAssertTrue(queue.waitForNonExistence(timeout: 5), app.debugDescription)
+
+        host.buttons["Write Text"].click()
+        receiver.click()
+        host.typeKey(XCUIKeyboardKey("v"), modifierFlags: .command)
+        let receivedText = host.staticTexts["ReceivedPasteText"]
+        let received = XCTNSPredicateExpectation(
+            predicate: NSPredicate(format: "value == %@", "Synthetic Keeptide text"), object: receivedText)
+        XCTAssertEqual(XCTWaiter().wait(for: [received], timeout: 5), .completed, host.debugDescription)
+        XCTAssertEqual(text(of: host.staticTexts["ReceivedPasteCount"]), "1", host.debugDescription)
+    }
+
     // MARK: - Helpers
 
     /// XCUITest activates an element's owning application before `XCUIElement.click()`. A real pointer click on the
-    /// nonactivating queue panel does not, and `QueueRowButton.mouseDown` must observe the host before dispatching.
-    /// Root the synthesized pointer in the already-frontmost host window, then offset to the queue row's live AX
+    /// nonactivating queue panel does not, so the host should remain frontmost for both row and close clicks.
+    /// Root the synthesized pointer in the already-frontmost host window, then offset to the control's live AX
     /// screen frame so XCTest does not activate Keeptide as an automation prerequisite.
-    private func clickNonactivatingQueueRow(
-        _ row: XCUIElement,
+    private func clickNonactivatingQueueControl(
+        _ control: XCUIElement,
         through host: XCUIApplication,
         file: StaticString = #filePath,
         line: UInt = #line
@@ -162,11 +200,11 @@ final class DirectPasteHostUITests: XCTestCase {
         XCTAssertEqual(NSWorkspace.shared.frontmostApplication?.bundleIdentifier, Self.hostBundleIdentifier,
                        file: file, line: line)
 
-        XCTAssertTrue(row.exists, file: file, line: line)
-        let rowFrame = row.frame
-        XCTAssertTrue(rowFrame.width.isFinite && rowFrame.height.isFinite, file: file, line: line)
-        XCTAssertGreaterThan(rowFrame.width, 1, file: file, line: line)
-        XCTAssertGreaterThan(rowFrame.height, 1, file: file, line: line)
+        XCTAssertTrue(control.exists, file: file, line: line)
+        let controlFrame = control.frame
+        XCTAssertTrue(controlFrame.width.isFinite && controlFrame.height.isFinite, file: file, line: line)
+        XCTAssertGreaterThan(controlFrame.width, 1, file: file, line: line)
+        XCTAssertGreaterThan(controlFrame.height, 1, file: file, line: line)
 
         let hostWindow = host.windows.firstMatch
         XCTAssertTrue(hostWindow.exists, host.debugDescription, file: file, line: line)
@@ -175,10 +213,10 @@ final class DirectPasteHostUITests: XCTestCase {
         XCTAssertGreaterThan(hostFrame.width, 1, file: file, line: line)
         XCTAssertGreaterThan(hostFrame.height, 1, file: file, line: line)
 
-        let rowCenter = CGPoint(x: rowFrame.midX, y: rowFrame.midY)
+        let controlCenter = CGPoint(x: controlFrame.midX, y: controlFrame.midY)
         let offsetFromHostOrigin = CGVector(
-            dx: rowCenter.x - hostFrame.minX,
-            dy: rowCenter.y - hostFrame.minY
+            dx: controlCenter.x - hostFrame.minX,
+            dy: controlCenter.y - hostFrame.minY
         )
         hostWindow.coordinate(withNormalizedOffset: .zero).withOffset(offsetFromHostOrigin).click()
 

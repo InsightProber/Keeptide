@@ -127,6 +127,29 @@ final class QueueShortcutTests: XCTestCase {
         }
     }
 
+    func testHiddenQueueWindowStopsEvenWhenEntriesRemain() {
+        XCTAssertEqual(
+            makeDecision(windowVisible: false),
+            .stop(.queueWindowHidden)
+        )
+    }
+
+    func testHidingQueueWindowInvalidatesHeldGestureAndDelayedRelease() throws {
+        let platform = QueueShortcutPlatformFake()
+        let binding = QueueShortcutBinding(registration: platform.registration)
+        XCTAssertTrue(binding.apply(makeDecision()))
+        let id = try XCTUnwrap(binding.registrationID)
+        binding.keys.press(entryID: UUID(), target: .textEdit)
+
+        // This models the visibility callback racing with Carbon's delayed key-up.
+        XCTAssertNil(binding.target(forEvent: id) {
+            binding.apply(.stop(.queueWindowHidden))
+        })
+        XCTAssertNil(binding.keys.release())
+        XCTAssertFalse(binding.isRegistered)
+        XCTAssertEqual(platform.events, ["register:9", "unregister:1"])
+    }
+
     func testForegroundEditingPermissionAndSecureInputStatesReleaseTheProductBinding() {
         let permission = makeDecision(fallback: .notPermitted)
         let secureInput = makeDecision(fallback: .secureInput)
@@ -159,6 +182,7 @@ final class QueueShortcutTests: XCTestCase {
             var keyReads = 0
             let decision = QueueShortcutEligibility.decide(
                 servicesAvailable: services,
+                windowVisible: true,
                 hasEntries: entries,
                 phase: phase,
                 applicationIsEditing: { applicationReads += 1; return editing },
@@ -193,10 +217,12 @@ final class QueueShortcutTests: XCTestCase {
         applicationIsEditing: Bool = false,
         phase: PasteQueuePhase = .active,
         fallback: DirectPasteFallback? = nil,
-        semanticV: UInt32? = 9
+        semanticV: UInt32? = 9,
+        windowVisible: Bool = true
     ) -> QueueShortcutDecision {
         QueueShortcutEligibility.decide(
             servicesAvailable: servicesAvailable,
+            windowVisible: windowVisible,
             hasEntries: hasEntries,
             phase: phase,
             applicationIsEditing: { applicationIsEditing },

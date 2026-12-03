@@ -81,6 +81,8 @@ final class PasteQueueSession {
     private(set) var entries: [PasteQueueEntry] = [] { didSet { shortcutStateChanged?() } }
     private(set) var phase: PasteQueuePhase = .inactive { didSet { shortcutStateChanged?() } }
     @ObservationIgnored var shortcutStateChanged: (() -> Void)?
+    @ObservationIgnored var isWindowVisible: @MainActor () -> Bool
+    @ObservationIgnored var willStartCollecting: (() -> Void)?
     private(set) var generation: UInt64 = 0
     /// Changes only when this queue session ends. Async add requests can survive unrelated entry changes while
     /// still being rejected after the queue is cleared, completed, or explicitly closed.
@@ -93,8 +95,9 @@ final class PasteQueueSession {
     @ObservationIgnored private var undoClear: [PasteQueueEntry]?
     @ObservationIgnored var onStop: (() -> Void)?
 
-    init(storeIdentity: StoreIdentity) {
+    init(storeIdentity: StoreIdentity, isWindowVisible: @escaping @MainActor () -> Bool = { false }) {
         self.storeIdentity = storeIdentity
+        self.isWindowVisible = isWindowVisible
     }
 
     var visibleEntries: [PasteQueueEntry] {
@@ -104,13 +107,15 @@ final class PasteQueueSession {
     var nextEntry: PasteQueueEntry? { visibleEntries.first }
     var isActive: Bool { phase != .inactive }
     var canTakeNext: Bool {
-        guard nextEntry != nil, case .active = phase else { return false }
+        guard isWindowVisible(), nextEntry != nil, case .active = phase else { return false }
         return true
     }
-    var captureObservationGeneration: UInt64? { isCollecting ? collectionGeneration : nil }
+    var captureObservationGeneration: UInt64? { isCollecting && isWindowVisible() ? collectionGeneration : nil }
 
     @discardableResult
     func startCollecting() -> UInt64 {
+        guard isWindowVisible() else { return collectionGeneration }
+        willStartCollecting?()
         isCollecting = true
         collectionGeneration &+= 1
         if phase == .inactive { phase = .active }
@@ -124,15 +129,15 @@ final class PasteQueueSession {
     }
 
     func acceptsCapture(observationGeneration: UInt64) -> Bool {
-        isCollecting && observationGeneration == collectionGeneration
+        captureObservationGeneration == observationGeneration
     }
 
     func acceptsRequest(generation: UInt64) -> Bool {
-        generation == requestGeneration
+        isWindowVisible() && generation == requestGeneration
     }
 
     func enqueue(_ entry: PasteQueueEntry) {
-        guard entry.storeIdentity == storeIdentity else { return }
+        guard isWindowVisible(), entry.storeIdentity == storeIdentity else { return }
         entries.append(entry)
         undoRemoval = nil
         undoClear = nil
@@ -181,7 +186,7 @@ final class PasteQueueSession {
 
     @discardableResult
     func beginUse(entryID: UUID, action: PasteQueueAction, target: PasteTarget?) -> PasteQueueUse? {
-        guard case .active = phase,
+        guard isWindowVisible(), case .active = phase,
               let entry = entries.first(where: { $0.id == entryID }) else { return nil }
         let use = PasteQueueUse(id: UUID(), entryID: entry.id, storeIdentity: storeIdentity, ref: entry.ref,
                                 action: action, target: target, queueGeneration: generation)
@@ -236,6 +241,7 @@ final class PasteQueueSession {
     }
 
     func undoLastRemoval() {
+        guard isWindowVisible() else { return }
         if let cleared = undoClear, entries.isEmpty, activeUse == nil {
             entries = cleared
             undoClear = nil
@@ -352,6 +358,10 @@ final class PasteQueueCoordinator {
               let use = queue.beginUse(entryID: entryID, action: action, target: target) else { return }
         let isValid = await validate(entry)
         guard queue.accepts(useID: use.id) else { return }
+        guard queue.isWindowVisible() else {
+            queue.cancel(useID: use.id)
+            return
+        }
         guard isValid else {
             queue.finish(useID: use.id, outcome: .refused(.stale))
             onOutcome?(use.id, .refused(.stale))
@@ -366,7 +376,7 @@ final class PasteQueueCoordinator {
             useTemplate(entry, use, dismiss)
             return
         }
-        let session = paste.beginSession(target: target)
+        let session = paste.beginSession(target: target, queueWindowIsVisible: queue.isWindowVisible)
         activeSession = session
         activeUseID = use.id
         let generation = session.advanceQueryGeneration()
@@ -391,8 +401,9 @@ final class PasteQueueCoordinator {
     }
 
     func beginTemplateSession(useID: UUID, target: PasteTarget?) -> PasteSession? {
-        guard queue.accepts(useID: useID) else { return nil }
-        let session = paste.beginSession(target: target?.isFinder == true ? nil : target)
+        guard queue.isWindowVisible(), queue.accepts(useID: useID) else { return nil }
+        let session = paste.beginSession(target: target?.isFinder == true ? nil : target,
+                                        queueWindowIsVisible: queue.isWindowVisible)
         activeSession = session
         activeUseID = useID
         return session

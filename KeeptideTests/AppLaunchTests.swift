@@ -1196,7 +1196,8 @@ final class AppLaunchTests: XCTestCase {
 
         // Starting a queue leaves the menu and its icon alone.
         let queue = try XCTUnwrap(environment.captureSession.pasteQueue)
-        queue.startCollecting()
+        environment.showPasteQueue()
+        XCTAssertTrue(queue.isCollecting)
         XCTAssertEqual(opened(), kept)
         XCTAssertEqual(bar.statusButton?.title, "")
         queue.stopAndClear()

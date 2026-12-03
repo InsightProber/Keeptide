@@ -161,7 +161,7 @@ final class QuickAccessSnapshotTests: XCTestCase {
         try await harness.consumer.synchronize()
         let repository = ContentRepository(controller: harness.controller)
         let paste = PasteService(pasteboard: board, read: { try await repository.read($0) }, recordUse: { _ in }, didWrite: { _ in })
-        let queue = PasteQueueSession(storeIdentity: try await harness.controller.identity())
+        let queue = PasteQueueSession(storeIdentity: try await harness.controller.identity(), isWindowVisible: { true })
         let services = QuickAccessServices(repository: repository, search: harness.service, paste: paste, pasteQueue: queue,
                                           preview: PreviewService(read: { try await repository.read($0) }), library: library,
                                           collections: collections, collectionChanges: collections)

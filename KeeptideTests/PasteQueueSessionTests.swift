@@ -9,6 +9,44 @@ final class PasteQueueSessionTests: XCTestCase {
         generation: UUID(uuidString: "00000000-0000-0000-0000-000000000002")!
     )
 
+    func testInvisibleQueueRejectsEnqueueAndDoesNotBecomeActive() {
+        let queue = PasteQueueSession(storeIdentity: identity)
+        let observation = queue.startCollecting()
+        queue.enqueue(entry(byte: 1))
+        XCTAssertNil(queue.captureObservationGeneration)
+        XCTAssertFalse(queue.acceptsRequest(generation: queue.requestGeneration))
+        XCTAssertFalse(queue.acceptsCapture(observationGeneration: observation))
+        XCTAssertTrue(queue.entries.isEmpty)
+        XCTAssertEqual(queue.phase, .inactive)
+        XCTAssertFalse(queue.canTakeNext)
+    }
+
+    func testOrderingTheWindowOutEndsTheQueueBeforeAnotherCopyCanArrive() throws {
+        let fixture = try PasteFixture(self)
+        let queue = PasteQueueSession(storeIdentity: identity)
+        let panel = PasteQueuePanelController(coordinator: PasteQueueCoordinator(
+            queue: queue, paste: fixture.service(system: .unavailable)))
+        panel.show()
+        defer { panel.close() }
+        let observation = queue.startCollecting()
+        let request = queue.requestGeneration
+        queue.enqueue(entry(byte: 1))
+        XCTAssertTrue(queue.canTakeNext)
+
+        try XCTUnwrap(panel.window).orderOut(nil)
+        XCTAssertTrue(queue.entries.isEmpty)
+        XCTAssertFalse(queue.isCollecting)
+        XCTAssertFalse(queue.acceptsCapture(observationGeneration: observation))
+        queue.enqueue(entry(byte: 2))
+        XCTAssertTrue(queue.entries.isEmpty)
+
+        panel.show()
+        XCTAssertFalse(queue.acceptsRequest(generation: request))
+        let fresh = entry(byte: 3)
+        queue.enqueue(fresh)
+        XCTAssertEqual(queue.visibleEntries, [fresh])
+    }
+
     func testFIFOAndLIFOKeepNextEntryAtTopAndDragWritesVisibleOrder() {
         let queue = makeQueue()
         let entries = (0..<3).map { entry(byte: UInt8($0)) }
@@ -232,7 +270,7 @@ final class PasteQueueSessionTests: XCTestCase {
             await gate.wait()
             return try await repository.read(ref)
         })
-        let queue = PasteQueueSession(storeIdentity: identity)
+        let queue = PasteQueueSession(storeIdentity: identity, isWindowVisible: { true })
         let coordinator = PasteQueueCoordinator(queue: queue, paste: paste)
         let queued = PasteQueueEntry(storeIdentity: identity, ref: ref, expectedKind: .text, source: .manual)
         queue.enqueue(queued)
@@ -260,7 +298,7 @@ final class PasteQueueSessionTests: XCTestCase {
         let fake = FakeDirectPasteSystem()
         let gate = PasteReadGate()
         let started = expectation(description: "queue validation started")
-        let queue = PasteQueueSession(storeIdentity: identity)
+        let queue = PasteQueueSession(storeIdentity: identity, isWindowVisible: { true })
         let coordinator = PasteQueueCoordinator(
             queue: queue,
             paste: fixture.service(system: fake.system),
@@ -285,8 +323,8 @@ final class PasteQueueSessionTests: XCTestCase {
         let replacement = PasteQueueEntry(
             storeIdentity: identity, ref: newRef, expectedKind: .text, displayTitle: "Replacement", source: .manual
         )
-        queue.enqueue(replacement)
         panel.show()
+        queue.enqueue(replacement)
         await gate.open()
         await pending.value
 
@@ -303,7 +341,7 @@ final class PasteQueueSessionTests: XCTestCase {
         let identity = try await fixture.controller.identity()
         let fake = FakeDirectPasteSystem()
         fake.front = .finder
-        let queue = PasteQueueSession(storeIdentity: identity)
+        let queue = PasteQueueSession(storeIdentity: identity, isWindowVisible: { true })
         let coordinator = PasteQueueCoordinator(queue: queue, paste: fixture.service(system: fake.system))
         let queued = PasteQueueEntry(storeIdentity: identity, ref: ref, expectedKind: .text, source: .manual)
         queue.enqueue(queued)
@@ -325,7 +363,7 @@ final class PasteQueueSessionTests: XCTestCase {
         let identity = try await fixture.controller.identity()
         let fake = FakeDirectPasteSystem()
         fake.front = .terminal
-        let queue = PasteQueueSession(storeIdentity: identity)
+        let queue = PasteQueueSession(storeIdentity: identity, isWindowVisible: { true })
         let coordinator = PasteQueueCoordinator(queue: queue, paste: fixture.service(system: fake.system))
         let queued = PasteQueueEntry(storeIdentity: identity, ref: ref, expectedKind: .text, source: .manual)
         queue.enqueue(queued)
@@ -350,7 +388,7 @@ final class PasteQueueSessionTests: XCTestCase {
             let identity = try await fixture.controller.identity()
             let fake = FakeDirectPasteSystem()
             fake.front = .terminal
-            let queue = PasteQueueSession(storeIdentity: identity)
+        let queue = PasteQueueSession(storeIdentity: identity, isWindowVisible: { true })
             let coordinator = PasteQueueCoordinator(
                 queue: queue, paste: fixture.service(system: fake.system), returnIsDown: { held }
             )
@@ -374,7 +412,7 @@ final class PasteQueueSessionTests: XCTestCase {
         let identity = try await fixture.controller.identity()
         let fake = FakeDirectPasteSystem()
         fake.front = .terminal
-        let queue = PasteQueueSession(storeIdentity: identity)
+        let queue = PasteQueueSession(storeIdentity: identity, isWindowVisible: { true })
         let coordinator = PasteQueueCoordinator(
             queue: queue, paste: fixture.service(system: fake.system), returnIsDown: { false }
         )
@@ -393,7 +431,7 @@ final class PasteQueueSessionTests: XCTestCase {
         let ref = try await fixture.insert([[("public.utf8-plain-text", Data("queued".utf8))]])
         let identity = try await fixture.controller.identity()
         let fake = FakeDirectPasteSystem()
-        let queue = PasteQueueSession(storeIdentity: identity)
+        let queue = PasteQueueSession(storeIdentity: identity, isWindowVisible: { true })
         let coordinator = PasteQueueCoordinator(queue: queue, paste: fixture.service(system: fake.system))
         let queued = PasteQueueEntry(storeIdentity: identity, ref: ref, expectedKind: .text, source: .manual)
         queue.enqueue(queued)
@@ -418,7 +456,7 @@ final class PasteQueueSessionTests: XCTestCase {
         let secondRef = try await fixture.insert([[("public.utf8-plain-text", Data("second".utf8))]])
         let identity = try await fixture.controller.identity()
         let fake = FakeDirectPasteSystem()
-        let queue = PasteQueueSession(storeIdentity: identity)
+        let queue = PasteQueueSession(storeIdentity: identity, isWindowVisible: { true })
         let first = PasteQueueEntry(
             storeIdentity: identity, ref: firstRef, expectedKind: .text, displayTitle: "First", source: .manual
         )
@@ -458,7 +496,7 @@ final class PasteQueueSessionTests: XCTestCase {
             await gate.wait()
             return try await repository.read(ref)
         })
-        let queue = PasteQueueSession(storeIdentity: identity)
+        let queue = PasteQueueSession(storeIdentity: identity, isWindowVisible: { true })
         let entry = PasteQueueEntry(
             storeIdentity: identity, ref: ref, expectedKind: .text, displayTitle: "Delayed", source: .manual
         )
@@ -480,7 +518,7 @@ final class PasteQueueSessionTests: XCTestCase {
 
     func testEmptyCollectingQueuePanelStaysOpenForItsPendingFirstCapture() async throws {
         let fixture = try PasteFixture(self)
-        let queue = PasteQueueSession(storeIdentity: identity)
+        let queue = PasteQueueSession(storeIdentity: identity, isWindowVisible: { true })
         _ = queue.startCollecting()
         let panel = PasteQueuePanelController(
             coordinator: PasteQueueCoordinator(queue: queue, paste: fixture.service(system: .unavailable))
@@ -503,7 +541,7 @@ final class PasteQueueSessionTests: XCTestCase {
     func testRemovingOrClearingTheLastItemClosesTheQueuePanel() async throws {
         let fixture = try PasteFixture(self)
         for clears in [false, true] {
-            let queue = PasteQueueSession(storeIdentity: identity)
+        let queue = PasteQueueSession(storeIdentity: identity, isWindowVisible: { true })
             _ = queue.startCollecting()
             let queued = entry(byte: clears ? 2 : 1)
             queue.enqueue(queued)
@@ -529,7 +567,7 @@ final class PasteQueueSessionTests: XCTestCase {
 
     func testQueuePanelAddOpensThePickerWithExplicitInstructions() throws {
         let fixture = try PasteFixture(self)
-        let queue = PasteQueueSession(storeIdentity: identity)
+        let queue = PasteQueueSession(storeIdentity: identity, isWindowVisible: { true })
         let coordinator = PasteQueueCoordinator(queue: queue, paste: fixture.service(system: .unavailable))
         var addRequests = 0
         let panel = PasteQueuePanelController(coordinator: coordinator) { addRequests += 1 }
@@ -557,7 +595,7 @@ final class PasteQueueSessionTests: XCTestCase {
 
     func testQueuePanelKeepsLongRowsScrollableAndMovesSecondaryActionsIntoItsMenu() throws {
         let fixture = try PasteFixture(self)
-        let queue = PasteQueueSession(storeIdentity: identity)
+        let queue = PasteQueueSession(storeIdentity: identity, isWindowVisible: { true })
         let longTitle = String(repeating: "A long queue title that must not squeeze actions ", count: 5)
         for index in 0..<12 {
             queue.enqueue(PasteQueueEntry(
@@ -619,7 +657,7 @@ final class PasteQueueSessionTests: XCTestCase {
 
     func testQueuePanelMarksOnlyTheDefaultVisibleItemForFIFOAndLIFO() throws {
         let fixture = try PasteFixture(self)
-        let queue = PasteQueueSession(storeIdentity: identity)
+        let queue = PasteQueueSession(storeIdentity: identity, isWindowVisible: { true })
         let entries = [
             queueEntry(byte: 1, title: "First"),
             queueEntry(byte: 2, title: "Second"),
@@ -679,7 +717,7 @@ final class PasteQueueSessionTests: XCTestCase {
     func testQueueCountGlyphsAreCenteredInsideOneAndTwoDigitCapsules() throws {
         let fixture = try PasteFixture(self)
         for entryCount in [1, 12] {
-            let queue = PasteQueueSession(storeIdentity: identity)
+        let queue = PasteQueueSession(storeIdentity: identity, isWindowVisible: { true })
             for index in 0..<entryCount {
                 queue.enqueue(queueEntry(byte: UInt8(index), title: "Item \(index + 1)"))
             }
@@ -707,7 +745,7 @@ final class PasteQueueSessionTests: XCTestCase {
 
     func testQueuePanelTitleDragHandleWinsTheNativeWindowHitTest() throws {
         let fixture = try PasteFixture(self)
-        let queue = PasteQueueSession(storeIdentity: identity)
+        let queue = PasteQueueSession(storeIdentity: identity, isWindowVisible: { true })
         let coordinator = PasteQueueCoordinator(queue: queue, paste: fixture.service(system: .unavailable))
         let panel = PasteQueuePanelController(coordinator: coordinator)
         addTeardownBlock { panel.close() }
@@ -746,7 +784,7 @@ final class PasteQueueSessionTests: XCTestCase {
 
     func testQueuePanelCopiedInsteadRetainsTheItemUntilTheRecoveryActionConfirmsItWasPasted() async throws {
         let fixture = try PasteFixture(self)
-        let queue = PasteQueueSession(storeIdentity: identity)
+        let queue = PasteQueueSession(storeIdentity: identity, isWindowVisible: { true })
         let queued = entry(byte: 1)
         queue.enqueue(queued)
         let use = try XCTUnwrap(queue.beginUse(entryID: queued.id, action: .paste, target: nil))
@@ -782,7 +820,7 @@ final class PasteQueueSessionTests: XCTestCase {
 
     func testRemovingARefusedStaleItemClosesTheNowEmptyQueue() async throws {
         let fixture = try PasteFixture(self)
-        let queue = PasteQueueSession(storeIdentity: identity)
+        let queue = PasteQueueSession(storeIdentity: identity, isWindowVisible: { true })
         _ = queue.startCollecting()
         let queued = entry(byte: 1)
         queue.enqueue(queued)
@@ -809,7 +847,7 @@ final class PasteQueueSessionTests: XCTestCase {
 
     func testQueuePanelKeepsItsMovedTopEdgeWhileSizingAndClosingEndsTheQueue() async throws {
         let fixture = try PasteFixture(self)
-        let queue = PasteQueueSession(storeIdentity: identity)
+        let queue = PasteQueueSession(storeIdentity: identity, isWindowVisible: { true })
         let queued = entry(byte: 1)
         queue.enqueue(queued)
         let observation = queue.startCollecting()
@@ -865,7 +903,7 @@ final class PasteQueueSessionTests: XCTestCase {
             )
         }
 
-        let three = PasteQueueSession(storeIdentity: identity)
+        let three = PasteQueueSession(storeIdentity: identity, isWindowVisible: { true })
         _ = three.startCollecting()
         three.enqueue(sampleEntry(1, "周报开头", "各位好，下面是本周产品进展与下周计划。"))
         three.enqueue(sampleEntry(2, "项目链接", "https://example.com/review"))
@@ -878,7 +916,7 @@ final class PasteQueueSessionTests: XCTestCase {
         three.order = .lastInFirstOut
         try await attachPanelSnapshot(threePanel, named: "Queue-04-Three-Items-LIFO")
 
-        let two = PasteQueueSession(storeIdentity: identity)
+        let two = PasteQueueSession(storeIdentity: identity, isWindowVisible: { true })
         _ = two.startCollecting()
         two.enqueue(sampleEntry(4, "周报开头", "各位好，下面是本周产品进展与下周计划。"))
         two.enqueue(sampleEntry(5, "交付日期", "12 月 18 日（周五）"))
@@ -887,14 +925,14 @@ final class PasteQueueSessionTests: XCTestCase {
         )
         try await attachPanelSnapshot(twoPanel, named: "Queue-05-Two-Items")
 
-        let empty = PasteQueueSession(storeIdentity: identity)
+        let empty = PasteQueueSession(storeIdentity: identity, isWindowVisible: { true })
         _ = empty.startCollecting()
         let emptyPanel = PasteQueuePanelController(
             coordinator: PasteQueueCoordinator(queue: empty, paste: fixture.service(system: .unavailable))
         )
         try await attachPanelSnapshot(emptyPanel, named: "Queue-06-Empty")
 
-        let paused = PasteQueueSession(storeIdentity: identity)
+        let paused = PasteQueueSession(storeIdentity: identity, isWindowVisible: { true })
         let pausedEntry = sampleEntry(6, "周报开头", "各位好，下面是本周产品进展与下周计划。")
         paused.enqueue(pausedEntry)
         let use = try XCTUnwrap(paused.beginUse(entryID: pausedEntry.id, action: .paste, target: nil))
@@ -907,7 +945,7 @@ final class PasteQueueSessionTests: XCTestCase {
         let terminalText = "记录周报进度\n准备周五评审"
         let terminalRef = try await fixture.insert([[(("public.utf8-plain-text"), Data(terminalText.utf8))]])
         let terminalIdentity = try await fixture.controller.identity()
-        let terminal = PasteQueueSession(storeIdentity: terminalIdentity)
+        let terminal = PasteQueueSession(storeIdentity: terminalIdentity, isWindowVisible: { true })
         let terminalEntry = PasteQueueEntry(
             storeIdentity: terminalIdentity,
             ref: terminalRef,
@@ -921,6 +959,7 @@ final class PasteQueueSessionTests: XCTestCase {
         fake.front = .terminal
         let terminalCoordinator = PasteQueueCoordinator(queue: terminal, paste: fixture.service(system: fake.system))
         let terminalPanel = PasteQueuePanelController(coordinator: terminalCoordinator)
+        terminalPanel.show()
         await terminalCoordinator.take(entryID: terminalEntry.id, action: .paste, target: .terminal)
         try await attachPanelSnapshot(terminalPanel, named: "Queue-11-Terminal-Confirmation")
 
@@ -933,7 +972,7 @@ final class PasteQueueSessionTests: XCTestCase {
         let storeIdentity = try await fixture.controller.identity()
         let fake = FakeDirectPasteSystem()
         fake.front = .textEdit
-        let queue = PasteQueueSession(storeIdentity: storeIdentity)
+        let queue = PasteQueueSession(storeIdentity: storeIdentity, isWindowVisible: { true })
         let entry = PasteQueueEntry(
             storeIdentity: storeIdentity,
             ref: ref,
@@ -969,7 +1008,7 @@ final class PasteQueueSessionTests: XCTestCase {
         let identity = try await fixture.controller.identity()
         let fake = FakeDirectPasteSystem()
         fake.front = .terminal
-        let queue = PasteQueueSession(storeIdentity: identity)
+        let queue = PasteQueueSession(storeIdentity: identity, isWindowVisible: { true })
         let coordinator = PasteQueueCoordinator(
             queue: queue, paste: fixture.service(system: fake.system), returnIsDown: { true }
         )
@@ -997,7 +1036,7 @@ final class PasteQueueSessionTests: XCTestCase {
             bundleIdentifier: Bundle.main.bundleIdentifier, name: "Keeptide", windowNumber: 99
         )
         fake.front = ownTarget
-        let queue = PasteQueueSession(storeIdentity: identity)
+        let queue = PasteQueueSession(storeIdentity: identity, isWindowVisible: { true })
         let coordinator = PasteQueueCoordinator(queue: queue, paste: fixture.service(system: fake.system))
         let queued = PasteQueueEntry(storeIdentity: identity, ref: ref, expectedKind: .text, source: .manual)
         queue.enqueue(queued)
@@ -1012,7 +1051,7 @@ final class PasteQueueSessionTests: XCTestCase {
     func testStoppingTemplateUseEndsItsBoundPasteSession() async throws {
         let fixture = try PasteFixture(self)
         let identity = try await fixture.controller.identity()
-        let queue = PasteQueueSession(storeIdentity: identity)
+        let queue = PasteQueueSession(storeIdentity: identity, isWindowVisible: { true })
         let coordinator = PasteQueueCoordinator(queue: queue, paste: fixture.service(system: .unavailable))
         let queued = PasteQueueEntry(
             storeIdentity: identity,
@@ -1037,7 +1076,7 @@ final class PasteQueueSessionTests: XCTestCase {
     }
 
     private func makeQueue() -> PasteQueueSession {
-        PasteQueueSession(storeIdentity: identity)
+        PasteQueueSession(storeIdentity: identity, isWindowVisible: { true })
     }
 
     private func entry(byte: UInt8) -> PasteQueueEntry {

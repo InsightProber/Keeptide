@@ -88,7 +88,7 @@ final class AppEnvironment {
         queueCopyShortcut?.onInvoke = { [weak self] in
             defer { pressedCopy = nil }
             guard let self, let (source, queue, generation) = pressedCopy, captureSession.pasteQueue === queue,
-                  queue.acceptsRequest(generation: generation), queueCopySource == source else { return }
+                  queue.requestGeneration == generation, queueCopySource == source else { return }
             copyToQueue(source, queue: queue)
         }
         // New text is translated in the background where Translate automatically is on, into the language quick access
@@ -304,15 +304,14 @@ final class AppEnvironment {
 
     func showPasteQueue() {
         guard let coordinator = captureSession.pasteQueueCoordinator else { return }
-        if pasteQueueWindow?.window?.isVisible != true, !coordinator.queue.isCollecting {
-            _ = coordinator.queue.startCollecting()
-        }
+        let opening = !coordinator.queue.isWindowVisible()
         if pasteQueueWindow == nil {
             pasteQueueWindow = PasteQueuePanelController(coordinator: coordinator) { [weak self] in
                 self?.panelController.show()
             }
         }
         pasteQueueWindow?.show()
+        if opening, !coordinator.queue.isCollecting { coordinator.queue.startCollecting() }
     }
 
     private func showPromptTemplate(_ coordinator: TemplateUseCoordinator) {

@@ -84,12 +84,14 @@ final class PasteSession {
     let sessionGeneration: UInt64
     private(set) var queryGeneration: UInt64 = 0
     private(set) var isOpen = true
+    fileprivate let queueWindowIsVisible: (@MainActor () -> Bool)?
     /// The one command confirmation this session accepts. Each review replaces it, and the write it lets through
     /// uses it up.
     fileprivate var pendingConfirmation: CommandConfirmation?
 
-    fileprivate init(target: PasteTarget?) {
+    fileprivate init(target: PasteTarget?, queueWindowIsVisible: (@MainActor () -> Bool)?) {
         self.target = target
+        self.queueWindowIsVisible = queueWindowIsVisible
         Self.lastGeneration += 1
         sessionGeneration = Self.lastGeneration
     }
@@ -106,7 +108,7 @@ final class PasteSession {
     }
 
     func accepts(_ generation: UInt64) -> Bool {
-        isOpen && generation == queryGeneration
+        isOpen && generation == queryGeneration && (queueWindowIsVisible?() ?? true)
     }
 }
 
@@ -244,8 +246,8 @@ final class PasteService {
     }
 
     /// A session with a target recorded earlier, or none. The system is not asked.
-    func beginSession(target: PasteTarget?) -> PasteSession {
-        let session = PasteSession(target: target)
+    func beginSession(target: PasteTarget?, queueWindowIsVisible: (@MainActor () -> Bool)? = nil) -> PasteSession {
+        let session = PasteSession(target: target, queueWindowIsVisible: queueWindowIsVisible)
         latestSessionGeneration = session.sessionGeneration
         return session
     }
@@ -497,7 +499,9 @@ final class PasteService {
         case .paste(let target):
             // Resolved again here, after `dismiss`: the keyboard layout can change while the panel hides.
             guard let keyCode = system.commandVKeyCode() else { return .copiedInstead(.cannotSendKeystroke) }
-            let sent = isQueueShortcutRegistered()
+            // A row can briefly hide its queue window, then show it again before a global event is handled.
+            // Send queue deliveries directly to the revalidated process throughout that transition.
+            let sent = (session.queueWindowIsVisible != nil || isQueueShortcutRegistered())
                 ? system.postQueueCommandV(keyCode, target.processIdentifier)
                 : system.postCommandV(keyCode)
             guard sent else {

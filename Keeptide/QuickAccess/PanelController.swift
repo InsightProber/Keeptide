@@ -354,6 +354,8 @@ final class PanelController: NSWindowController, NSWindowDelegate {
     /// Capture the queue session at the moment of the click or shortcut, before any asynchronous metadata reads.
     private func enqueueSelection(_ target: QuickAccessState.CopyTarget) {
         guard let queue = state.pasteQueue else { return }
+        onShowPasteQueue?()
+        guard queue.isWindowVisible() else { return }
         let generation = queue.requestGeneration
         Task { [weak self] in
             guard let self, state.pasteQueue === queue else { return }
@@ -1209,7 +1211,6 @@ final class PanelController: NSWindowController, NSWindowDelegate {
             case .nameSnippet: nameSelectedSnippet()
             case .addToPasteQueue:
                 if let target = state.copyTarget {
-                    onShowPasteQueue?()
                     enqueueSelection(target)
                 }
             case .saveToCollection(let collection): saveSelected(into: collection)

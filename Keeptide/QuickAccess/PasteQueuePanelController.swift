@@ -2,6 +2,16 @@ import AppKit
 import CoreText
 import Observation
 
+/// A direct order-out doesn't send windowWillClose. Release the queue in the same event turn.
+private final class PasteQueueWindow: NSPanel {
+  var didOrderOut: (() -> Void)?
+
+  override func orderOut(_ sender: Any?) {
+    super.orderOut(sender)
+    didOrderOut?()
+  }
+}
+
 @MainActor
 final class PasteQueuePanelController: NSWindowController, NSWindowDelegate {
   private enum RecoveryAction { case confirmManualPaste, removeRefusedEntry }
@@ -37,18 +47,31 @@ final class PasteQueuePanelController: NSWindowController, NSWindowDelegate {
   init(coordinator: PasteQueueCoordinator, onAdd: @escaping @MainActor () -> Void = {}) {
     self.coordinator = coordinator
     self.onAdd = onAdd
-    let panel = NSPanel(
+    let panel = PasteQueueWindow(
       contentRect: NSRect(x: 0, y: 0, width: 326, height: 381),
       styleMask: [.titled, .nonactivatingPanel, .closable, .fullSizeContentView],
       backing: .buffered, defer: false
     )
     super.init(window: panel)
+    coordinator.queue.isWindowVisible = { [weak self] in
+      guard let self, isPresented, let window else { return false }
+      return window.isVisible && window.isOnActiveSpace && !window.isMiniaturized && !NSApp.isHidden
+    }
+    panel.didOrderOut = { [weak self] in
+      guard let self, isPresented else { return }
+      if hiddenForDeliveryGeneration == nil {
+        endPresentation()
+      } else {
+        coordinator.queue.shortcutStateChanged?()
+      }
+    }
     panel.title = WorkflowText.value("Paste Queue", "粘贴队列")
     panel.titleVisibility = .hidden
     panel.titlebarAppearsTransparent = true
     panel.isMovableByWindowBackground = false
     panel.standardWindowButton(.miniaturizeButton)?.isHidden = true
     panel.standardWindowButton(.zoomButton)?.isHidden = true
+    panel.standardWindowButton(.closeButton)?.setAccessibilityIdentifier("PasteQueueClose")
     panel.standardWindowButton(.closeButton)?.toolTip = WorkflowText.value(
       "Close and clear the queue", "关闭并清空队列")
     panel.identifier = NSUserInterfaceItemIdentifier("KeeptidePasteQueuePanel")
@@ -86,17 +109,23 @@ final class PasteQueuePanelController: NSWindowController, NSWindowDelegate {
           y: visible.midY - window.frame.height / 2))
       hasPositionedWindow = true
     }
+    if NSApp.isHidden { NSApp.unhideWithoutActivation() }
     window.orderFrontRegardless()
+    coordinator.queue.shortcutStateChanged?()
   }
 
   func windowWillClose(_ notification: Notification) {
-    // A real close ends this queue. Delivery only orders the panel out and never reaches this delegate.
-    coordinator.queue.stopAndClear()
-    reviewUseID = nil
-    recoveryAction = nil
+    endPresentation()
+  }
+
+  private func endPresentation() {
+    guard isPresented else { return }
     isPresented = false
     presentationGeneration &+= 1
     hiddenForDeliveryGeneration = nil
+    coordinator.queue.stopAndClear()
+    reviewUseID = nil
+    recoveryAction = nil
   }
 
   private func configureContent() {
@@ -616,11 +645,11 @@ final class PasteQueuePanelController: NSWindowController, NSWindowDelegate {
     guard isPresented, hiddenForDeliveryGeneration == presentationGeneration else { return }
     hiddenForDeliveryGeneration = nil
     guard !coordinator.queue.entries.isEmpty else {
-      isPresented = false
-      presentationGeneration &+= 1
+      endPresentation()
       return
     }
     window?.orderFront(nil)
+    coordinator.queue.shortcutStateChanged?()
   }
 
   @objc private func toggleCollection() {

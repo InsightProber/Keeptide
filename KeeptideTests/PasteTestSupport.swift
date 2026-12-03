@@ -82,12 +82,15 @@ final class FakeDirectPasteSystem {
             openAccessibilitySettings: { self.settingsOpened += 1 },
             isSecureInputEnabled: { self.secureInput },
             commandVKeyCode: { self.keyCode },
-            postCommandV: { keyCode in
-                guard self.postSucceeds else { return false }
-                self.sent.append(keyCode)
-                self.onSend?()
-                return true
-            })
+            postCommandV: recordSend,
+            postQueueCommandV: { key, _ in self.recordSend(key) })
+    }
+
+    private func recordSend(_ keyCode: CGKeyCode) -> Bool {
+        guard postSucceeds else { return false }
+        sent.append(keyCode)
+        onSend?()
+        return true
     }
 }
 

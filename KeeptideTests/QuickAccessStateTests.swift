@@ -31,7 +31,7 @@ final class QuickAccessStateTests: XCTestCase {
         let fixture = try makeFixture()
         try await insert("queued clip", at: 1, into: fixture)
         let identity = try await fixture.harness.controller.identity()
-        let queue = PasteQueueSession(storeIdentity: identity)
+        let queue = PasteQueueSession(storeIdentity: identity, isWindowVisible: { true })
         var services = fixture.services
         services.pasteQueue = queue
         let state = QuickAccessState(services: { services })
@@ -50,6 +50,24 @@ final class QuickAccessStateTests: XCTestCase {
         queue.stopAndClear()
         await state.enqueueSelection(target, requestGeneration: generation)
         XCTAssertTrue(queue.entries.isEmpty, "A pending selection cannot repopulate a closed queue.")
+    }
+
+    func testClosedQueueRejectsSelectionEvenWhenRequestIsCurrent() async throws {
+        let fixture = try makeFixture()
+        try await insert("closed queue", at: 1, into: fixture)
+        let identity = try await fixture.harness.controller.identity()
+        let queue = PasteQueueSession(storeIdentity: identity, isWindowVisible: { false })
+        var services = fixture.services
+        services.pasteQueue = queue
+        let state = QuickAccessState(services: { services })
+        state.open()
+        try await settled(state)
+        let target = try XCTUnwrap(state.copyTarget)
+
+        await state.enqueueSelection(target, requestGeneration: queue.requestGeneration)
+
+        XCTAssertTrue(queue.entries.isEmpty)
+        XCTAssertEqual(queue.phase, .inactive)
     }
 
     func testMalformedExplicitTemplateNeverFallsThroughToOrdinaryPasteOrCopy() async throws {
