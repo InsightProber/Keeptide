@@ -2,6 +2,36 @@ import XCTest
 
 @MainActor
 final class SettingsUITests: XCTestCase {
+    func testEnglishSettingsKeepThePasteQueueShortcutSectionInEnglishWithAChineseSystemLanguage() {
+        let (app, sessionID) = launchSettings(appleLanguages: "(zh-Hans)")
+        defer { removeTestSession(sessionID, app: app) }
+        let window = app.windows["KeeptideSettingsWindow"]
+        XCTAssertTrue(window.waitForExistence(timeout: 8), app.debugDescription)
+        app.tabs["Shortcuts"].click()
+
+        let shortcutPage = app.scrollViews["ShortcutSettingsPage"]
+        XCTAssertTrue(shortcutPage.waitForExistence(timeout: 3), window.debugDescription)
+        XCTAssertTrue(shortcutPage.staticTexts["Quick Access"].exists, shortcutPage.debugDescription)
+        XCTAssertTrue(shortcutPage.staticTexts["Paste Queue"].exists, shortcutPage.debugDescription)
+        let picker = shortcutPage.descendants(matching: .any)["QueueCopyShortcutPicker"]
+        XCTAssertTrue(picker.waitForExistence(timeout: 3), shortcutPage.debugDescription)
+        XCTAssertTrue(
+            shortcutPage.staticTexts["Copy Selection to Queue"].exists
+                || picker.label == "Copy Selection to Queue",
+            shortcutPage.debugDescription
+        )
+        XCTAssertTrue(shortcutPage.staticTexts.matching(NSPredicate(
+            format: "label CONTAINS %@ OR value CONTAINS %@",
+            "Copy the current selection into the queue from another app",
+            "Copy the current selection into the queue from another app"
+        )).firstMatch.exists, shortcutPage.debugDescription)
+
+        let attachment = XCTAttachment(screenshot: window.screenshot())
+        attachment.name = "Settings-Shortcuts-English-With-Chinese-System-Language"
+        attachment.lifetime = .keepAlways
+        add(attachment)
+    }
+
     func testSettingsExposeFivePagesAndTruthfulLocalOnlyCloudState() {
         let (app, sessionID) = launchSettings()
         defer { removeTestSession(sessionID, app: app) }
@@ -51,13 +81,16 @@ final class SettingsUITests: XCTestCase {
         XCTAssertFalse(app.windows["KeeptideLibraryWindow"].exists, app.debugDescription)
     }
 
-    private func launchSettings() -> (XCUIApplication, UUID) {
+    private func launchSettings(appleLanguages: String? = nil) -> (XCUIApplication, UUID) {
         let sessionID = UUID()
         let app = XCUIApplication()
         app.launchArguments = [
             "--ui-testing", "--disable-global-hotkey", "--show-settings",
             "--capture-test-session", sessionID.uuidString,
         ]
+        if let appleLanguages {
+            app.launchArguments += ["-AppleLanguages", appleLanguages]
+        }
         app.launch()
         return (app, sessionID)
     }

@@ -2,9 +2,8 @@ import Foundation
 
 /// Copy used by the snippet, prompt and paste queue surfaces.
 enum WorkflowText {
-    private static let chinese = Bundle.preferredLocalizations(
-        from: ["en", "zh-Hans"], forPreferences: Locale.preferredLanguages
-    ).first == "zh-Hans"
+    // Use the language macOS selected from the localizations shipped by this app.
+    private static let chinese = Bundle.main.preferredLocalizations.first == "zh-Hans"
 
     static func value(_ english: String, _ simplifiedChinese: String) -> String {
         chinese ? simplifiedChinese : english
