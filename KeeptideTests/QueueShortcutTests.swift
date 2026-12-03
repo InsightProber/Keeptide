@@ -22,6 +22,49 @@ final class QueueShortcutTests: XCTestCase {
         XCTAssertNil(keys.release())
     }
 
+    func testSwitchingTheTargetWithTheSameKeyDiscardsThePreviousWindowsHeldGesture() {
+        let platform = QueueShortcutPlatformFake()
+        let binding = QueueShortcutBinding(registration: platform.registration)
+        XCTAssertTrue(binding.apply(.register(keyCode: 9, target: .textEdit)))
+        binding.keys.press(entryID: UUID(), target: .textEdit)
+
+        XCTAssertTrue(binding.apply(.register(keyCode: 9, target: .notes)))
+
+        XCTAssertNil(binding.keys.release())
+        XCTAssertEqual(platform.events, ["register:9", "unregister:1", "register:9"])
+    }
+
+    func testAnEventRechecksLiveEligibilityBeforeChoosingOrReleasingAnEntry() throws {
+        let platform = QueueShortcutPlatformFake()
+        let binding = QueueShortcutBinding(registration: platform.registration)
+        XCTAssertTrue(binding.apply(makeDecision()))
+        let id = try XCTUnwrap(binding.registrationID)
+
+        let target = try XCTUnwrap(binding.target(forEvent: id) { binding.apply(self.makeDecision()) })
+        binding.keys.press(entryID: UUID(), target: target)
+        XCTAssertNil(binding.target(forEvent: id) { binding.apply(self.makeDecision(fallback: .secureInput)) })
+        XCTAssertNil(binding.keys.release())
+        XCTAssertFalse(binding.isRegistered)
+        XCTAssertNil(binding.target(forEvent: id) { XCTFail("An expired callback cannot register Command-V") })
+    }
+
+    func testAQueuedCallbackForOneWindowCannotSelectAnotherWindowOfTheSameApp() throws {
+        let platform = QueueShortcutPlatformFake()
+        let binding = QueueShortcutBinding(registration: platform.registration)
+        XCTAssertTrue(binding.apply(makeDecision()))
+        let oldID = try XCTUnwrap(binding.registrationID)
+        let secondWindow = PasteTarget(processIdentifier: PasteTarget.textEdit.processIdentifier,
+                                       bundleIdentifier: PasteTarget.textEdit.bundleIdentifier,
+                                       name: PasteTarget.textEdit.name, windowNumber: 42)
+        XCTAssertNil(binding.target(forEvent: oldID) { binding.apply(.register(keyCode: 9, target: secondWindow)) })
+        let newID = try XCTUnwrap(binding.registrationID)
+        XCTAssertNotEqual(oldID, newID)
+        XCTAssertNil(binding.target(forEvent: oldID) { XCTFail("This event belongs to the first window") })
+        XCTAssertEqual(binding.target(forEvent: newID) { binding.apply(.register(keyCode: 9, target: secondWindow)) },
+                       secondWindow)
+        XCTAssertNil(binding.keys.release(), "An unpaired release must not consume a row")
+    }
+
     func testBindingRegistersOnceAndExitReleasesHandleAndHeldGestureExactlyOnce() {
         let platform = QueueShortcutPlatformFake()
         let binding = QueueShortcutBinding(registration: platform.registration)
@@ -171,7 +214,7 @@ private final class QueueShortcutPlatformFake {
     private var nextHandle = 1
 
     lazy var registration = QueueShortcutRegistration(
-        register: { [weak self] keyCode, reference in
+        register: { [weak self] keyCode, _, reference in
             guard let self else { return OSStatus(paramErr) }
             self.events.append("register:\(keyCode)")
             let status = self.nextRegistrationStatus

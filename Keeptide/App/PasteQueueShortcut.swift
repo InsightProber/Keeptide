@@ -25,16 +25,16 @@ final class QueueShortcutKeys {
 }
 
 struct QueueShortcutRegistration {
-    var register: (UInt32, inout EventHotKeyRef?) -> OSStatus
+    var register: (UInt32, UInt32, inout EventHotKeyRef?) -> OSStatus
     var unregister: (EventHotKeyRef) -> Void
 
     static func system() -> Self {
         Self(
-            register: { keyCode, reference in
+            register: { keyCode, registrationID, reference in
                 RegisterEventHotKey(
                     keyCode,
                     UInt32(cmdKey),
-                    EventHotKeyID(signature: 0x4b515556, id: 1), // KQUV
+                    EventHotKeyID(signature: 0x4b515556, id: registrationID), // KQUV
                     GetApplicationEventTarget(),
                     OptionBits(kEventHotKeyExclusive),
                     &reference
@@ -90,7 +90,10 @@ struct QueueShortcutEligibility {
 final class QueueShortcutBinding {
     private let registration: QueueShortcutRegistration
     private var reference: EventHotKeyRef?
+    private var nextRegistrationID: UInt32 = 0
+    private(set) var registrationID: UInt32?
     private(set) var registeredKey: UInt32?
+    private var registeredTarget: PasteTarget?
     private(set) var lastRegistrationStatus: OSStatus?
     let keys = QueueShortcutKeys()
 
@@ -106,30 +109,33 @@ final class QueueShortcutBinding {
         case .stop:
             clear()
             return false
-        case .register(let keyCode, _):
-            return update(key: keyCode)
+        case .register(let keyCode, let target):
+            return update(key: keyCode, target: target)
         }
     }
 
-    @discardableResult
-    func update(key: UInt32?) -> Bool {
-        guard let key else {
-            clear()
-            return false
-        }
-        guard reference == nil || registeredKey != key else { return true }
+    /// A callback already pending in Carbon belongs to the registration that generated it, even if the same
+    /// physical key is now registered for another window. Recheck before both edges while the handle still matches.
+    func target(forEvent eventID: UInt32, refreshing refresh: () -> Void) -> PasteTarget? {
+        guard registrationID == eventID else { return nil }
+        refresh()
+        return registrationID == eventID ? registeredTarget : nil
+    }
 
-        // A stale exclusive Command-V registration is more dangerous than a temporarily unavailable queue
-        // shortcut, so a layout change releases the old handle before attempting the replacement.
+    private func update(key: UInt32, target: PasteTarget) -> Bool {
+        if reference != nil, registeredKey == key, registeredTarget == target { return true }
         clear()
+        nextRegistrationID &+= 1
         var replacement: EventHotKeyRef?
-        let status = registration.register(key, &replacement)
+        let status = registration.register(key, nextRegistrationID, &replacement)
         guard status == noErr, let replacement else {
             lastRegistrationStatus = status == noErr ? OSStatus(paramErr) : status
             return false
         }
         reference = replacement
+        registrationID = nextRegistrationID
         registeredKey = key
+        registeredTarget = target
         lastRegistrationStatus = nil
         return true
     }
@@ -137,7 +143,9 @@ final class QueueShortcutBinding {
     func clear() {
         if let reference { registration.unregister(reference) }
         reference = nil
+        registrationID = nil
         registeredKey = nil
+        registeredTarget = nil
         keys.cancel()
     }
 }
@@ -182,12 +190,12 @@ final class PasteQueueShortcut: NSObject {
             var id = EventHotKeyID()
             guard GetEventParameter(event, EventParamName(kEventParamDirectObject),
                                     EventParamType(typeEventHotKeyID), nil, MemoryLayout<EventHotKeyID>.size,
-                                    nil, &id) == noErr, id.signature == 0x4b515556, id.id == 1 else {
+                                    nil, &id) == noErr, id.signature == 0x4b515556 else {
                 return OSStatus(eventNotHandledErr)
             }
             let receiver = Unmanaged<PasteQueueShortcut>.fromOpaque(context).takeUnretainedValue()
             let pressed = GetEventKind(event) == UInt32(kEventHotKeyPressed)
-            MainActor.assumeIsolated { receiver.handle(pressed: pressed) }
+            MainActor.assumeIsolated { receiver.handle(pressed: pressed, registrationID: id.id) }
             return noErr
         }, 2, &types, Unmanaged.passUnretained(self).toOpaque(), &handler)
         guard installed == noErr else { return }
@@ -238,9 +246,9 @@ final class PasteQueueShortcut: NSObject {
             },
             semanticV: ShortcutKeyResolver.currentCommandV
         )
-        let oldKey = binding.registeredKey
+        let oldRegistration = binding.registrationID
         _ = binding.apply(decision)
-        if oldKey != binding.registeredKey || !binding.isRegistered { submitted.removeAll() }
+        if oldRegistration != binding.registrationID || !binding.isRegistered { submitted.removeAll() }
         setBindingStatus(status(for: decision))
     }
 
@@ -280,14 +288,15 @@ final class PasteQueueShortcut: NSObject {
         submitted.removeAll()
     }
 
-    private func handle(pressed: Bool) {
-        guard binding.isRegistered, let queue = attachedQueue, let paste = session?.pasteService else { return }
+    private func handle(pressed: Bool, registrationID: UInt32) {
+        guard let target = binding.target(forEvent: registrationID, refreshing: refresh),
+              let queue = attachedQueue else { return }
         if pressed {
             var reserved = Set(submitted.map(\.entryID))
             if let running { reserved.insert(running.entryID) }
             if case .using(let entryID, _) = queue.phase { reserved.insert(entryID) }
             guard let first = queue.visibleEntries.first(where: { !reserved.contains($0.id) }) else { return }
-            binding.keys.press(entryID: first.id, target: paste.currentExternalTarget())
+            binding.keys.press(entryID: first.id, target: target)
         } else if let stroke = binding.keys.release() {
             submitted.append(stroke)
             drain()
@@ -295,15 +304,16 @@ final class PasteQueueShortcut: NSObject {
     }
 
     private func drain() {
-        guard running == nil, !submitted.isEmpty, let queue = attachedQueue,
+        guard running == nil, !submitted.isEmpty, let registrationID = binding.registrationID, let queue = attachedQueue,
               queue.canTakeNext, let coordinator = session?.pasteQueueCoordinator else { return }
         let stroke = submitted.removeFirst()
         guard queue.nextEntry?.id == stroke.entryID else { submitted.removeAll(); return }
         running = stroke
         Task { @MainActor [weak self, weak queue] in
             guard let self else { return }
-            if self.binding.isRegistered, self.attachedQueue === queue, queue?.nextEntry?.id == stroke.entryID {
-                await coordinator.take(entryID: stroke.entryID, action: .paste, target: stroke.target)
+            if self.attachedQueue === queue, queue?.nextEntry?.id == stroke.entryID,
+               let target = self.binding.target(forEvent: registrationID, refreshing: self.refresh), target == stroke.target {
+                await coordinator.take(entryID: stroke.entryID, action: .paste, target: target)
             }
             self.running = nil
             self.refresh()
