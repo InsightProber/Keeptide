@@ -22,6 +22,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var initializationTask: Task<Void, Never>?
     private var ephemeralPreferencesSuiteName: String?
     private var isShuttingDown = false
+    #if DEBUG
+    /// Once the isolated A/C queue was created, it remains prepared even as real pastes consume its entries.
+    private var physicalQueueQAPrepared: Bool?
+    #endif
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApplication.shared.setActivationPolicy(.accessory)
@@ -79,7 +83,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         #if DEBUG
         if (launchConfiguration.shouldStartManualPasteQA || launchConfiguration.captureTestSessionID != nil),
            processInfo.arguments.contains("--queue-shortcut-trial") {
-            environment.beginQueueShortcutTrial()
+            if launchConfiguration.shouldStartPhysicalQueueQA,
+               let sessionID = launchConfiguration.captureTestSessionID {
+                environment.beginQueueShortcutTrial { [weak self, weak environment] status in
+                    Self.publishPhysicalQueueQAStatus(
+                        sessionID: sessionID, prepared: self?.physicalQueueQAPrepared,
+                        remainingQueue: environment?.captureSession.pasteQueue?.entries.map(\.displayTitle) ?? [],
+                        authorized: environment?.directPasteAccessState() == .on, bindingStatus: status
+                    )
+                }
+            } else {
+                environment.beginQueueShortcutTrial()
+            }
         }
         #endif
 
@@ -96,6 +111,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         seedSyntheticSnippets: launchConfiguration.shouldSeedSyntheticSnippets,
                         fakeTextRecognition: launchConfiguration.usesFakeTextRecognition
                     )
+                    if launchConfiguration.shouldStartPhysicalQueueQA,
+                       let sessionID = launchConfiguration.captureTestSessionID {
+                        let prepared = await environment.captureSession.preparePhysicalQueueQA()
+                        self.physicalQueueQAPrepared = prepared
+                        Self.publishPhysicalQueueQAStatus(
+                            sessionID: sessionID, prepared: prepared,
+                            remainingQueue: environment.captureSession.pasteQueue?.entries.map(\.displayTitle) ?? [],
+                            authorized: environment.directPasteAccessState() == .on,
+                            bindingStatus: environment.queueShortcutBindingStatus
+                        )
+                        if prepared, environment.directPasteAccessState() != .on {
+                            environment.showEnableDirectPaste()
+                            Self.publishPhysicalQueueQAStatus(
+                                sessionID: sessionID, prepared: true,
+                                remainingQueue: environment.captureSession.pasteQueue?.entries.map(\.displayTitle) ?? [],
+                                authorized: environment.directPasteAccessState() == .on,
+                                bindingStatus: environment.queueShortcutBindingStatus
+                            )
+                        }
+                    }
                 }
                 #else
                 await environment.captureSession.initialize(
@@ -126,6 +161,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
     }
+
+    #if DEBUG
+    /// Publishes no clipboard content: only readiness for the named, isolated QA session. The native host polls this
+    /// board so permission failures are distinguishable from focus or shortcut failures.
+    private static func publishPhysicalQueueQAStatus(
+        sessionID: UUID, prepared: Bool?, remainingQueue: [String], authorized: Bool,
+        bindingStatus: PasteQueueShortcut.BindingStatus?
+    ) {
+        let configuration = CaptureTestConfiguration(id: sessionID)
+        let (binding, targetBundleID): (String, String?) = switch bindingStatus {
+        case .registered(let target): ("registered", target.bundleIdentifier)
+        case .registrationFailed(let status): ("registrationFailed:\(status)", nil)
+        case .permissionRequired: ("permissionRequired", nil)
+        case .targetUnavailable: ("targetUnavailable", nil)
+        case .deliveryUnavailable(let target): ("deliveryUnavailable", target.bundleIdentifier)
+        case .inputSourceUnavailable: ("inputSourceUnavailable", nil)
+        case .keeptideActive: ("keeptideActive", nil)
+        case .queueEmpty: ("queueEmpty", nil)
+        case .queueUnavailable: ("queueUnavailable", nil)
+        case .servicesUnavailable, nil: ("servicesUnavailable", nil)
+        }
+        let targetIsHost = targetBundleID == CaptureTestConfiguration.systemTestHostBundleIdentifier
+        let state = prepared == nil ? "initializing"
+            : prepared == false ? "setupFailed"
+            : !authorized ? "needsAccessibility"
+            : binding == "registered" && targetIsHost ? "ready"
+            : "waitingForBinding"
+        configuration.publishPhysicalQueueQAStatus(
+            state: state, remainingQueue: prepared == true ? remainingQueue : [],
+            authorized: authorized, binding: binding, targetBundleID: targetBundleID
+        )
+    }
+    #endif
 
     /// The welcome's preferences and capture's, from the defaults this launch uses. The welcome looks for what an
     /// earlier version stored, its recording switch among it, before the launch removes the switch, which nothing reads

@@ -7617,6 +7617,32 @@ final class AppLaunchTests: XCTestCase {
         XCTAssertFalse(starts(["--manual-paste-qa"], underXCTest))
     }
 
+    func testPhysicalQueueQARequiresEveryExplicitIsolationFlagOutsideTests() {
+        let id = UUID().uuidString
+        func configuration(_ arguments: [String], _ environment: [String: String] = [:]) -> LaunchConfiguration {
+            LaunchConfiguration(arguments: arguments, environment: environment)
+        }
+        let complete = ["--physical-queue-qa", "--queue-shortcut-trial", "--capture-test-session", id]
+
+        XCTAssertTrue(configuration(complete).shouldStartPhysicalQueueQA)
+        XCTAssertEqual(configuration(complete).captureTestSessionID?.uuidString, id)
+        XCTAssertFalse(configuration(["--physical-queue-qa", "--capture-test-session", id])
+            .shouldStartPhysicalQueueQA)
+        XCTAssertFalse(configuration(["--physical-queue-qa", "--capture-test-session", id])
+            .shouldInitializeCaptureSession, "A partial physical QA request must not open the user's library")
+        XCTAssertFalse(configuration(["--queue-shortcut-trial", "--capture-test-session", id])
+            .shouldStartPhysicalQueueQA)
+        XCTAssertFalse(configuration(["--physical-queue-qa", "--queue-shortcut-trial"])
+            .shouldStartPhysicalQueueQA)
+        let malformed = configuration(["--physical-queue-qa", "--queue-shortcut-trial"])
+        XCTAssertFalse(malformed.shouldInitializeCaptureSession,
+                       "A malformed QA request must never fall back to the user's library")
+        XCTAssertTrue(malformed.shouldUseEphemeralApplicationState)
+        XCTAssertFalse(configuration(complete + ["--ui-testing"]).shouldStartPhysicalQueueQA)
+        XCTAssertFalse(configuration(complete, ["XCTestConfigurationFilePath": "/synthetic/test.xctestconfiguration"])
+            .shouldStartPhysicalQueueQA)
+    }
+
     func testWelcomeRoutingIsAutomaticOnlyForARealUserLaunch() {
         XCTAssertTrue(LaunchConfiguration(arguments: [], environment: [:]).shouldPresentOnboardingIfNeeded)
         XCTAssertFalse(LaunchConfiguration(arguments: ["--ui-testing"], environment: [:]).shouldPresentOnboardingIfNeeded)

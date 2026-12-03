@@ -84,19 +84,35 @@ final class DirectPasteHostUITests: XCTestCase {
     }
 
     func testClickingAQueuedItemPastesItExactlyOnceIntoTheRecordedHost() throws {
-        if Self.directPasteAuthorized == false { throw XCTSkip(Self.notAuthorized) }
-        let (app, host, primaryAction) = openPanelOverHost()
-        guard primaryAction.hasPrefix("Paste into") else { throw XCTSkip(Self.notAuthorized) }
+        continueAfterFailure = false
+        let sessionID = UUID()
+        let app = XCUIApplication()
+        app.launchArguments = ["--ui-testing", "--disable-global-hotkey", "--show-quick-access",
+                               "--capture-test-session", sessionID.uuidString, "--seed-synthetic-clips"]
+        self.sessionID = sessionID
+        application = app
+        app.launch()
 
-        // Add the selected newest clip without activating Keeptide, then return focus to the receiver while the
-        // nonactivating queue panel remains visible. Its row records that host target before the click is handled.
-        typeThroughHost(XCUIKeyboardKey("k"), modifierFlags: .command)
+        let panel = app.dialogs["KeeptideQuickAccessPanel"]
+        XCTAssertTrue(panel.waitForExistence(timeout: 8), app.debugDescription)
+        let frames = app.descendants(matching: .any)["QuickAccessStrip"].descendants(matching: .any)
+        let newest = frames.matching(NSPredicate(format: "label CONTAINS %@", ": Synthetic alpha note")).firstMatch
+        XCTAssertTrue(newest.waitForExistence(timeout: 10), app.debugDescription)
+        newest.rightClick()
         let add = app.menuItems["QuickAccessAddToPasteQueue"]
         XCTAssertTrue(add.waitForExistence(timeout: 5), app.debugDescription)
         add.click()
         let queue = app.descendants(matching: .any)["KeeptidePasteQueuePanel"].firstMatch
         XCTAssertTrue(queue.waitForExistence(timeout: 8), app.debugDescription)
+
+        let hostURL = Bundle.main.bundleURL.deletingLastPathComponent()
+            .appendingPathComponent("KeeptideSystemTestHost.app")
+        let host = XCUIApplication(url: hostURL)
+        host.launchArguments = ["--capture-test-session", sessionID.uuidString]
+        self.host = host
+        host.launch()
         let receiver = host.textViews["DirectPasteReceiver"]
+        XCTAssertTrue(receiver.waitForExistence(timeout: 5), host.debugDescription)
         receiver.click()
         XCTAssertEqual(NSWorkspace.shared.frontmostApplication?.bundleIdentifier, Self.hostBundleIdentifier)
         let queued = queue.buttons.matching(
@@ -104,13 +120,71 @@ final class DirectPasteHostUITests: XCTestCase {
         ).firstMatch
         XCTAssertTrue(queued.waitForExistence(timeout: 5), queue.debugDescription)
 
-        queued.click()
+        clickNonactivatingQueueRow(queued, through: host)
 
+        let count = host.staticTexts["ReceivedPasteCount"]
+        let received = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", "1"), object: count)
+        if XCTWaiter().wait(for: [received], timeout: 5) != .completed {
+            let status = queue.staticTexts["PasteQueueStatus"]
+            XCTAssertTrue(status.waitForExistence(timeout: 3), queue.debugDescription)
+            let statusValue = status.value as? String ?? "<missing accessibility value>"
+            XCTContext.runActivity(named: "Queue result: \(statusValue)") { _ in }
+            XCTAssertEqual(text(of: count), "0")
+            XCTAssertTrue(queued.exists, queue.debugDescription)
+            if statusValue == "Copied instead (notPermitted). Paste manually, then confirm or resume." {
+                Self.directPasteAuthorized = false
+                throw XCTSkip(Self.notAuthorized)
+            }
+            XCTAssertFalse(
+                statusValue.contains("(noTarget)"),
+                "The queue click lost its recorded target, possibly because XCUITest activated Keeptide: \(statusValue)"
+            )
+            XCTFail("The queued click neither reached the host nor reported notPermitted: \(statusValue)")
+        }
+        Self.directPasteAuthorized = true
         assertOneCommandVReachedTheReceiver(app: app, host: host, closing: queue)
         XCTAssertEqual(text(of: host.staticTexts["ReceivedPasteSequence"]), "1\t⌘\tSynthetic alpha note")
     }
 
     // MARK: - Helpers
+
+    /// XCUITest activates an element's owning application before `XCUIElement.click()`. A real pointer click on the
+    /// nonactivating queue panel does not, and `QueueRowButton.mouseDown` must observe the host before dispatching.
+    /// Root the synthesized pointer in the already-frontmost host window, then offset to the queue row's live AX
+    /// screen frame so XCTest does not activate Keeptide as an automation prerequisite.
+    private func clickNonactivatingQueueRow(
+        _ row: XCUIElement,
+        through host: XCUIApplication,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) {
+        XCTAssertEqual(NSWorkspace.shared.frontmostApplication?.bundleIdentifier, Self.hostBundleIdentifier,
+                       file: file, line: line)
+
+        XCTAssertTrue(row.exists, file: file, line: line)
+        let rowFrame = row.frame
+        XCTAssertTrue(rowFrame.width.isFinite && rowFrame.height.isFinite, file: file, line: line)
+        XCTAssertGreaterThan(rowFrame.width, 1, file: file, line: line)
+        XCTAssertGreaterThan(rowFrame.height, 1, file: file, line: line)
+
+        let hostWindow = host.windows.firstMatch
+        XCTAssertTrue(hostWindow.exists, host.debugDescription, file: file, line: line)
+        let hostFrame = hostWindow.frame
+        XCTAssertTrue(hostFrame.width.isFinite && hostFrame.height.isFinite, file: file, line: line)
+        XCTAssertGreaterThan(hostFrame.width, 1, file: file, line: line)
+        XCTAssertGreaterThan(hostFrame.height, 1, file: file, line: line)
+
+        let rowCenter = CGPoint(x: rowFrame.midX, y: rowFrame.midY)
+        let offsetFromHostOrigin = CGVector(
+            dx: rowCenter.x - hostFrame.minX,
+            dy: rowCenter.y - hostFrame.minY
+        )
+        hostWindow.coordinate(withNormalizedOffset: .zero).withOffset(offsetFromHostOrigin).click()
+
+        XCTAssertEqual(NSWorkspace.shared.frontmostApplication?.bundleIdentifier, Self.hostBundleIdentifier,
+                       "The pointer click activated Keeptide instead of behaving like its nonactivating panel.",
+                       file: file, line: line)
+    }
 
     /// Launches Keeptide on a fresh test session, then the host on the same session so that it is in front, and opens
     /// the panel over the host's paste receiver with the synthetic hot key. Returns what Return does: the label of the

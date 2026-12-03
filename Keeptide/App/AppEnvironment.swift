@@ -233,9 +233,13 @@ final class AppEnvironment {
         settingsWindowController.show()
     }
 
-    func beginQueueShortcutTrial() {
-        pasteQueueShortcut = PasteQueueShortcut(session: captureSession)
+    func beginQueueShortcutTrial(onBindingStatusChange: ((PasteQueueShortcut.BindingStatus) -> Void)? = nil) {
+        let shortcut = PasteQueueShortcut(session: captureSession)
+        shortcut.onBindingStatusChange = onBindingStatusChange
+        pasteQueueShortcut = shortcut
     }
+
+    var queueShortcutBindingStatus: PasteQueueShortcut.BindingStatus? { pasteQueueShortcut?.bindingStatus }
 
     func showPasteQueue() {
         guard let coordinator = captureSession.pasteQueueCoordinator else { return }

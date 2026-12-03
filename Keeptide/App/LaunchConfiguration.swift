@@ -27,6 +27,9 @@ struct LaunchConfiguration: Sendable {
     /// `--manual-paste-qa`, for checking direct paste by hand: a throwaway library of harmless clips in place of the
     /// user's, and no recording. Debug builds only, and never under UI tests or XCTest.
     let shouldStartManualPasteQA: Bool
+    /// A signed, opt-in Debug run of the real queue shortcut against the native system-test host. It is valid only
+    /// with its own capture-test session and the explicit shortcut-trial flag, so it never opens the user's library.
+    let shouldStartPhysicalQueueQA: Bool
 
     init(arguments: [String], environment: [String: String]) {
         let isUITesting = arguments.contains("--ui-testing")
@@ -39,12 +42,21 @@ struct LaunchConfiguration: Sendable {
         shouldShowSettings = arguments.contains("--show-settings")
 
         #if DEBUG
-        captureTestSessionID = isUITesting ? (try? CaptureTestConfiguration.parse(arguments))?.id : nil
+        let isolatesPhysicalQueueQARequest = arguments.contains("--physical-queue-qa")
+            && !isUITesting && !isRunningTests
+        let requestsPhysicalQueueQA = isolatesPhysicalQueueQARequest
+            && arguments.contains("--queue-shortcut-trial")
+        captureTestSessionID = (isUITesting || requestsPhysicalQueueQA)
+            ? (try? CaptureTestConfiguration.parse(arguments))?.id : nil
+        shouldStartPhysicalQueueQA = requestsPhysicalQueueQA && captureTestSessionID != nil
         shouldCleanupCaptureTestSession = captureTestSessionID != nil && arguments.contains("--cleanup-capture-test-session")
-        shouldSeedSyntheticClips = captureTestSessionID != nil && arguments.contains("--seed-synthetic-clips")
+        shouldSeedSyntheticClips = isUITesting && captureTestSessionID != nil
+            && arguments.contains("--seed-synthetic-clips")
         shouldSeedSyntheticSnippets = shouldSeedSyntheticClips && arguments.contains("--seed-synthetic-snippets")
-        usesFakeTextRecognition = captureTestSessionID != nil && arguments.contains("--fake-text-recognition")
-        usesFakeLinkPreviews = captureTestSessionID != nil && arguments.contains("--fake-link-previews")
+        usesFakeTextRecognition = isUITesting && captureTestSessionID != nil
+            && arguments.contains("--fake-text-recognition")
+        usesFakeLinkPreviews = isUITesting && captureTestSessionID != nil
+            && arguments.contains("--fake-link-previews")
         shouldStartManualPasteQA = arguments.contains("--manual-paste-qa") && !isUITesting && !isRunningTests
         #else
         captureTestSessionID = nil
@@ -54,11 +66,16 @@ struct LaunchConfiguration: Sendable {
         usesFakeTextRecognition = false
         usesFakeLinkPreviews = false
         shouldStartManualPasteQA = false
+        shouldStartPhysicalQueueQA = false
+        let isolatesPhysicalQueueQARequest = false
         #endif
         shouldForceOnboarding = captureTestSessionID != nil && arguments.contains("--show-onboarding")
-        shouldUseEphemeralApplicationState = captureTestSessionID == nil && (isUITesting || isRunningTests)
+        shouldUseEphemeralApplicationState = captureTestSessionID == nil
+            && (isUITesting || isRunningTests || isolatesPhysicalQueueQARequest)
         shouldPresentOnboardingIfNeeded = !isRunningTests && !isUITesting && !shouldStartManualPasteQA
-        shouldInitializeCaptureSession = captureTestSessionID != nil || (!isRunningTests && !isUITesting)
+            && !isolatesPhysicalQueueQARequest
+        shouldInitializeCaptureSession = captureTestSessionID != nil
+            || (!isRunningTests && !isUITesting && !isolatesPhysicalQueueQARequest)
     }
 
     /// Where link previews come from: synthetic ones, which load nothing, for a UI test session that asks for them;

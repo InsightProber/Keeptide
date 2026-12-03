@@ -27,16 +27,24 @@ private final class SyntheticHostView: NSView {
     private let receivedPasteModifiersLabel = NSTextField(labelWithString: "")
     private let receivedPasteSequenceLabel = NSTextField(wrappingLabelWithString: "")
     private let hostWindowNumberLabel = NSTextField(labelWithString: "")
+    private let physicalStatusLabel = NSTextField(wrappingLabelWithString: "")
+    private weak var directPasteReceiver: DirectPasteReceiverView?
+    private var physicalStatusTimer: Timer?
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
 
-        let title = NSTextField(labelWithString: "Synthetic System Test Host")
+        let title = NSTextField(labelWithString: harness.isPhysicalQueueQA
+            ? "Keeptide · 队列物理 ⌘V 验收" : "Synthetic System Test Host")
         title.font = .preferredFont(forTextStyle: .title2)
         let explanation = NSTextField(
-            wrappingLabelWithString: "Every pasteboard action below uses Keeptide's isolated named test pasteboard."
+            wrappingLabelWithString: harness.isPhysicalQueueQA
+                ? "保持此窗口在前台并将光标留在下方接收框。依次：短按 ⌘V、按住后松开 ⌘V、再短按 ⌘V；预期 A、C、C。最后一次证明队列退出后已恢复系统粘贴。"
+                : "Every pasteboard action below uses Keeptide's isolated named test pasteboard."
         )
         explanation.textColor = .secondaryLabelColor
+        physicalStatusLabel.setAccessibilityIdentifier("PhysicalQueueQAStatus")
+        physicalStatusLabel.textColor = .secondaryLabelColor
 
         let input = NSTextField(string: "")
         input.placeholderString = "Synthetic keyboard input target"
@@ -83,19 +91,16 @@ private final class SyntheticHostView: NSView {
         receivedTextLabel.setAccessibilityIdentifier("ReceivedSyntheticText")
         let pasteReceiver = makePasteReceiver()
 
-        let stack = NSStackView(views: [
-            title,
-            explanation,
-            input,
-            buttonRow,
-            alternateButton,
-            inspectButton,
-            dropContainer,
-            statusLabel,
-            detailsLabel,
-            receivedTextLabel,
-            pasteReceiver,
-        ])
+        let arrangedViews: [NSView]
+        if harness.isPhysicalQueueQA {
+            arrangedViews = [title, explanation, physicalStatusLabel, pasteReceiver]
+        } else {
+            arrangedViews = [
+                title, explanation, input, buttonRow, alternateButton, inspectButton, dropContainer,
+                statusLabel, detailsLabel, receivedTextLabel, pasteReceiver,
+            ]
+        }
+        let stack = NSStackView(views: arrangedViews)
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 12
@@ -109,6 +114,13 @@ private final class SyntheticHostView: NSView {
             dropContainer.widthAnchor.constraint(equalTo: stack.widthAnchor),
             pasteReceiver.widthAnchor.constraint(equalTo: stack.widthAnchor),
         ])
+        if harness.isPhysicalQueueQA {
+            harness.preparePhysicalQueueQA()
+            refreshPhysicalStatus()
+            physicalStatusTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated { self?.refreshPhysicalStatus() }
+            }
+        }
     }
 
     @available(*, unavailable)
@@ -119,12 +131,26 @@ private final class SyntheticHostView: NSView {
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         hostWindowNumberLabel.stringValue = window.map { String($0.windowNumber) } ?? ""
+        if harness.isPhysicalQueueQA, let directPasteReceiver {
+            DispatchQueue.main.async { [weak self, weak directPasteReceiver] in
+                guard let self, let directPasteReceiver else { return }
+                self.window?.makeFirstResponder(directPasteReceiver)
+            }
+        }
+    }
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        if newWindow == nil {
+            physicalStatusTimer?.invalidate()
+            physicalStatusTimer = nil
+        }
+        super.viewWillMove(toWindow: newWindow)
     }
 
     /// Below the pasteboard controls: a text area that takes ⌘V from this session's named pasteboard, a password
     /// field for the secure input check, and what the text area last received.
     private func makePasteReceiver() -> NSView {
-        let title = NSTextField(labelWithString: "Paste Receiver")
+        let title = NSTextField(labelWithString: harness.isPhysicalQueueQA ? "实际接收记录" : "Paste Receiver")
         title.font = .preferredFont(forTextStyle: .headline)
 
         let scrollView = DirectPasteReceiverView.scrollableTextView()
@@ -135,9 +161,10 @@ private final class SyntheticHostView: NSView {
         receiver.isRichText = false
         receiver.font = .systemFont(ofSize: NSFont.systemFontSize)
         receiver.setAccessibilityIdentifier("DirectPasteReceiver")
-        receiver.onPaste = { [weak self] modifiers in
+        directPasteReceiver = receiver
+        receiver.onPaste = { [weak self, weak receiver] modifiers in
             guard let self else { return "" }
-            let text = harness.receivePaste(modifiers: modifiers)
+            let text = harness.receivePaste(modifiers: modifiers, windowNumber: receiver?.window?.windowNumber)
             refreshStatus()
             return text
         }
@@ -152,8 +179,10 @@ private final class SyntheticHostView: NSView {
         receivedPasteSequenceLabel.setAccessibilityIdentifier("ReceivedPasteSequence")
         hostWindowNumberLabel.setAccessibilityIdentifier("HostWindowNumber")
         let grid = NSGridView(views: [
-            [caption("Pastes received"), receivedPasteCountLabel, caption("Modifiers"), receivedPasteModifiersLabel],
-            [caption("Last paste"), receivedPasteTextLabel, caption("Window number"), hostWindowNumberLabel],
+            [caption(harness.isPhysicalQueueQA ? "已接收" : "Pastes received"), receivedPasteCountLabel,
+             caption(harness.isPhysicalQueueQA ? "修饰键" : "Modifiers"), receivedPasteModifiersLabel],
+            [caption(harness.isPhysicalQueueQA ? "最后文本" : "Last paste"), receivedPasteTextLabel,
+             caption(harness.isPhysicalQueueQA ? "窗口号" : "Window number"), hostWindowNumberLabel],
         ])
         grid.rowSpacing = 6
         grid.columnSpacing = 8
@@ -200,5 +229,9 @@ private final class SyntheticHostView: NSView {
         receivedPasteSequenceLabel.stringValue = harness.receivedPastes.enumerated().map { index, paste in
             "\(index + 1)\t\(paste.modifiers)\t\(paste.text)"
         }.joined(separator: "\n")
+    }
+
+    private func refreshPhysicalStatus() {
+        physicalStatusLabel.stringValue = harness.physicalQueueStatus()
     }
 }

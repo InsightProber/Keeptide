@@ -129,6 +129,29 @@ final class CaptureSession {
     }
 
     #if DEBUG
+    /// Builds the two real, store-backed queue entries used by the opt-in physical Command-V acceptance run. The
+    /// capture-test library is already isolated, and these memos therefore never appear in ordinary user state.
+    func preparePhysicalQueueQA() async -> Bool {
+        guard isReady, let library = libraryService, let queue = pasteQueue, queue.entries.isEmpty else { return false }
+        do {
+            for value in ["A", "C"] {
+                let ref = try await library.create(MemoDraft(title: "Physical Queue \(value)", body: value))
+                let snapshot = try await library.editingSnapshot(ref)
+                queue.enqueue(PasteQueueEntry(
+                    storeIdentity: queue.storeIdentity, ref: ref, expectedKind: .text,
+                    expectedMemoKind: snapshot.kind, memoFingerprint: snapshot.memoFingerprint,
+                    displayTitle: value, source: .manual
+                ))
+            }
+            return queue.entries.map(\.displayTitle) == ["A", "C"]
+        } catch {
+            queue.clear()
+            return false
+        }
+    }
+    #endif
+
+    #if DEBUG
     /// Opens a manual paste QA library without choosing from launch flags, as a test does. It is the only library a
     /// test can open directly: the user's library records the general clipboard. It copies to the clipboard the
     /// session was made with, if any, which a test gives it, and otherwise to the general one.
@@ -156,6 +179,9 @@ final class CaptureSession {
                     if FileManager.default.fileExists(atPath: directory.path) { try FileManager.default.removeItem(at: directory) }
                     defaults.removePersistentDomain(forName: configuration.preferencesSuite)
                     board.releaseGlobally()
+                    #if DEBUG
+                    configuration.releasePhysicalQueueQAPasteboards()
+                    #endif
                     message = "Test session removed"
                     return
                 }

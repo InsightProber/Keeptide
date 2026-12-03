@@ -63,6 +63,28 @@ final class CaptureSessionTests: XCTestCase {
         XCTAssertEqual(changes.count, 2)
     }
 
+    func testPhysicalQueueQAPreparesOnlyStoreBackedAAndCEntries() async throws {
+        let configuration = try makeIsolatedSession()
+        let session = CaptureSession()
+        await session.initialize(testSessionID: configuration.id)
+
+        let prepared = await session.preparePhysicalQueueQA()
+        XCTAssertTrue(prepared)
+        let queue = try XCTUnwrap(session.pasteQueue)
+        XCTAssertEqual(queue.entries.map(\.displayTitle), ["A", "C"])
+        XCTAssertEqual(queue.entries.map(\.expectedMemoKind), [.plainText, .plainText])
+        let library = try XCTUnwrap(session.libraryService)
+        var bodies: [String?] = []
+        for entry in queue.entries {
+            bodies.append(try await library.editingSnapshot(entry.ref).body)
+        }
+        XCTAssertEqual(bodies, ["A", "C"])
+        let duplicate = await session.preparePhysicalQueueQA()
+        XCTAssertFalse(duplicate, "A second call must not duplicate an active queue")
+
+        await session.shutdown()
+    }
+
     func testQueueRefusesAMemoWhoseKindAndFingerprintChangedWithoutWritingClipboard() async throws {
         let configuration = try makeIsolatedSession()
         let session = CaptureSession()
