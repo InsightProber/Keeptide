@@ -236,13 +236,13 @@ final class PasteService {
         return front?.isFinder == true ? nil : front
     }
 
-    /// In the isolated shortcut trial, send directly to the already revalidated process so our own simulated
-    /// Command-V does not pass through the global binding.
-    var usesQueueShortcutDelivery = false
-    var queueShortcutCanSend: Bool {
-        guard system.canPostEvents(), !system.isSecureInputEnabled(),
-              let target = currentExternalTarget() else { return false }
-        return directPasteOnlyTo == nil || directPasteOnlyTo == target.bundleIdentifier
+    /// While Keeptide owns Command-V, send to the revalidated process so the posted event cannot reenter the binding.
+    var isQueueShortcutRegistered: @MainActor () -> Bool = { false }
+    func queueShortcutFallback(for target: PasteTarget?) -> DirectPasteFallback? {
+        guard system.canPostEvents() else { return .notPermitted }
+        guard let target else { return .noTarget }
+        if let directPasteOnlyTo, directPasteOnlyTo != target.bundleIdentifier { return .testSessionTarget }
+        return system.isSecureInputEnabled() ? .secureInput : nil
     }
 
     /// A session with a target recorded earlier, or none. The system is not asked.
@@ -500,7 +500,7 @@ final class PasteService {
         case .paste(let target):
             // Resolved again here, after `dismiss`: the keyboard layout can change while the panel hides.
             guard let keyCode = system.commandVKeyCode() else { return .copiedInstead(.cannotSendKeystroke) }
-            let sent = usesQueueShortcutDelivery
+            let sent = isQueueShortcutRegistered()
                 ? system.postQueueCommandV(keyCode, target.processIdentifier)
                 : system.postCommandV(keyCode)
             guard sent else {

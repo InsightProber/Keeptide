@@ -52,7 +52,7 @@ final class PasteGuardTests: XCTestCase {
             return true
         }
         let paste = fixture.service(system: system)
-        paste.usesQueueShortcutDelivery = true
+        paste.isQueueShortcutRegistered = { true }
         let target = paste.beginSession()
         let sent = await paste.execute(request(ref, target, dismiss: {}))
         XCTAssertEqual(sent, .dispatched(.textEdit))
@@ -63,6 +63,27 @@ final class PasteGuardTests: XCTestCase {
         XCTAssertEqual(changed, .copiedInstead(.targetChanged))
         XCTAssertEqual(destinations.count, 1)
         XCTAssertTrue(fake.sent.isEmpty)
+    }
+
+    func testEndingTheQueueBeforeSendingRestoresOrdinaryPasteDelivery() async throws {
+        let (fixture, ref) = try await makeFixture()
+        let fake = FakeDirectPasteSystem()
+        var system = fake.system
+        var directedSends = 0
+        system.postQueueCommandV = { _, _ in
+            directedSends += 1
+            return true
+        }
+        let paste = fixture.service(system: system)
+        var registered = true
+        paste.isQueueShortcutRegistered = { registered }
+        let target = paste.beginSession()
+        let outcome = await paste.execute(request(ref, target, dismiss: { registered = false }))
+
+        XCTAssertFalse(registered)
+        XCTAssertEqual(outcome, .dispatched(.textEdit))
+        XCTAssertEqual(fake.sent, [9])
+        XCTAssertEqual(directedSends, 0)
     }
 
     func testReturnDownJustBeforeThePanelHidesCopiesInstead() async throws {
