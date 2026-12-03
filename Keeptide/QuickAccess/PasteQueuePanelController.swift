@@ -376,15 +376,20 @@ final class PasteQueuePanelController: NSWindowController, NSWindowDelegate {
     switch queue.phase {
     case .paused(.copiedInstead(let fallback), let entryID):
       nextCard.isHidden = true
-      let title =
-        fallback == .targetChanged
-        ? WorkflowText.value("Target window changed", "目标窗口已改变")
-        : WorkflowText.value("Copied, not sent", "已复制但未发送")
+      let title: String
+      switch fallback {
+      case .targetChanged:
+        title = WorkflowText.value("Target window changed", "目标窗口已改变")
+      case .notPermitted:
+        title = WorkflowText.value("Direct Paste permission needed", "需要直接粘贴权限")
+      default:
+        title = WorkflowText.value("Copied, not sent", "已复制但未发送")
+      }
       let name =
         entries.first(where: { $0.id == entryID })?.displayTitle
         ?? WorkflowText.value("This item", "此项")
       recoveryAlert.configure(
-        title: title,
+        title: title, titleIdentifier: fallback == .notPermitted ? "PasteQueuePermissionNeeded" : nil,
         message: WorkflowText.value(
           "\(name) was copied to the clipboard but was not sent. It remains in the queue.",
           "\(name) 已复制到剪贴板，但没有发送。该项仍保留在队列中。"))
@@ -878,7 +883,8 @@ private final class QueueRecoveryAlertView: NSView {
     ])
   }
   required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
-  func configure(title: String, message: String) {
+  func configure(title: String, titleIdentifier: String? = nil, message: String) {
+    titleLabel.setAccessibilityIdentifier(titleIdentifier ?? "PasteQueueRecoveryTitle")
     titleLabel.stringValue = title
     messageLabel.stringValue = message
   }

@@ -132,7 +132,7 @@ final class DirectPasteHostUITests: XCTestCase {
             XCTContext.runActivity(named: "Queue result: \(statusValue)") { _ in }
             XCTAssertEqual(text(of: count), "0")
             XCTAssertTrue(queued.exists, queue.debugDescription)
-            if statusValue == "Copied instead (notPermitted). Paste manually, then confirm or resume." {
+            if queue.staticTexts["PasteQueuePermissionNeeded"].exists {
                 Self.directPasteAuthorized = false
                 throw XCTSkip(Self.notAuthorized)
             }
