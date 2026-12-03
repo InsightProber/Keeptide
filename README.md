@@ -115,10 +115,13 @@ Keeptide needs **macOS 26 or later** on **Apple silicon**.
    it yourself.
 6. **Optional: turn on direct paste.** Choose **Enable Direct Paste…** from the
    actions menu (⌘K), or **Turn On Direct Paste…** in **Settings › General**,
-   then allow Keeptide in **System Settings › Privacy & Security ›
-   Accessibility** (**Device Control and Data Access** on macOS 27) and reopen
-   Keeptide. **Settings › General** shows whether direct paste is on. Keeptide
-   sends the paste; it cannot confirm that the app received it.
+   and follow the macOS permission prompt. On macOS 27.3 or later, select
+   Keeptide under **System & App Protection Override**, then choose only the
+   apps you want Keeptide to paste into. On macOS 27.0–27.2, use **Device Control
+   and Data Access**; on earlier versions, use **Accessibility**. Reopen
+   Keeptide after granting access. **Settings › General** shows whether direct
+   paste is on. Keeptide sends the paste; it cannot confirm that the app
+   received it.
 
 ### Quick access keys
 
@@ -301,9 +304,9 @@ notices. **These are ad-hoc-signed test builds, not Developer ID-signed or
 notarized releases.** Packaging does not enable iCloud. macOS treats each newly
 installed test build as a different app, so an earlier build's Accessibility
 access does not carry over: if **Settings › General** says direct paste is off
-although Keeptide is on in the Accessibility list (**Device Control and Data
-Access** on macOS 27), remove it from the list with −, add it again with + and
-reopen Keeptide.
+for a newly installed build, use **Turn On Direct Paste…** again and follow the
+permission prompt for that build. On macOS 27.3 or later, select only the apps
+that build needs to paste into.
 
 - Publishing a GitHub Release, tagged like `v0.1.0` or `v0.1.0-rc.1` on a
   commit already in `main`, makes the **Release DMG** workflow attach the disk

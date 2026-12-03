@@ -6665,11 +6665,9 @@ final class AppLaunchTests: XCTestCase {
         XCTAssertFalse(panel.isSessionOpen)
         let alert = try XCTUnwrap(alerts.last)
         XCTAssertEqual(alert.messageText, "Turn On Direct Paste")
-        let settings = DirectPasteSettingsLocation.path()
         XCTAssertEqual(alert.informativeText, """
-            Keeptide pastes by sending ⌘V to the app you were using. Allow Keeptide in \(settings), then quit and \
-            reopen Keeptide. If Keeptide is already on there, remove it from the list with − and add it again with + \
-            before reopening.
+            Keeptide pastes by sending ⌘V to the app you were using. \
+            \(DirectPasteSettingsLocation.setupInstructions())
             """)
         XCTAssertEqual(alert.buttons.map(\.title), ["Open System Settings", "Cancel"])
         XCTAssertEqual(alert.buttons.first?.keyEquivalent, "\r", "Open System Settings is the default")

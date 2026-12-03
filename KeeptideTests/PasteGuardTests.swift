@@ -262,13 +262,32 @@ final class PasteGuardTests: XCTestCase {
     }
 
     func testSettingsLocationNamesTheListThisMacOSShows() {
-        XCTAssertEqual(DirectPasteSettingsLocation.path(macOSMajorVersion: 26),
+        XCTAssertEqual(DirectPasteSettingsLocation.path(macOSVersion: .init(majorVersion: 26, minorVersion: 9,
+                                                                            patchVersion: 0)),
                        "System Settings › Privacy & Security › Accessibility")
-        // From macOS 27 on, System Settings calls the same list Device Control and Data Access.
-        XCTAssertEqual(DirectPasteSettingsLocation.path(macOSMajorVersion: 27),
+        XCTAssertEqual(DirectPasteSettingsLocation.path(macOSVersion: .init(majorVersion: 27, minorVersion: 2,
+                                                                            patchVersion: 0)),
                        "System Settings › Privacy & Security › Device Control and Data Access")
-        XCTAssertEqual(DirectPasteSettingsLocation.path(macOSMajorVersion: 28),
-                       "System Settings › Privacy & Security › Device Control and Data Access")
+        XCTAssertEqual(DirectPasteSettingsLocation.path(macOSVersion: .init(majorVersion: 27, minorVersion: 3,
+                                                                            patchVersion: 0)),
+                       "System Settings › Privacy & Security › System & App Protection Override")
+        XCTAssertEqual(DirectPasteSettingsLocation.path(macOSVersion: .init(majorVersion: 28, minorVersion: 0,
+                                                                            patchVersion: 0)),
+                       "System Settings › Privacy & Security › System & App Protection Override")
+    }
+
+    func testSettingsGuidanceLimitsModernAccessWithoutRemovingAnExistingGrant() {
+        let modern = OperatingSystemVersion(majorVersion: 27, minorVersion: 3, patchVersion: 0)
+        XCTAssertEqual(DirectPasteSettingsLocation.setupInstructions(macOSVersion: modern), """
+            In System Settings › Privacy & Security › System & App Protection Override, select Keeptide when \
+            macOS asks, choose only the apps you want Keeptide to paste into, then quit and reopen Keeptide.
+            """)
+
+        let legacy = OperatingSystemVersion(majorVersion: 27, minorVersion: 2, patchVersion: 0)
+        XCTAssertEqual(DirectPasteSettingsLocation.setupInstructions(macOSVersion: legacy), """
+            Allow Keeptide in System Settings › Privacy & Security › Device Control and Data Access, then quit \
+            and reopen Keeptide.
+            """)
     }
 
     func testUnresolvedKeyCopiesInstead() async throws {

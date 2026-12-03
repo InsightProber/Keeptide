@@ -35,12 +35,34 @@ enum DirectPasteAccessState: Equatable, Sendable {
     }
 }
 
-/// Where System Settings lists the apps that may send keystrokes, named as this Mac shows it. macOS 27 renamed the
-/// Accessibility list under Privacy & Security to Device Control and Data Access; the settings link still opens it.
+/// Where System Settings lists apps that may send keystrokes, and the least-privilege setup this Mac shows. macOS
+/// 27.0–27.2 called the list Device Control and Data Access. From 27.3, non-assistive control belongs under System &
+/// App Protection Override, where a person can restrict Keeptide to only the apps they want it to paste into.
 enum DirectPasteSettingsLocation {
-    static func path(macOSMajorVersion: Int = ProcessInfo.processInfo.operatingSystemVersion.majorVersion) -> String {
-        let list = macOSMajorVersion >= 27 ? "Device Control and Data Access" : "Accessibility"
+    static func path(macOSVersion: OperatingSystemVersion = ProcessInfo.processInfo.operatingSystemVersion) -> String {
+        let list: String
+        if usesSystemAppProtectionOverride(macOSVersion) {
+            list = "System & App Protection Override"
+        } else if macOSVersion.majorVersion >= 27 {
+            list = "Device Control and Data Access"
+        } else {
+            list = "Accessibility"
+        }
         return "System Settings › Privacy & Security › \(list)"
+    }
+
+    static func setupInstructions(
+        macOSVersion: OperatingSystemVersion = ProcessInfo.processInfo.operatingSystemVersion
+    ) -> String {
+        if usesSystemAppProtectionOverride(macOSVersion) {
+            return "In \(path(macOSVersion: macOSVersion)), select Keeptide when macOS asks, choose only the apps "
+                + "you want Keeptide to paste into, then quit and reopen Keeptide."
+        }
+        return "Allow Keeptide in \(path(macOSVersion: macOSVersion)), then quit and reopen Keeptide."
+    }
+
+    private static func usesSystemAppProtectionOverride(_ version: OperatingSystemVersion) -> Bool {
+        version.majorVersion > 27 || (version.majorVersion == 27 && version.minorVersion >= 3)
     }
 }
 
