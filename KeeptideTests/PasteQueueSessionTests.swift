@@ -401,6 +401,11 @@ final class PasteQueueSessionTests: XCTestCase {
         XCTAssertEqual(buttons.count, 1, "Copy, remove and ordering controls belong in menus, not every row")
         XCTAssertGreaterThanOrEqual(paste.frame.width, 280)
         XCTAssertGreaterThanOrEqual(paste.frame.height, 52)
+        for row in document.arrangedSubviews.prefix(2) {
+            let kindIcon = try XCTUnwrap(row.subviews.compactMap { $0 as? NSImageView }.first)
+            XCTAssertEqual(row.bounds.maxX - kindIcon.frame.maxX, 10, accuracy: 1,
+                           "Short and long titles must keep the type icon aligned at the trailing edge.")
+        }
 
         let next = try XCTUnwrap(allViews(in: content).first {
             $0.accessibilityIdentifier() == "PasteQueueNext"

@@ -143,6 +143,7 @@ final class PasteQueuePanelController: NSWindowController, NSWindowDelegate {
   private func configureHeader() {
     header.orientation = .horizontal
     header.alignment = .centerY
+    header.distribution = .fill
     header.spacing = 8
     // Keep the compact full-size title bar draggable without letting its close button cover the queue title.
     header.edgeInsets = NSEdgeInsets(top: 0, left: 24, bottom: 0, right: 0)
@@ -162,6 +163,7 @@ final class PasteQueuePanelController: NSWindowController, NSWindowDelegate {
     countLabel.setAccessibilityIdentifier("PasteQueueCount")
     header.addArrangedSubview(countLabel)
     let dragHandle = QueueDragHandleView()
+    dragHandle.setContentHuggingPriority(.init(1), for: .horizontal)
     dragHandle.setAccessibilityIdentifier("PasteQueueDragHandle")
     dragHandle.widthAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
     dragHandle.heightAnchor.constraint(equalToConstant: 30).isActive = true
@@ -761,12 +763,16 @@ private final class QueueRowButton: NSButton {
       entry.expectedMemoKind == .promptTemplate ? .systemPurple : .secondaryLabelColor
     icon.setContentHuggingPriority(.required, for: .horizontal)
     icon.setContentCompressionResistancePriority(.required, for: .horizontal)
-    row.addArrangedSubview(icon)
+    icon.translatesAutoresizingMaskIntoConstraints = false
+    addSubview(icon)
     addSubview(row)
     NSLayoutConstraint.activate([
       row.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
-      row.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
+      row.trailingAnchor.constraint(equalTo: icon.leadingAnchor, constant: -9),
       row.centerYAnchor.constraint(equalTo: centerYAnchor),
+      icon.widthAnchor.constraint(equalToConstant: 18),
+      icon.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
+      icon.centerYAnchor.constraint(equalTo: centerYAnchor),
     ])
   }
 
