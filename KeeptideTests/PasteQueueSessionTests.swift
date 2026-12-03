@@ -635,10 +635,53 @@ final class PasteQueueSessionTests: XCTestCase {
         }
 
         let toast = try XCTUnwrap(panel.completionFeedbackWindow)
+        XCTAssertFalse(toast.canBecomeKey)
+        XCTAssertFalse(toast.canBecomeMain)
+        XCTAssertTrue(toast.ignoresMouseEvents)
         XCTAssertEqual(toast.accessibilityLabel(), WorkflowText.value(
             "Queue complete · System ⌘V restored",
             "本次队列已完成 · 已恢复系统 ⌘V"
         ))
+        XCTAssertEqual(toast.frame.width, 326, accuracy: 0.5)
+        XCTAssertLessThanOrEqual(toast.frame.height, 250)
+        let completionViews = allViews(in: try XCTUnwrap(toast.contentView))
+        XCTAssertTrue(completionViews.contains {
+            $0.accessibilityIdentifier() == "PasteQueueCompletionTitle"
+                && $0.accessibilityLabel() == WorkflowText.value("Paste Queue", "粘贴队列")
+        })
+        XCTAssertTrue(completionViews.contains {
+            $0.accessibilityIdentifier() == "PasteQueueCompletionMessage"
+                && $0.accessibilityLabel() == WorkflowText.value("Queue complete", "本次队列已完成")
+        })
+        XCTAssertTrue(completionViews.contains {
+            $0.accessibilityIdentifier() == "PasteQueueCompletionDetail"
+                && $0.accessibilityLabel() == WorkflowText.value(
+                    "No items remain in the queue.",
+                    "队列现在为空，可以继续正常粘贴。"
+                )
+        })
+        XCTAssertTrue(completionViews.contains {
+            $0.accessibilityIdentifier() == "PasteQueueCompletionSystemPaste"
+                && $0.accessibilityLabel() == WorkflowText.value(
+                    "Normal system ⌘V restored",
+                    "系统普通 ⌘V 已恢复"
+                )
+        })
+        for identifier in ["PasteQueueCompletionMessage", "PasteQueueCompletionDetail"] {
+            let view = try XCTUnwrap(completionViews.first {
+                $0.accessibilityIdentifier() == identifier
+            })
+            let frame = view.convert(view.bounds, to: toast.contentView)
+            XCTAssertEqual(frame.midX, toast.contentView?.bounds.midX ?? 0, accuracy: 1)
+        }
+        for identifier in ["PasteQueueCompletionTopSeparator", "PasteQueueCompletionBottomSeparator"] {
+            let view = try XCTUnwrap(completionViews.first {
+                $0.accessibilityIdentifier() == identifier
+            })
+            let frame = view.convert(view.bounds, to: toast.contentView)
+            XCTAssertEqual(frame.minX, 0, accuracy: 1)
+            XCTAssertEqual(frame.maxX, toast.contentView?.bounds.maxX ?? 0, accuracy: 1)
+        }
         if ProcessInfo.processInfo.environment["KEEPTIDE_SNAPSHOT_DIR"] != nil {
             let png = try await WorkflowWindowSnapshot.png(of: toast)
             let attachment = XCTAttachment(data: png, uniformTypeIdentifier: "public.png")
@@ -647,6 +690,8 @@ final class PasteQueueSessionTests: XCTestCase {
             add(attachment)
             XCTAssertGreaterThan(png.count, 1_000)
         }
+        try await Task.sleep(for: .milliseconds(2_100))
+        XCTAssertFalse(toast.isVisible)
     }
 
     func testConfirmedTerminalCommandStillChecksReturnBeforeSendingOrRemoving() async throws {

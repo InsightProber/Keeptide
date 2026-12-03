@@ -7,7 +7,7 @@ final class PasteQueuePanelController: NSWindowController, NSWindowDelegate {
 
   private let coordinator: PasteQueueCoordinator
   private let onAdd: @MainActor () -> Void
-  private let completionToast = CopyToastController(duration: .seconds(2))
+  private let completionFeedback = QueueCompletionFeedbackController(duration: .seconds(2))
   private let root = NSStackView()
   private let header = QueueHeaderStackView()
   private let countLabel = CapsuleLabel()
@@ -72,7 +72,7 @@ final class PasteQueuePanelController: NSWindowController, NSWindowDelegate {
 
   required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
-  var completionFeedbackWindow: NSWindow? { completionToast.window }
+  var completionFeedbackWindow: NSWindow? { completionFeedback.window }
 
   func show() {
     guard let window else { return }
@@ -389,7 +389,8 @@ final class PasteQueuePanelController: NSWindowController, NSWindowDelegate {
         entries.first(where: { $0.id == entryID })?.displayTitle
         ?? WorkflowText.value("This item", "此项")
       recoveryAlert.configure(
-        title: title, titleIdentifier: fallback == .notPermitted ? "PasteQueuePermissionNeeded" : nil,
+        title: title,
+        titleIdentifier: fallback == .notPermitted ? "PasteQueuePermissionNeeded" : nil,
         message: WorkflowText.value(
           "\(name) was copied to the clipboard but was not sent. It remains in the queue.",
           "\(name) 已复制到剪贴板，但没有发送。该项仍保留在队列中。"))
@@ -605,7 +606,7 @@ final class PasteQueuePanelController: NSWindowController, NSWindowDelegate {
     rebuild()
     restoreAfterDeliveryIfNeeded()
     if completedLastPaste, let frame = window?.frame {
-      completionToast.show(
+      completionFeedback.show(
         WorkflowText.value("Queue complete · System ⌘V restored", "本次队列已完成 · 已恢复系统 ⌘V"),
         centeredOn: frame
       )
@@ -686,6 +687,220 @@ final class PasteQueuePanelController: NSWindowController, NSWindowDelegate {
     self.reviewUseID = nil
     rebuild()
   }
+}
+
+@MainActor
+private final class QueueCompletionFeedbackController {
+  private let duration: Duration
+  private var panel: QueueCompletionPanel?
+  private var hiding: Task<Void, Never>?
+
+  var window: NSWindow? { panel }
+
+  init(duration: Duration) {
+    self.duration = duration
+  }
+
+  func show(_ announcement: String, centeredOn frame: NSRect) {
+    let panel = panel ?? QueueCompletionPanel()
+    self.panel = panel
+    panel.setAccessibilityLabel(announcement)
+    panel.setFrame(
+      NSRect(
+        x: frame.midX - panel.frame.width / 2,
+        y: frame.midY - panel.frame.height / 2,
+        width: panel.frame.width,
+        height: panel.frame.height),
+      display: true)
+    panel.orderFrontRegardless()
+    NSAccessibility.post(
+      element: panel,
+      notification: .announcementRequested,
+      userInfo: [
+        .announcement: announcement,
+        .priority: NSAccessibilityPriorityLevel.high.rawValue,
+      ])
+    hiding?.cancel()
+    hiding = Task { [weak self, duration] in
+      try? await Task.sleep(for: duration)
+      guard !Task.isCancelled else { return }
+      self?.panel?.orderOut(nil)
+    }
+  }
+}
+
+@MainActor
+private final class QueueCompletionPanel: NSPanel {
+  init() {
+    super.init(
+      contentRect: NSRect(x: 0, y: 0, width: 326, height: 246),
+      styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: true)
+    isFloatingPanel = true
+    level = .floating
+    ignoresMouseEvents = true
+    hasShadow = true
+    isOpaque = false
+    backgroundColor = .clear
+    hidesOnDeactivate = false
+    animationBehavior = .none
+    collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
+    setAccessibilityIdentifier("PasteQueueCompletionPanel")
+    contentView = makeContent()
+  }
+
+  required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+  override var canBecomeKey: Bool { false }
+  override var canBecomeMain: Bool { false }
+
+  private func makeContent() -> NSView {
+    let background = QueuePanelBackgroundView(frame: .zero)
+    background.layer?.cornerRadius = 16
+    background.layer?.masksToBounds = true
+
+    let root = NSStackView()
+    root.orientation = .vertical
+    root.alignment = .centerX
+    root.spacing = 0
+    root.translatesAutoresizingMaskIntoConstraints = false
+    background.addSubview(root)
+
+    let header = NSStackView()
+    header.orientation = .horizontal
+    header.alignment = .centerY
+    header.spacing = 8
+    header.edgeInsets = NSEdgeInsets(top: 0, left: 16, bottom: 0, right: 16)
+    let stackIcon = symbolView("square.stack.3d.up.fill", pointSize: 15)
+    stackIcon.contentTintColor = .systemGreen
+    header.addArrangedSubview(stackIcon)
+    let title = label(
+      WorkflowText.value("Paste Queue", "粘贴队列"), size: 15, weight: .semibold,
+      identifier: "PasteQueueCompletionTitle")
+    header.addArrangedSubview(title)
+    header.addArrangedSubview(NSView())
+    root.addArrangedSubview(header)
+    let topSeparator = separator(identifier: "PasteQueueCompletionTopSeparator")
+    root.addArrangedSubview(topSeparator)
+
+    let body = NSStackView()
+    body.orientation = .vertical
+    body.alignment = .centerX
+    body.spacing = 6
+    body.edgeInsets = NSEdgeInsets(top: 18, left: 18, bottom: 15, right: 18)
+    let checkCircle = QueueCompletionCheckView()
+    body.addArrangedSubview(checkCircle)
+    NSLayoutConstraint.activate([
+      checkCircle.widthAnchor.constraint(equalToConstant: 44),
+      checkCircle.heightAnchor.constraint(equalToConstant: 44),
+    ])
+    let message = label(
+      WorkflowText.value("Queue complete", "本次队列已完成"), size: 15, weight: .semibold,
+      identifier: "PasteQueueCompletionMessage")
+    message.alignment = .center
+    body.addArrangedSubview(message)
+    let detail = label(
+      WorkflowText.value(
+        "No items remain in the queue.",
+        "队列现在为空，可以继续正常粘贴。"),
+      size: 12, weight: .regular, identifier: "PasteQueueCompletionDetail")
+    detail.textColor = .secondaryLabelColor
+    detail.alignment = .center
+    detail.maximumNumberOfLines = 2
+    detail.lineBreakMode = .byWordWrapping
+    body.addArrangedSubview(detail)
+    root.addArrangedSubview(body)
+    let bottomSeparator = separator(identifier: "PasteQueueCompletionBottomSeparator")
+    root.addArrangedSubview(bottomSeparator)
+
+    let footer = NSStackView()
+    footer.orientation = .horizontal
+    footer.alignment = .centerY
+    footer.spacing = 7
+    footer.edgeInsets = NSEdgeInsets(top: 0, left: 16, bottom: 0, right: 16)
+    let footerCheck = symbolView("checkmark", pointSize: 11)
+    footerCheck.contentTintColor = .systemGreen
+    footer.addArrangedSubview(footerCheck)
+    let restored = label(
+      WorkflowText.value("Normal system ⌘V restored", "系统普通 ⌘V 已恢复"), size: 12,
+      weight: .medium, identifier: "PasteQueueCompletionSystemPaste")
+    restored.textColor = .systemGreen
+    footer.addArrangedSubview(restored)
+    footer.addArrangedSubview(NSView())
+    root.addArrangedSubview(footer)
+
+    NSLayoutConstraint.activate([
+      root.leadingAnchor.constraint(equalTo: background.leadingAnchor),
+      root.trailingAnchor.constraint(equalTo: background.trailingAnchor),
+      root.topAnchor.constraint(equalTo: background.topAnchor),
+      root.bottomAnchor.constraint(equalTo: background.bottomAnchor),
+      header.widthAnchor.constraint(equalTo: root.widthAnchor),
+      header.heightAnchor.constraint(equalToConstant: 49),
+      topSeparator.widthAnchor.constraint(equalTo: root.widthAnchor),
+      body.widthAnchor.constraint(equalTo: root.widthAnchor),
+      body.heightAnchor.constraint(equalToConstant: 149),
+      checkCircle.centerXAnchor.constraint(equalTo: background.centerXAnchor),
+      message.centerXAnchor.constraint(equalTo: background.centerXAnchor),
+      detail.centerXAnchor.constraint(equalTo: background.centerXAnchor),
+      bottomSeparator.widthAnchor.constraint(equalTo: root.widthAnchor),
+      footer.widthAnchor.constraint(equalTo: root.widthAnchor),
+      footer.heightAnchor.constraint(equalToConstant: 46),
+    ])
+    return background
+  }
+
+  private func symbolView(_ name: String, pointSize: CGFloat) -> NSImageView {
+    let view = NSImageView(
+      image: NSImage(systemSymbolName: name, accessibilityDescription: nil) ?? NSImage())
+    view.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: pointSize, weight: .semibold)
+    view.setAccessibilityElement(false)
+    return view
+  }
+
+  private func separator(identifier: String) -> NSBox {
+    let separator = NSBox()
+    separator.boxType = .separator
+    separator.setAccessibilityIdentifier(identifier)
+    separator.heightAnchor.constraint(equalToConstant: 1).isActive = true
+    return separator
+  }
+
+  private func label(
+    _ text: String, size: CGFloat, weight: NSFont.Weight, identifier: String
+  ) -> NSTextField {
+    let field = NSTextField(labelWithString: text)
+    field.font = .systemFont(ofSize: size, weight: weight)
+    field.setAccessibilityIdentifier(identifier)
+    field.setAccessibilityLabel(text)
+    return field
+  }
+}
+
+@MainActor
+private final class QueueCompletionCheckView: NSView {
+  private let check = NSImageView(
+    image: NSImage(systemSymbolName: "checkmark", accessibilityDescription: nil) ?? NSImage())
+
+  override init(frame frameRect: NSRect) {
+    super.init(frame: frameRect)
+    wantsLayer = true
+    layer?.cornerRadius = 22
+    layer?.backgroundColor = NSColor.systemGreen.withAlphaComponent(0.14).cgColor
+    layer?.borderColor = NSColor.systemGreen.withAlphaComponent(0.28).cgColor
+    layer?.borderWidth = 1
+    check.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 19, weight: .semibold)
+    check.contentTintColor = .systemGreen
+    check.translatesAutoresizingMaskIntoConstraints = false
+    check.setAccessibilityElement(false)
+    addSubview(check)
+    NSLayoutConstraint.activate([
+      check.centerXAnchor.constraint(equalTo: centerXAnchor),
+      check.centerYAnchor.constraint(equalTo: centerYAnchor),
+      check.widthAnchor.constraint(equalToConstant: 22),
+      check.heightAnchor.constraint(equalToConstant: 22),
+    ])
+  }
+
+  required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 }
 
 @MainActor
