@@ -184,6 +184,45 @@ final class QuickAccessUITests: XCTestCase {
         XCTAssertEqual(strip.frame.minY, stripBeforePreview.minY, accuracy: 1, app.debugDescription)
     }
 
+    func testTranslationStaysInThePlainPreviewPositionOverTheSameSelectedCard() throws {
+        let app = launchKeeptide()
+        let frames = try openPanel(app)
+        let clip = clip("Synthetic alpha note", in: frames)
+        XCTAssertTrue(clip.waitForExistence(timeout: 8))
+        let strip = stripElement(in: app)
+        let originalStrip = strip.frame
+        app.searchFields["Quick access query"].typeKey(.downArrow, modifierFlags: [])
+        let originalCard = clip.frame
+        let originalSelection = selectedClip(in: frames)?.label
+        app.typeKey(.space, modifierFlags: [])
+        let close = app.buttons["CloseQuickAccessPreview"]
+        XCTAssertTrue(waitUntilHittable(close))
+        let previewCorner = close.frame.origin
+
+        app.typeKey("t", modifierFlags: [.command])
+        let translation = app.descendants(matching: .any)["QuickAccessTranslation"].firstMatch
+        XCTAssertTrue(translation.waitForExistence(timeout: 8), app.debugDescription)
+        XCTAssertEqual(strip.frame, originalStrip)
+        XCTAssertEqual(close.frame.minX, previewCorner.x, accuracy: 1)
+        XCTAssertEqual(close.frame.minY, previewCorner.y, accuracy: 1)
+        XCTAssertTrue(translation.frame.intersects(originalStrip))
+        let screenshot = XCTAttachment(screenshot: app.dialogs["KeeptideQuickAccessPanel"].screenshot())
+        screenshot.name = "Translation overlay"
+        screenshot.lifetime = .keepAlways
+        add(screenshot)
+
+        app.typeKey(.escape, modifierFlags: [])
+        XCTAssertTrue(translation.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(close.exists)
+        close.click()
+        XCTAssertTrue(close.waitForNonExistence(timeout: 5))
+        XCTAssertEqual(strip.frame, originalStrip)
+        XCTAssertEqual(clip.frame, originalCard)
+        if let originalSelection {
+            XCTAssertEqual(selectedClip(in: frames)?.label, originalSelection)
+        }
+    }
+
     func testClickingTheBandDismissesPreviewWithoutActivatingTheControlBeneathIt() throws {
         let app = launchKeeptide()
         let frames = try openPanel(app)
@@ -381,11 +420,15 @@ final class QuickAccessUITests: XCTestCase {
         images.click()
         XCTAssertTrue(clip("Synthetic alpha note", in: frames).waitForNonExistence(timeout: 5), app.debugDescription)
 
+        let strip = stripElement(in: app)
+        let originalStrip = strip.frame
         // To the panel, wherever its keys are after the filter menu.
         app.typeKey("t", modifierFlags: [.command, .shift])
 
         let column = app.descendants(matching: .any)["QuickAccessTextInImage"]
         XCTAssertTrue(column.waitForExistence(timeout: 8), app.debugDescription)
+        XCTAssertEqual(strip.frame, originalStrip)
+        XCTAssertTrue(column.frame.intersects(originalStrip))
         // Text views alone: elements such as scrollers and radio buttons have numbers for values.
         let text = app.textViews.matching(NSPredicate(format: "value CONTAINS %@", "Synthetic text in image"))
             .firstMatch

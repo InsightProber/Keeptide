@@ -160,7 +160,7 @@ struct TranslationSource: GenerationSource {
             Self.judgement(of: $0, supported: supported, judge: judge)
         }
         return try zip(paragraphs, judgements).map { paragraph, judgement in
-            guard let language = try language(of: judgement, main: main, supported: supported) else {
+            guard let language = try language(of: judgement, in: paragraph, main: main, supported: supported) else {
                 var isInTarget = false
                 if case .detected(let detected, _) = judgement { isInTarget = detected.isSameLanguage(as: target) }
                 return Part(text: paragraph, language: nil, isInTarget: isInTarget)
@@ -215,15 +215,28 @@ struct TranslationSource: GenerationSource {
         return judge(paragraph, supported)
     }
 
-    /// The language a paragraph is translated from, or nil to leave it as it is.
-    private func language(of judgement: LanguageJudgement, main: Locale.Language?,
+    /// The language `paragraph` is translated from, or nil to leave it as it is.
+    private func language(of judgement: LanguageJudgement, in paragraph: String, main: Locale.Language?,
                           supported: [Locale.Language]) throws -> Locale.Language? {
         switch judgement {
         case .notProse:
             return nil
         case .detected(let detected, _):
             // Already in the target, it stays; otherwise a person's choice wins.
-            return detected.isSameLanguage(as: target) ? nil : source ?? detected
+            if detected.isSameLanguage(as: target) { return nil }
+            if let source { return source }
+            // Natural Language tells Simplified and Traditional apart by chance in a short paragraph written only with
+            // characters both share, as a line of a screenshot often is. Chinese judged in one script but written in
+            // the target's, or in the script of the text's own Chinese, is in that one: nothing in it is written only
+            // in the script it was judged in.
+            if detected.isChinese {
+                for chinese in [target, main].compactMap({ $0 })
+                where chinese.isChinese && !detected.isSameLanguage(as: chinese)
+                    && LanguageDetection.isWritten(paragraph, inScriptOf: chinese) {
+                    return chinese
+                }
+            }
+            return detected
         case .tooShort:
             guard let known = source ?? main else { throw Self.languageUnknown }
             return known
@@ -244,13 +257,16 @@ struct TranslationSource: GenerationSource {
     /// Every language left must be downloaded.
     private func checked(_ parts: [Part], supported: [Locale.Language]) async throws -> [Part] {
         func knows(_ language: Locale.Language) -> Bool { supported.contains { $0.isSameLanguage(as: language) } }
+        func pairStatus(_ language: Locale.Language) async -> TranslationPairStatus {
+            let pair = TranslationPair(source: language, target: target)
+            return knows(language) && knows(target) ? await translator.status(of: pair) : .unsupported
+        }
+        let parts = try await inDownloadedChinese(parts, status: pairStatus)
         var statuses: [(language: Locale.Language, status: TranslationPairStatus)] = []
         for language in parts.compactMap(\.language)
             where !statuses.contains(where: { $0.language.isSameLanguage(as: language) }) {
             try Task.checkCancellation()
-            let pair = TranslationPair(source: language, target: target)
-            let status = knows(language) && knows(target) ? await translator.status(of: pair) : .unsupported
-            statuses.append((language, status))
+            statuses.append((language, await pairStatus(language)))
         }
         func status(of language: Locale.Language) -> TranslationPairStatus {
             statuses.first { $0.language.isSameLanguage(as: language) }?.status ?? .unsupported
@@ -270,17 +286,48 @@ struct TranslationSource: GenerationSource {
         }
     }
 
-    /// The language most of these paragraphs are in, weighing each by `LanguageDetection.weight(of:)`.
+    /// `parts`, but where all of those in one Chinese script read the same in the other, as text written only with
+    /// characters both share does, and only the other's languages are downloaded, in the other script.
+    private func inDownloadedChinese(_ parts: [Part],
+                                     status: (Locale.Language) async -> TranslationPairStatus) async throws -> [Part] {
+        var parts = parts
+        var asked: [Locale.Language] = []
+        for language in parts.compactMap(\.language)
+        where language.isChinese && !asked.contains(where: { $0.isSameLanguage(as: language) }) {
+            asked.append(language)
+            try Task.checkCancellation()
+            let written = parts.indices.filter { parts[$0].language?.isSameLanguage(as: language) == true }
+            guard written.allSatisfy({ LanguageDetection.readsInEitherScript(parts[$0].text) }),
+                  await status(language) == .needsDownload,
+                  await status(language.otherChineseScript) == .installed else { continue }
+            for index in written { parts[index].language = language.otherChineseScript }
+        }
+        return parts
+    }
+
+    /// The language most of these paragraphs are in, weighing each by `LanguageDetection.weight(of:)`. Chinese written
+    /// only with characters both scripts share counts for Chinese without saying which script: it counts for the
+    /// script the rest of the Chinese is written in, and only where none of it says, for the one it was judged in.
     private static func mainLanguage(of paragraphs: [(text: String, language: Locale.Language)]) -> Locale.Language? {
         var weights: [(language: Locale.Language, weight: Int)] = []
-        for (text, language) in paragraphs {
-            let weight = LanguageDetection.weight(of: text)
+        func add(_ language: Locale.Language, _ weight: Int) {
             if let index = weights.firstIndex(where: { $0.language.isSameLanguage(as: language) }) {
                 weights[index].weight += weight
             } else {
                 weights.append((language, weight))
             }
         }
+        var eitherScript: [(language: Locale.Language, weight: Int)] = []
+        for (text, language) in paragraphs {
+            let weight = LanguageDetection.weight(of: text)
+            if language.isChinese, LanguageDetection.readsInEitherScript(text) {
+                eitherScript.append((language, weight))
+            } else {
+                add(language, weight)
+            }
+        }
+        let written = weights.filter { $0.language.isChinese }.max { $0.weight < $1.weight }?.language
+        for (language, weight) in eitherScript { add(written ?? language, weight) }
         return weights.max { $0.weight < $1.weight }?.language
     }
 

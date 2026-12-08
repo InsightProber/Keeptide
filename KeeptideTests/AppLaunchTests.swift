@@ -2331,10 +2331,10 @@ final class AppLaunchTests: XCTestCase {
             display = self.views(StreamingTextDisplay.self, in: window.contentView).first
             return display?.shownText == "Synthetic text in image"
         }
-        // The card is as wide as the band and above it, with the text in its right half.
+        // The card is the plain preview's, over the band, with the text in its right half.
         let band = try bandRect(in: window)
         let text = try XCTUnwrap(display).convert(try XCTUnwrap(display).bounds, to: nil)
-        XCTAssertGreaterThan(text.minY, band.maxY, "Above the band")
+        XCTAssertLessThan(try panelLayout(in: window).previewGap, 0, "Over the band")
         XCTAssertGreaterThan(text.minX, band.midX - 1, "In the right column")
 
         // Escape closes the column first, then the preview.
@@ -3554,17 +3554,27 @@ final class AppLaunchTests: XCTestCase {
         controller.perform(.togglePreview)
         settleLayout()
         let card = try previewTray(in: window)
+        let plain = try panelLayout(in: window)
+        let frame = window.frame
+        let band = try bandRect(in: window)
 
+        // Split, the card is the same one, where it was and as big, over the band, which stays where it was.
         XCTAssertTrue(window.performKeyEquivalent(with: try key(kVK_ANSI_T, "T", modifiers: [.command, .shift])))
         settleLayout()
+        XCTAssertTrue(controller.state.isPreviewSplit)
         XCTAssertTrue(try previewTray(in: window) === card, "Split, the card is the same")
+        XCTAssertEqual(try panelLayout(in: window), plain, "Split, the card is where it was and as big")
+        XCTAssertEqual(window.frame, frame, "Neither the panel nor the band moves")
+        XCTAssertEqual(try bandRect(in: window), band)
         controller.perform(.move(1))
         settleLayout()
         XCTAssertTrue(try previewTray(in: window) === card, "Split on a clip without a column, the card is the same")
+        XCTAssertEqual(try panelLayout(in: window), plain)
         controller.perform(.escape)
         settleLayout()
         XCTAssertTrue(controller.state.isPreviewExpanded)
-        XCTAssertTrue(try previewTray(in: window) === card, "Back over the band, the card is the same")
+        XCTAssertTrue(try previewTray(in: window) === card, "Back to the plain preview, the card is the same")
+        XCTAssertEqual(try panelLayout(in: window), plain)
     }
 
     func testTheSplitStaysPutWhileTheSelectionMovesToAClipWithoutAColumn() async throws {
@@ -3577,7 +3587,7 @@ final class AppLaunchTests: XCTestCase {
         settleLayout()
         let frame = window.frame
         let split = try panelLayout(in: window)
-        XCTAssertGreaterThan(split.previewGap, 0, "Above the band")
+        XCTAssertLessThan(split.previewGap, 0, "Over the band, where the plain preview is")
 
         controller.perform(.move(1))
         settleLayout()
@@ -3599,12 +3609,13 @@ final class AppLaunchTests: XCTestCase {
         XCTAssertLessThanOrEqual(try XCTUnwrap(text.enclosingScrollView).frame.width,
                                  StripLayout.previewMaximum.width)
 
-        // Escape closes the split first: the preview stands over the band again.
+        // Escape closes the split first: the plain preview is where the split card was.
         controller.perform(.escape)
         settleLayout()
         XCTAssertNil(controller.state.resultColumn)
         XCTAssertTrue(controller.state.isPreviewExpanded)
-        XCTAssertLessThan(try panelLayout(in: window).previewGap, 0, "Over the band")
+        XCTAssertEqual(try panelLayout(in: window), split)
+        XCTAssertEqual(window.frame, frame)
     }
 
     func testPreviewInTheBarLeavesTheSplitOnAClipWithoutAColumn() async throws {
@@ -3632,28 +3643,24 @@ final class AppLaunchTests: XCTestCase {
         XCTAssertTrue(controller.state.isPreviewExpanded)
     }
 
-    func testAClickOnTheBandBelowTheSplitSelectsTheCard() async throws {
+    func testAClickOnTheBandBesideTheSplitClosesThePreviewAsBesideThePlainOne() async throws {
         try requireANSICommandLayer()
         let (controller, _) = try await makeTextPanel()
         let window = try XCTUnwrap(controller.window)
         _ = try searchEditor(in: controller)
-        let strip = try await clipStrip(in: window)
-        // No springs: the frames are drawn where they belong as soon as the band moves.
-        strip.reducesMotion = { true }
         XCTAssertTrue(window.performKeyEquivalent(with: try key(kVK_ANSI_T, "T", modifiers: [.command, .shift])))
+        window.contentView?.layoutSubtreeIfNeeded()
         settleLayout()
-        let older = try XCTUnwrap(framesOnScreen(in: strip).first { ($0.accessibilityLabel() ?? "").contains("older") })
-        let card = older.convert(older.bounds, to: nil)
-        let point = NSPoint(x: card.midX, y: card.midY)
-        XCTAssertGreaterThan(try panelLayout(in: window).previewGap, 0, "The split card stands above the band")
-        let hit = window.contentView?.hitTest(point)
-        XCTAssertTrue(hit === strip, "The strip takes the click: \(String(describing: hit))")
-
-        try click(at: point, in: window)
-
-        XCTAssertEqual(controller.state.selection.selectedRow?.title, "older")
-        XCTAssertTrue(controller.state.isPreviewExpanded, "The preview stays, and shows the card clicked")
         XCTAssertTrue(controller.state.isPreviewSplit)
+        let band = try bandRect(in: window)
+        let selection = controller.state.selection.selectedID
+
+        // The split card leaves at least 24 pt of the band visible at either side, as the plain preview does, and a
+        // click there only closes the preview: it reaches neither the strip nor the toolbar, and the session stays.
+        try click(at: NSPoint(x: band.minX + 12, y: band.midY), in: window)
+
+        XCTAssertFalse(controller.state.isPreviewExpanded)
+        XCTAssertEqual(controller.state.selection.selectedID, selection)
         XCTAssertTrue(controller.isSessionOpen)
     }
 
@@ -4335,6 +4342,35 @@ final class AppLaunchTests: XCTestCase {
         try await SearchTestSupport.waitUntil { pasting.sent == [9] }
         XCTAssertEqual(board.string(forType: .string), "older")
         XCTAssertFalse(window.isVisible)
+    }
+
+    func testAShortcutReleasesTheCardHeldForASecondClick() async throws {
+        try requireANSICommandLayer()
+        let titles = (0..<12).map { "clip \($0)" }
+        let (controller, _) = try await makePanelWithClips(titles, shown: true)
+        let window = try XCTUnwrap(controller.window)
+        _ = try searchEditor(in: controller)
+        let strip = try await clipStrip(in: window)
+        strip.reducesMotion = { true }
+        controller.presentActionMenu = { _, _, _ in }
+        let target = try frame(of: "clip 8", in: strip)
+        let point = NSPoint(x: target.midX, y: target.midY)
+        func click(_ type: NSEvent.EventType) throws -> NSEvent {
+            try XCTUnwrap(NSEvent.mouseEvent(with: type, location: strip.convert(point, to: nil), modifierFlags: [],
+                                             timestamp: 0, windowNumber: window.windowNumber, context: nil,
+                                             eventNumber: 0, clickCount: 1,
+                                             pressure: type == .leftMouseUp ? 0 : 1))
+        }
+
+        strip.mouseDown(with: try click(.leftMouseDown))
+        strip.mouseUp(with: try click(.leftMouseUp))
+        XCTAssertTrue(try frame(of: "clip 8", in: strip).contains(point), "Held for a possible second click")
+
+        XCTAssertTrue(window.performKeyEquivalent(with: try key(kVK_ANSI_K, "k", modifiers: .command)))
+
+        XCTAssertEqual(controller.state.selection.selectedRow?.title, "clip 8")
+        XCTAssertFalse(try frame(of: "clip 8", in: strip).contains(point), "The shortcut takes over immediately")
+        controller.close()
     }
 
     func testRightClickingTheOlderClipCopiesItOrNothing() async throws {

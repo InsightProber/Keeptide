@@ -969,6 +969,8 @@ final class QuickAccessStripViewTests: XCTestCase {
         let strip = makeStrip()
         let rows = makeRows(20)
         var asked: [QuickAccessRow.ID] = []
+        var anchorMoves = 0
+        strip.onSelectionAnchorMoved = { anchorMoves += 1 }
         strip.onSelect = {
             asked.append($0)
             strip.show(rows, selection: $0, details: [:], metrics: self.metrics,
@@ -989,6 +991,7 @@ final class QuickAccessStripViewTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(Int(NSEvent.doubleClickInterval * 1_000) + 800))
         XCTAssertEqual(asked, [rows[7].id])
         XCTAssertEqual(try drawnRect(of: "Row 7", in: strip).midX, centre, accuracy: 0.5)
+        XCTAssertEqual(anchorMoves, 1, "The panel is told to move the selected card's glow with it")
     }
 
     func testReducedMotionAlsoHoldsTheFirstClicksCardUntilTheDoubleClickInterval() async throws {

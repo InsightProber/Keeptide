@@ -181,9 +181,9 @@ final class PanelController: NSWindowController, NSWindowDelegate {
         panel.onKeyEvent = { [weak self] in self?.followReturnKey($0) }
         panel.onPreviewKeyDown = { [weak self] in self?.handlePreviewKeyDown($0) ?? false }
         panel.onContentMouseDown = { [weak self] point in
-            // Over the band, a click closes the preview that lies over it. Below the split card or a command's review,
-            // which stand above the band, it goes to the band, as it does with no card at all.
-            guard let self, state.isPreviewExpanded, state.commandReview == nil, !state.isPreviewSplit,
+            // Over the band, a click closes the preview that lies over it, split or not. Below a command's review,
+            // which stands above the band, it goes to the band, as it does with no card at all.
+            guard let self, state.isPreviewExpanded, state.commandReview == nil,
                   let previewFrameInWindow, !previewFrameInWindow.contains(point),
                   contentFrames.first?.contains(point) == true else { return false }
             // Dismissal owns this click: it must not also select a clip or activate the copy button beneath it.
@@ -326,6 +326,10 @@ final class PanelController: NSWindowController, NSWindowDelegate {
         strip.onSelect = { [weak self] in
             self?.state.select($0)
             self?.update()
+        }
+        strip.onSelectionAnchorMoved = { [weak self] in
+            guard let self else { return }
+            glow.show(selectedCardGlow(collectionColors: collectionColors))
         }
         strip.onCommand = { [weak self] in self?.perform($0) }
         strip.onActivate = { [weak self] in self?.activate($0, plainText: $1) }
@@ -499,19 +503,15 @@ final class PanelController: NSWindowController, NSWindowDelegate {
 
     private var hasCard: Bool { state.isPreviewExpanded || state.commandReview != nil }
 
-    /// The preview overlays the stationary band. A command review, and the preview split for a column beside it, stand
-    /// above the band instead, which moves down where they need the room. The transparent host expands to fit the
-    /// content without animating.
+    /// The preview overlays the stationary band, split for a column beside it or not: opening the column changes what
+    /// the card shows, not where it is or how big. A command review stands above the band instead, which moves down
+    /// where it needs the room. The transparent host expands to fit the content without animating.
     private func layoutPanel() {
         guard let window, let hosting else { return }
         var band = StripLayout.bandFrame(metrics, in: visibleFrame)
         var preview: NSRect?
         if state.commandReview != nil {
             let placed = StripLayout.previewLayout(band: band, in: visibleFrame)
-            band = placed.band
-            preview = placed.preview
-        } else if state.isPreviewSplit {
-            let placed = StripLayout.splitLayout(band: band, in: visibleFrame)
             band = placed.band
             preview = placed.preview
         } else if state.isPreviewExpanded {
@@ -1602,6 +1602,8 @@ final class PanelController: NSWindowController, NSWindowDelegate {
     private static let ownCommandKeys: Set<String> = ["s", "e", "n", "d", "f", "[", "]", "l", "k", "y", "z", "t", "c"]
 
     private func handleKeyEquivalent(_ event: NSEvent) -> Bool {
+        // A shortcut takes over from a pointer hold just as a key handled by the strip does.
+        if event.type == .keyDown { strip.cancelPendingPointerMotion() }
         // Caps Lock, like the keypad's and the function key's flags, is no modifier a shortcut asks for. ⇧⌘M and ⇧⌘T
         // are the shortcuts here with Shift, and ⌥⌘T the one with Option.
         let modifiers = event.modifierFlags.intersection([.command, .shift, .option, .control])

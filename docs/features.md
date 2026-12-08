@@ -71,8 +71,10 @@ ends collection, clears the remaining entries and cancels pending queue actions.
 With the queue window closed, ordinary ⌘V pastes the current system clipboard.
 
 Space opens a preview over the stationary quick-access band, with a brief zoom
-that respects Reduce Motion. Its close button, a click on the exposed band, or
-Escape dismisses the preview while preserving the current search and selection.
+that respects Reduce Motion. Text recognition and translation share the same
+preview size and position. The close button or a click on the exposed band
+dismisses the preview and preserves the current search and selection. Escape
+closes an open result column first, then the preview.
 Escape continues through the existing search layers before closing quick access.
 
 A link's preview shows its page under its address and Open in Browser, in a web

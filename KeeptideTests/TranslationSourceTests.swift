@@ -15,6 +15,7 @@ final class TranslationSourceTests: XCTestCase {
     private let en = Locale.Language(identifier: "en")
     private let ja = Locale.Language(identifier: "ja")
     private let simplified = Locale.Language(identifier: "zh-Hans")
+    private let traditional = Locale.Language(identifier: "zh-Hant")
 
     func testTheMainLanguageOfATextIsToldOnlyWhileItIsWaitedFor() async {
         let text = "季度报告已经准备好了，团队将在星期四开会讨论预算和下一步的计划。\n\nThe budget is attached."
@@ -156,6 +157,135 @@ final class TranslationSourceTests: XCTestCase {
             .init(paragraphs: [english], source: "fr", target: "zh-Hans"),
             .init(paragraphs: ["Hi Tom,"], source: "fr", target: "zh-Hans"),
         ])
+    }
+
+    func testChineseWrittenInTheTextsOwnScriptIsInItWhateverAShortLineIsJudged() async throws {
+        // Natural Language can judge a short line written only with characters both scripts share, as many lines of a
+        // screenshot are, to be Traditional with confidence; this Mac has only Simplified Chinese.
+        let shared = "如果不是"
+        let translator = FakePairTranslator()
+        translator.statuses = [.init(source: traditional, target: en): .needsDownload]
+        let source = makeSource([chinese, shared], to: en, translator: translator,
+                                judged: [chinese: sure(simplified), shared: .detected(traditional, confidence: 0.7)])
+
+        _ = try await collect(source)
+
+        XCTAssertEqual(translator.calls, [.init(paragraphs: [chinese, shared], source: "zh-Hans", target: "en")])
+    }
+
+    func testChineseWrittenInTheOtherScriptIsInIt() async {
+        // A paragraph with characters written only in Traditional is Traditional, whatever the rest of the text is.
+        let written = "這是一個應用程式"
+        let translator = FakePairTranslator()
+        translator.statuses = [.init(source: traditional, target: en): .needsDownload]
+        let source = makeSource([chinese, written], to: en, translator: translator,
+                                judged: [chinese: sure(simplified), written: sure(traditional)])
+
+        let error = await assertFailure(
+            source, kind: .languageNotDownloaded,
+            message: "To translate from Chinese (Traditional) to English on this Mac, download both languages.")
+        XCTAssertEqual(error?.pair, TranslationPair(source: traditional, target: en))
+    }
+
+    func testATraditionalTextKeepsAShortLineJudgedSimplifiedThatReadsAsTraditional() async throws {
+        let traditionalText = "季度報告週五截止，財務需要在中午前拿到。"
+        let shared = "如果不是"
+        let translator = FakePairTranslator()
+        let source = makeSource([traditionalText, shared], to: en, translator: translator,
+                                judged: [traditionalText: sure(traditional), shared: .detected(simplified, confidence: 0.7)])
+
+        _ = try await collect(source)
+
+        XCTAssertEqual(translator.calls,
+                       [.init(paragraphs: [traditionalText, shared], source: "zh-Hant", target: "en")])
+    }
+
+    func testChineseInTheTextsOwnScriptIsAlreadyInATargetOfThatScript() async {
+        let shared = "如果不是"
+        let translator = FakePairTranslator()
+        let source = makeSource([chinese, shared], to: simplified, translator: translator,
+                                judged: [chinese: sure(simplified), shared: .detected(traditional, confidence: 0.7)])
+
+        await assertFailure(source, kind: .alreadyInTargetLanguage,
+                            message: "This text is already in Chinese (Simplified).")
+        XCTAssertTrue(translator.calls.isEmpty)
+    }
+
+    /// Lines written only with characters both scripts share, which Natural Language may judge Traditional, synthetic.
+    private let neutralLines = ["如果不是", "人工智能", "我想看看", "中文文字", "新的一天"]
+
+    func testLinesInEitherScriptOutweighingSimplifiedOnesLeaveTheTextSimplified() async throws {
+        // A screenshot's interface: more lines in shared characters, judged Traditional, than Simplified ones, and a
+        // line too unsure to judge, which takes the text's own Chinese.
+        let unsure = "这个"
+        for line in neutralLines { XCTAssertTrue(LanguageDetection.readsInEitherScript(line), line) }
+        XCTAssertFalse(LanguageDetection.readsInEitherScript(unsure))
+        let translator = FakePairTranslator()
+        translator.statuses = [.init(source: traditional, target: en): .needsDownload]
+        var judged = [chinese: sure(simplified), unsure: .uncertain([traditional, simplified])]
+        for line in neutralLines { judged[line] = .detected(traditional, confidence: 0.7) }
+        let source = makeSource([chinese] + neutralLines + [unsure], to: en, translator: translator, judged: judged)
+
+        _ = try await collect(source)
+
+        XCTAssertEqual(translator.calls,
+                       [.init(paragraphs: [chinese] + neutralLines + [unsure], source: "zh-Hans", target: "en")])
+    }
+
+    func testChineseInEitherScriptIsTranslatedFromTheScriptThisMacHas() async throws {
+        // A line alone, and a label in an English text: neither says which script, and this Mac has Simplified only.
+        let label = neutralLines[0]
+        for (paragraphs, judged, expected) in [
+            ([label], [label: LanguageJudgement.detected(traditional, confidence: 0.7)],
+             [FakePairTranslator.Call(paragraphs: [label], source: "zh-Hans", target: "ja")]),
+            ([english, label], [english: sure(en), label: .detected(traditional, confidence: 0.7)],
+             [.init(paragraphs: [english], source: "en", target: "ja"),
+              .init(paragraphs: [label], source: "zh-Hans", target: "ja")]),
+        ] {
+            let translator = FakePairTranslator()
+            translator.statuses = [.init(source: traditional, target: ja): .needsDownload]
+            let source = makeSource(paragraphs, to: ja, translator: translator, judged: judged)
+
+            _ = try await collect(source)
+
+            XCTAssertEqual(translator.calls, expected)
+        }
+    }
+
+    func testTraditionalWrittenInAnEnglishTextStillNeedsTraditional() async {
+        let written = "這是一個應用程式"
+        let translator = FakePairTranslator()
+        translator.statuses = [.init(source: traditional, target: ja): .needsDownload]
+        let source = makeSource([english, written], to: ja, translator: translator,
+                                judged: [english: sure(en), written: sure(traditional)])
+
+        let error = await assertFailure(
+            source, kind: .languageNotDownloaded,
+            message: "To translate from Chinese (Traditional) to Japanese on this Mac, download both languages.")
+        XCTAssertEqual(error?.pair, TranslationPair(source: traditional, target: ja))
+    }
+
+    func testChineseInEitherScriptIsAlreadyInAChineseTarget() async {
+        let line = neutralLines[0]
+        let translator = FakePairTranslator()
+        let source = makeSource([line], to: simplified, translator: translator,
+                                judged: [line: .detected(traditional, confidence: 0.7)])
+
+        await assertFailure(source, kind: .alreadyInTargetLanguage, message: "This text is already in Chinese (Simplified).")
+        XCTAssertTrue(translator.calls.isEmpty)
+    }
+
+    func testJapaneseInAChineseTextStaysJapanese() async throws {
+        // Kana read the same in either Chinese script, but Japanese isn't Chinese.
+        let japanese = "日本語の文章です"
+        let translator = FakePairTranslator()
+        let source = makeSource([chinese, japanese], to: en, translator: translator,
+                                judged: [chinese: sure(simplified), japanese: sure(ja)])
+
+        _ = try await collect(source)
+
+        XCTAssertEqual(translator.calls, [.init(paragraphs: [chinese], source: "zh-Hans", target: "en"),
+                                          .init(paragraphs: [japanese], source: "ja", target: "en")])
     }
 
     func testTextAlreadyInTheTargetLanguageSaysSo() async {

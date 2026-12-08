@@ -47,6 +47,20 @@ enum LanguageDetection {
         return .uncertain(hypotheses.map { Locale.Language(identifier: $0.key.rawValue) })
     }
 
+    /// Whether Chinese `text` is already written in the script of `chinese`, Simplified or Traditional: converting it
+    /// into that script changes nothing. Text written only with characters both scripts share is in either.
+    static func isWritten(_ text: String, inScriptOf chinese: Locale.Language) -> Bool {
+        let script = StringTransform(chinese.translationCode == "zh-Hant" ? "Hans-Hant" : "Hant-Hans")
+        return text.applyingTransform(script, reverse: false) == text
+    }
+
+    /// Whether Chinese `text` reads the same in Simplified and in Traditional characters: written only with characters
+    /// both scripts share, it says nothing of its script.
+    static func readsInEitherScript(_ text: String) -> Bool {
+        isWritten(text, inScriptOf: Locale.Language(identifier: "zh-Hans"))
+            && isWritten(text, inScriptOf: Locale.Language(identifier: "zh-Hant"))
+    }
+
     /// How much text there is, to weigh one language against another: a letter counts one, and a character of Chinese,
     /// Japanese or Korean three, as it says about as much as a short word.
     static func weight(of text: String) -> Int {
@@ -203,6 +217,14 @@ extension Locale.Language {
     func isSameLanguage(as other: Locale.Language) -> Bool {
         let (mine, theirs) = (maximal, other.maximal)
         return mine.languageCode == theirs.languageCode && mine.script == theirs.script
+    }
+
+    /// Whether it is Chinese, in either script.
+    var isChinese: Bool { maximal.languageCode?.identifier == "zh" }
+
+    /// For Chinese, the other script: Traditional for Simplified, and Simplified for Traditional.
+    var otherChineseScript: Locale.Language {
+        Locale.Language(identifier: translationCode == "zh-Hant" ? "zh-Hans" : "zh-Hant")
     }
 
     /// The language as a translation keeps it: its code, and for Chinese, the one language Translation knows in two

@@ -5,8 +5,9 @@ import SwiftUI
 /// the right, with a thin line between them and nothing of their own under either. Where the card is narrow, the text
 /// goes under the image.
 struct QuickAccessSplitPreview: View {
-    /// Narrower than this, the columns go one above the other.
-    static let sideBySideWidth: CGFloat = 720
+    /// Narrower than this, the columns go one above the other. The split card is the plain preview's, at most 760 pt
+    /// wide, so its columns stand side by side, each about half of it, unless the screen is narrow.
+    static let sideBySideWidth: CGFloat = 560
 
     let preview: PreviewContent?
     /// The app the image was copied from, when it is known.

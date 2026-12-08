@@ -1109,9 +1109,9 @@ final class QuickAccessState {
         return move
     }
 
-    /// Whether the preview is split for the column chosen beside it: as wide as the band and above it, with an image's
-    /// text beside the image. A clip that has no such column shows its preview alone in the same place, so the card
-    /// stays where it is while the selection moves.
+    /// Whether the preview is split for the column chosen beside it, in the plain preview's place and size, with an
+    /// image's text beside the image. A clip that has no such column shows its preview alone in the same card, so the
+    /// card stays where it is while the selection moves.
     var isPreviewSplit: Bool {
         resultColumn != nil && isPreviewExpanded && services()?.derivedText != nil
     }

@@ -160,6 +160,8 @@ final class QuickAccessStripView: NSView {
         var target: QuickAccessRow.ID
     }
     private var pointerHold: PointerHold?
+    /// Called when a held selection resumes moving to its resting place, so the panel can move its light with it.
+    var onSelectionAnchorMoved: (() -> Void)?
     /// A double click's row, and whether its second press held ⇧, until that press is released.
     private var pendingActivation: (row: QuickAccessRow.ID, plainText: Bool)?
     private var reported: (refs: [ContentRef], lastOnScreen: Int)?
@@ -985,6 +987,7 @@ final class QuickAccessStripView: NSView {
         show(rows, selection: selection, details: details, metrics: metrics, applicationNames: applicationNames,
              oldestIsLoaded: oldestIsLoaded, collections: collections, collectionColors: collectionColors,
              textMarks: textMarks, translationMarks: translationMarks, linkPreviews: linkPreviews)
+        onSelectionAnchorMoved?()
     }
 
     /// The row whose frame is under the pointer where it is drawn at this moment, even in mid-slide, and even while a

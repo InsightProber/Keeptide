@@ -143,4 +143,24 @@ final class LanguageDetectionTests: XCTestCase {
         XCTAssertEqual(Locale.Language(identifier: "en-US").displayName, "English")
         XCTAssertEqual(Locale.Language(identifier: "ja").displayName, "Japanese")
     }
+
+    func testChineseIsWrittenInAScriptWhereConvertingItChangesNothing() {
+        let simplified = Locale.Language(identifier: "zh-Hans")
+        let traditional = Locale.Language(identifier: "zh-Hant")
+        XCTAssertTrue(LanguageDetection.isWritten("这是一个应用程序", inScriptOf: simplified))
+        XCTAssertFalse(LanguageDetection.isWritten("这是一个应用程序", inScriptOf: traditional))
+        XCTAssertTrue(LanguageDetection.isWritten("這是一個應用程式", inScriptOf: traditional))
+        XCTAssertFalse(LanguageDetection.isWritten("這是一個應用程式", inScriptOf: simplified))
+        // Characters both scripts share are written in either.
+        XCTAssertTrue(LanguageDetection.isWritten("如果不是", inScriptOf: simplified))
+        XCTAssertTrue(LanguageDetection.isWritten("如果不是", inScriptOf: traditional))
+        XCTAssertTrue(LanguageDetection.readsInEitherScript("如果不是"))
+        XCTAssertFalse(LanguageDetection.readsInEitherScript("这是一个应用程序"))
+        XCTAssertFalse(LanguageDetection.readsInEitherScript("這是一個應用程式"))
+        XCTAssertTrue(simplified.isChinese)
+        XCTAssertTrue(Locale.Language(identifier: "zh").isChinese)
+        XCTAssertFalse(Locale.Language(identifier: "ja").isChinese)
+        XCTAssertEqual(simplified.otherChineseScript.translationCode, "zh-Hant")
+        XCTAssertEqual(traditional.otherChineseScript.translationCode, "zh-Hans")
+    }
 }

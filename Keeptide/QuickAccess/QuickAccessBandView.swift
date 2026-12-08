@@ -3,9 +3,9 @@ import SwiftUI
 
 /// The quick access band: an opaque tray in a rounded rectangle with a hairline edge and a soft shadow, and on it a soft
 /// light behind the selected card. Along its top the toolbar, below it the strip of clips, which the band's rounded edge
-/// cuts off where it goes on beyond either end, with the strip's section icons below the cards. A browsing preview
-/// floats over the band; a command review stands above it. The panel owns the AppKit views placed in it, keeps them up
-/// to date and lays the band out; the band reads the rest from the state.
+/// cuts off where it goes on beyond either end, with the strip's section icons below the cards. A browsing preview,
+/// split or plain, floats over the band; a command review stands above it. The panel owns the AppKit views placed in
+/// it, keeps them up to date and lays the band out; the band reads the rest from the state.
 struct QuickAccessBandView: View {
     /// What the band is laid out by. The panel sets it together with its own frame, so the two always agree.
     struct Layout: Equatable {
@@ -267,8 +267,6 @@ struct QuickAccessBandView: View {
                                    onRequestOriginal: state.loadOriginalPreview,
                                    isOnTray: true,
                                    linkPages: state.linkPreviews)
-                // In the split card, no wider than the plain preview, so text keeps lines it can be read in.
-                .frame(maxWidth: state.isPreviewSplit ? StripLayout.previewMaximum.width : .infinity)
         }
     }
 
@@ -680,6 +678,8 @@ final class QuickAccessGlowView: NSView {
     /// The two lights a crossfade passes between: the one shown, and the one going. One that has gone is hidden.
     private let lights = [QuickAccessGlowLight(), QuickAccessGlowLight()]
     private var shown = 0
+    /// Counts moves so each spring has its own key and adds to one still running.
+    private var moves = 0
     private let outline = CAShapeLayer()
 
     /// The light shown; nil while there is none.
@@ -708,19 +708,29 @@ final class QuickAccessGlowView: NSView {
     override func accessibilityChildren() -> [Any]? { [] }
 
     /// Shows `glow`, or no light for nil. The light behind another row, or in another colour, takes over from the last
-    /// one by a crossfade; the same light only moves.
+    /// one by a crossfade; the same light only moves, sliding with its card when motion is shown.
     func show(_ glow: QuickAccessGlow?) {
         guard glow != self.glow else { return }
         let previous = self.glow
         self.glow = glow
         if let glow, let previous, glow.row == previous.row, glow.accent == previous.accent {
-            place(lights[shown])
+            let light = lights[shown]
+            let from = light.frame.midX
+            place(light)
+            let shift = from - light.frame.midX
+            if shift != 0, !light.isHidden, window?.isVisible == true, !reducesMotion(), let layer = light.layer {
+                moves += 1
+                layer.add(QuickAccessStripView.spring("position.x", from: shift), forKey: "glow.move.\(moves)")
+            }
             return
         }
         let fades = window?.isVisible == true && !reducesMotion()
         fade(lights[shown], in: false, animated: fades)
         guard glow != nil else { return }
         shown = 1 - shown
+        for key in lights[shown].layer?.animationKeys() ?? [] where key.hasPrefix("glow.move") {
+            lights[shown].layer?.removeAnimation(forKey: key)
+        }
         place(lights[shown])
         paint(lights[shown])
         fade(lights[shown], in: true, animated: fades)

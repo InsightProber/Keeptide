@@ -228,6 +228,46 @@ final class QuickAccessBandTests: XCTestCase {
         XCTAssertEqual(view.shownLight?.colors.first?.alpha ?? 0, peak / 2, accuracy: 0.0001)
     }
 
+    func testTheSameCardsGlowSlidesWithItWhenMotionIsShown() throws {
+        let tint = HeaderTint(background: HeaderTint.RGB(hex: 0x1F5FBF), usesDarkText: false)
+        let medium = StripLayout.metrics(for: .medium, visibleWidth: 1440)
+        let row = makeRow()
+        func glow(at x: CGFloat) throws -> QuickAccessGlow {
+            try XCTUnwrap(QuickAccessGlow.make(row: row, accent: .app(tint.background), cardMidX: x,
+                                               metrics: medium))
+        }
+        let size = NSSize(width: medium.bandWidth, height: StripLayout.bandHeight(medium))
+        let window = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: [.borderless],
+                              backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        addTeardownBlock { window.close() }
+        let view = QuickAccessGlowView(frame: NSRect(origin: .zero, size: size))
+        view.reducesMotion = { false }
+        window.contentView = view
+        window.orderFront(nil)
+        view.show(try glow(at: 300))
+        let light = try XCTUnwrap(view.shownLight)
+        func moves() -> Int { light.layer?.animationKeys()?.filter { $0.hasPrefix("glow.move") }.count ?? 0 }
+
+        view.show(try glow(at: 620))
+        XCTAssertTrue(view.shownLight === light)
+        XCTAssertEqual(light.frame.midX, 620)
+        XCTAssertEqual(moves(), 1, "The glow follows the card's spring instead of jumping")
+
+        view.reducesMotion = { true }
+        view.show(try glow(at: 300))
+        XCTAssertEqual(light.frame.midX, 300)
+        XCTAssertEqual(moves(), 1, "Reduce Motion adds no new slide")
+
+        view.reducesMotion = { false }
+        let other = makeRow()
+        view.show(try XCTUnwrap(QuickAccessGlow.make(row: other, accent: .app(tint.background), cardMidX: 620,
+                                                     metrics: medium)))
+        view.show(try glow(at: 300))
+        XCTAssertTrue(view.shownLight === light)
+        XCTAssertEqual(moves(), 0, "A newly shown light carries no old slide")
+    }
+
     func testTheAccentWashesInFromTheCardsTopAndACardWithoutOneStaysNeutral() throws {
         // Behind the header, the card's accent at 30 percent at its top in dark mode and 22 in light mode, fading to
         // nothing 70 pt down a medium card; below that, and on a card without an accent, the card's own colour. The
@@ -912,6 +952,32 @@ final class QuickAccessBandTests: XCTestCase {
         XCTAssertEqual(display.shownText, "A whole text", "Shown at once, not typed out again")
         XCTAssertEqual(display.mode, .still)
         XCTAssertTrue(display.allowsCopyingAll)
+    }
+
+    func testThePreviewSizedSplitKeepsItsColumnsSideBySideUnlessTheScreenIsNarrow() throws {
+        // The split card is the plain preview's, at most 760 wide and narrower on a narrow screen: there its two
+        // columns still stand side by side, and only on a very narrow one does the text go under the image.
+        let image = ContentRef(itemID: ItemID(), facet: .history, version: ContentVersion(), digest: Data())
+        for (width, sideBySide) in [(CGFloat(640), true), (520, false)] {
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: width, height: 440), styleMask: [.borderless],
+                                  backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            addTeardownBlock { window.close() }
+            let hosting = NSHostingView(rootView: QuickAccessSplitPreview(
+                preview: nil, applicationName: nil,
+                column: .text("A whole text", keepsLineBreaks: true, status: .complete), ref: image,
+                isJustMade: false, onCommand: { _ in }, onCopy: { _ in }))
+            window.contentView = hosting
+            settle(window)
+
+            let display = try XCTUnwrap(views(StreamingTextDisplay.self, in: hosting).first)
+            let text = display.convert(display.bounds, to: hosting)
+            if sideBySide {
+                XCTAssertGreaterThanOrEqual(text.minX, hosting.bounds.midX - 1, "\(width): beside the image")
+            } else {
+                XCTAssertLessThan(text.minX, hosting.bounds.midX - 1, "\(width): under the image")
+            }
+        }
     }
 
     func testOnlyAWholeTextCanBeCopiedWithoutSelectingIt() throws {
