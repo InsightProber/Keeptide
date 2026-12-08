@@ -12,7 +12,6 @@ extension SearchService: QuickAccessSearch {}
 /// Where quick access reads how clips were used: the local usage store, or a stand-in in tests.
 protocol QuickAccessUsage: Sendable {
     func frequent(minimumCount: Int64, since: Date, limit: Int) async throws -> [UsageSummary]
-    func recentlyUsed(limit: Int) async throws -> [UsageSummary]
 }
 
 extension LocalUsageStore: QuickAccessUsage {}
@@ -51,8 +50,7 @@ struct QuickAccessServices {
     /// What the strip frames and the image preview show comes from here; without it they show only what a
     /// row already knows.
     var preview: PreviewService? = nil
-    /// How clips were used: the frequent wing, and the clips used last, which it places among the recent clips.
-    /// Without it there is no wing, and the recent clips go by their copies alone.
+    /// How clips were used for the frequent wing. Without it there is no wing.
     var usage: (any QuickAccessUsage)? = nil
     /// Saving a capture as a snippet uses the same service and transaction rules as the library.
     var library: LibraryService? = nil
@@ -984,9 +982,6 @@ final class QuickAccessState {
     /// The session's one read of the frequent wing's candidates, in rank order: each the row of its clip, or nil where
     /// the clip cannot show. nil without a wing to read.
     @ObservationIgnored private var frequentRead: Task<[QuickAccessRow?], Never>?
-    /// The session's one read of the clips used from Keeptide last, which places them among the recent clips. nil
-    /// without one.
-    @ObservationIgnored private var recentUseRead: Task<RecentUses, Never>?
     /// The opening's read of the collections, or one asked for since.
     @ObservationIgnored private var collectionsRead: Task<Void, Never>?
     /// The list was changed, and VoiceOver is to hear which once its first page is in.
@@ -1115,8 +1110,6 @@ final class QuickAccessState {
         cancelLoads()
         frequentRead?.cancel()
         frequentRead = nil
-        recentUseRead?.cancel()
-        recentUseRead = nil
         collectionsRead?.cancel()
         collectionsRead = nil
         detailLoads.values.forEach { $0.cancel() }
@@ -2987,7 +2980,6 @@ final class QuickAccessState {
             directPaste = nil
         }
         readFrequentWing()
-        readRecentUses()
         readCollections()
         reload()
     }
@@ -3010,28 +3002,6 @@ final class QuickAccessState {
                 return Self.frequentCandidates(uses, items)
             } catch {
                 return []
-            }
-        }
-    }
-
-    /// Starts the session's one read of the clips used from Keeptide last, by which every listing of the recent clips
-    /// in the session places them: uses recorded while the panel is open count the next time it opens, so that no card
-    /// moves under the pointer. A read that fails finds none, and the recent clips go by their copies alone. The clips'
-    /// summaries are the session's too: one placed only by its use that changes meanwhile, moved to Recently Deleted
-    /// or saved as a snippet, shows as it was until the panel opens again, as the wing's clips do.
-    private func readRecentUses() {
-        recentUseRead?.cancel()
-        recentUseRead = nil
-        guard let services = services(), let usage = services.usage else { return }
-        let repository = services.repository
-        recentUseRead = Task {
-            do {
-                let uses = try await usage.recentlyUsed(limit: Self.recentLimit)
-                try Task.checkCancellation()
-                guard !uses.isEmpty else { return RecentUses() }
-                return RecentUses(uses: uses, clips: try await repository.summaries(for: uses.map(\.itemID)))
-            } catch {
-                return RecentUses()
             }
         }
     }
@@ -3305,19 +3275,6 @@ final class QuickAccessState {
     private func frequentCandidates() async -> [QuickAccessRow?]? {
         guard let read = frequentRead, list == .all, ParsedQuery(query).isEmpty else { return nil }
         return await read.value
-    }
-
-    /// The clips used from Keeptide last, as the session read them; none without the read.
-    private func recentUses() async -> RecentUses {
-        guard let read = recentUseRead else { return RecentUses() }
-        return await read.value
-    }
-
-    /// The clips used from Keeptide last: their uses, the latest first, and the summaries of those that can still be
-    /// listed.
-    private struct RecentUses: Sendable {
-        var uses: [UsageSummary] = []
-        var clips: [ItemSummary] = []
     }
 
     /// `rows` led by the frequent wing drawn from `candidates`. Without a filter the wing lists those of the first

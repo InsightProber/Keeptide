@@ -154,17 +154,3 @@ struct SearchHarness {
         }
     }
 }
-
-/// A store's frequent clips and none used last, so that a test sees the frequent wing apart from the clips used last:
-/// the recent clips go by their copies alone.
-struct FrequentUsesOnly: QuickAccessUsage {
-    let store: LocalUsageStore
-
-    func frequent(minimumCount: Int64, since: Date, limit: Int) async throws -> [UsageSummary] {
-        try await store.frequent(minimumCount: minimumCount, since: since, limit: limit)
-    }
-
-    func recentlyUsed(limit: Int) async throws -> [UsageSummary] {
-        []
-    }
-}

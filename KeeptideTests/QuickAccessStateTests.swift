@@ -5460,9 +5460,7 @@ final class QuickAccessStateTests: XCTestCase {
         try await settled(state)
 
         let calls = await usage.calls
-        let recentCalls = await usage.recentCalls
         XCTAssertEqual(calls, 1, "The read was asked for, and failed")
-        XCTAssertEqual(recentCalls, 1, "The clips used last were asked for, and the read failed")
         XCTAssertEqual(state.selection.rows.map(\.title), ["c3", "c2", "c1", "c0"])
         XCTAssertEqual(state.phase, .results)
     }
@@ -5496,16 +5494,12 @@ final class QuickAccessStateTests: XCTestCase {
         try await settled(state)
         calls = await usage.calls
         XCTAssertEqual(calls.count, 1)
-        var recentLimits = await usage.recentLimits
-        XCTAssertEqual(recentLimits, [QuickAccessState.recentLimit], "The clips used last are read once per opening")
 
         state.close()
         state.open(frequentWingFirstScreen: 3)
         try await settled(state)
         calls = await usage.calls
         XCTAssertEqual(calls.count, 2)
-        recentLimits = await usage.recentLimits
-        XCTAssertEqual(recentLimits, [QuickAccessState.recentLimit, QuickAccessState.recentLimit])
     }
 
     func testFilterPagingCountsOnlyTheRecentRows() async throws {
@@ -6707,18 +6701,12 @@ private struct SearchFailingAfterItsPages: QuickAccessSearch {
     }
 }
 
-/// Reads of the frequent clips and of the clips used last that always fail, and count how often each was asked.
+/// Reads of the frequent clips that always fail, and counts how often they were asked.
 private actor FailingUsage: QuickAccessUsage {
     private(set) var calls = 0
-    private(set) var recentCalls = 0
 
     func frequent(minimumCount: Int64, since: Date, limit: Int) async throws -> [UsageSummary] {
         calls += 1
-        throw StoreError.closed
-    }
-
-    func recentlyUsed(limit: Int) async throws -> [UsageSummary] {
-        recentCalls += 1
         throw StoreError.closed
     }
 }
@@ -6732,16 +6720,9 @@ private actor RecordingUsage: QuickAccessUsage {
     }
 
     private(set) var calls: [Call] = []
-    /// The limit of each read of the clips used last.
-    private(set) var recentLimits: [Int] = []
 
     func frequent(minimumCount: Int64, since: Date, limit: Int) async throws -> [UsageSummary] {
         calls.append(Call(minimumCount: minimumCount, since: since, limit: limit))
-        return []
-    }
-
-    func recentlyUsed(limit: Int) async throws -> [UsageSummary] {
-        recentLimits.append(limit)
         return []
     }
 }
@@ -6764,10 +6745,6 @@ private actor HeldUsage: QuickAccessUsage {
 
     func reply(_ replies: [[UsageSummary]]) {
         self.replies = replies
-    }
-
-    func recentlyUsed(limit: Int) async throws -> [UsageSummary] {
-        []
     }
 
     func frequent(minimumCount: Int64, since: Date, limit: Int) async throws -> [UsageSummary] {

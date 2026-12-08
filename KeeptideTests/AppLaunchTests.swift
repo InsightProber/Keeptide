@@ -2379,6 +2379,36 @@ final class AppLaunchTests: XCTestCase {
         try await snapshot("13-quick-translation")
     }
 
+    func testRenderSyntheticTranslationOverTheStationaryBand() async throws {
+        let translator = ScriptedTranslator()
+        let (panel, _) = try await makeTextPanel(newestIsImage: false, translator: translator,
+                                                 textBody: "Synthetic English source text.", includesPreviews: true)
+        let window = try XCTUnwrap(panel.window)
+        window.appearance = NSAppearance(named: .darkAqua)
+        window.contentView?.layoutSubtreeIfNeeded()
+        let stationaryBand = window.convertToScreen(try bandRect(in: window))
+
+        panel.perform(.showTranslation)
+        try await startedTranslation(translator, 0).send(.started(GenerationInfo(engine: "On this Mac")),
+                                                        .delta("合成中文译文。"), .finished(.completed))
+        try await SearchTestSupport.waitUntil { panel.state.translationColumnResult != nil }
+        window.contentView?.layoutSubtreeIfNeeded()
+
+        let translatedBand = window.convertToScreen(try bandRect(in: window))
+        assertFrame(translatedBand, places: stationaryBand)
+        XCTAssertLessThan(try panelLayout(in: window).previewGap, 0, "Translation overlaps the stationary band")
+        let tray = try previewTray(in: window)
+        XCTAssertTrue(window.convertToScreen(tray.convert(tray.bounds, to: nil)).intersects(stationaryBand))
+
+        if ProcessInfo.processInfo.environment["KEEPTIDE_SNAPSHOT_DIR"] != nil {
+            let image = try await WorkflowWindowSnapshot.png(of: window)
+            let attachment = XCTAttachment(data: image, uniformTypeIdentifier: "public.png")
+            attachment.name = "14-quick-synthetic-translation-overlay"
+            attachment.lifetime = .keepAlways
+            add(attachment)
+        }
+    }
+
     func testShiftCommandTShowsTheTextBesideTheImageAndEscapeClosesTheColumnFirst() async throws {
         try requireANSICommandLayer()
         let (controller, recognizer) = try await makeTextPanel()
@@ -4991,7 +5021,7 @@ final class AppLaunchTests: XCTestCase {
     func testAClipUsedFromKeeptideLeadsTheBandWithTheTimeOfItsUse() async throws {
         // clip 5, copied before five newer clips, was used from Keeptide a minute ago, once: it is no frequent clip.
         let (controller, _, _) = try await showPanelWithFrequentClips(Self.wingTitles, uses: ["clip 5": 1],
-                                                                      usesPlaceRecentClips: true)
+                                                                      lastUse: Date(timeIntervalSinceNow: -60))
         let state = controller.state
 
         XCTAssertEqual(state.selection.frequentCount, 0)
@@ -5291,7 +5321,7 @@ final class AppLaunchTests: XCTestCase {
         try await recordUses(of: "clip 3", times: 2, in: harness)
         let preferences = try makePreferences(.medium, showsFrequent: true)
         let controller = try makePanel(over: harness, pasteboard: board, visibleFrame: Self.wingScreen,
-                                       usage: FrequentUsesOnly(store: LocalUsageStore(controller: harness.controller)),
+                                       usage: LocalUsageStore(controller: harness.controller),
                                        preferences: preferences)
         addTeardownBlock { controller.close() }
         let state = controller.state
@@ -5417,7 +5447,7 @@ final class AppLaunchTests: XCTestCase {
         let metrics = StripLayout.metrics(for: .medium, visibleWidth: narrow.width, showsFrequentClips: true)
         XCTAssertEqual((0...2).map { StripLayout.recentShownWhole(metrics, frequentCount: $0) }, [0, 0, 0])
         let controller = try makePanel(over: harness, pasteboard: board, visibleFrame: narrow,
-                                       usage: FrequentUsesOnly(store: LocalUsageStore(controller: harness.controller)),
+                                       usage: LocalUsageStore(controller: harness.controller),
                                        preferences: try makePreferences(.medium, showsFrequent: true))
         addTeardownBlock { controller.close() }
 
@@ -5438,7 +5468,7 @@ final class AppLaunchTests: XCTestCase {
             try await insertClips(Self.wingTitles, recentTimeline: true, into: harness)
             for (title, times) in uses { try await recordUses(of: title, times: times, in: harness) }
             try await harness.consumer.synchronize()
-            let usage = FrequentUsesOnly(store: LocalUsageStore(controller: harness.controller))
+            let usage = LocalUsageStore(controller: harness.controller)
             let controller = try makePanel(over: harness, pasteboard: board,
                                            visibleFrame: NSRect(x: 0, y: 0, width: width, height: 900), usage: usage,
                                            preferences: try makePreferences(.medium, showsFrequent: true))
@@ -5474,7 +5504,7 @@ final class AppLaunchTests: XCTestCase {
         let items = try await insertClips(Self.wingTitles, recentTimeline: true, into: harness)
         for (title, times) in Self.wingUses { try await recordUses(of: title, times: times, in: harness) }
         let controller = try makePanel(over: harness, pasteboard: board, visibleFrame: Self.wingScreen,
-                                       usage: FrequentUsesOnly(store: LocalUsageStore(controller: harness.controller)),
+                                       usage: LocalUsageStore(controller: harness.controller),
                                        preferences: try makePreferences(.medium, showsFrequent: true))
         controller.show()
         addTeardownBlock { controller.close() }
@@ -8422,22 +8452,20 @@ final class AppLaunchTests: XCTestCase {
     private static let wingScreen = NSRect(x: 0, y: 0, width: 1440, height: 900)
 
     /// A shown panel over a real temporary store holding one text clip per title, the last the newest, in which the
-    /// clips `uses` names were each used that many times. It opens as the shortcut opens it, on `wingScreen`, and reads
-    /// the uses from the store, unless Settings turned the frequent clips off. Ordinarily the recent clips still go by
-    /// their copies alone, so that the wing is seen apart from them, unless `usesPlaceRecentClips`. It returns once the
-    /// recent clips are listed; a frequent wing is listed with them, never after them.
+    /// clips `uses` names were each used that many times just after their copy. It opens as the shortcut opens it, on
+    /// `wingScreen`, and reads the uses from the store, unless Settings turned the frequent clips off. It returns once
+    /// the recent clips are listed; a frequent wing is listed with them, never after them.
     private func showPanelWithFrequentClips(_ titles: [String], uses: [String: Int], showsFrequent: Bool = true,
-                                            usesPlaceRecentClips: Bool = false)
+                                            lastUse: Date? = nil)
         async throws -> (controller: PanelController, harness: SearchHarness, board: NSPasteboard) {
         let harness = try SearchHarness.make(in: self)
         let board = NSPasteboard.withUniqueName()
         addTeardownBlock { board.releaseGlobally() }
-        try await insertClips(titles, into: harness)
-        for (title, times) in uses { try await recordUses(of: title, times: times, in: harness) }
+        try await insertClips(titles, recentTimeline: true, into: harness)
+        for (title, times) in uses { try await recordUses(of: title, times: times, in: harness, lastUse: lastUse) }
         try await harness.consumer.synchronize()
-        let store = LocalUsageStore(controller: harness.controller)
         let controller = try makePanel(over: harness, pasteboard: board, visibleFrame: Self.wingScreen,
-                                       usage: usesPlaceRecentClips ? store : FrequentUsesOnly(store: store),
+                                       usage: LocalUsageStore(controller: harness.controller),
                                        preferences: try makePreferences(.medium, showsFrequent: showsFrequent))
         controller.show()
         addTeardownBlock { controller.close() }
@@ -8447,13 +8475,14 @@ final class AppLaunchTests: XCTestCase {
         return (controller, harness, board)
     }
 
-    /// Records `times` successful uses of the clip with this title in the harness's store, a second apart, the last a
-    /// minute ago, as copies and pastes record them.
-    private func recordUses(of title: String, times: Int, in harness: SearchHarness) async throws {
+    /// By default records `times` successful uses just after this fixture's copy. Its recent-activity order remains the
+    /// copy order, while the use count still drives the separate frequent wing.
+    private func recordUses(of title: String, times: Int, in harness: SearchHarness, lastUse: Date? = nil) async throws {
         let listed = try await ContentRepository(controller: harness.controller).recent(limit: 1000)
-        let ref = try XCTUnwrap(listed.first { $0.title == title }?.history, "\(title) is not listed")
+        let summary = try XCTUnwrap(listed.first { $0.title == title }, "\(title) is not listed")
+        let ref = try XCTUnwrap(summary.history, "\(title) has no history")
         let usage = LocalUsageStore(controller: harness.controller)
-        let last = Date(timeIntervalSinceNow: -60)
+        let last = lastUse ?? (summary.lastCopiedAt + 10)
         for secondsBefore in (0..<times).reversed() {
             try await usage.record(UseReceipt(ref: ref, occurredAt: last - TimeInterval(secondsBefore),
                                               outcome: .success))

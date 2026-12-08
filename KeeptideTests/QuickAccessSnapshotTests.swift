@@ -500,8 +500,7 @@ final class QuickAccessSnapshotTests: XCTestCase {
         let repository = ContentRepository(controller: harness.controller)
         let paste = PasteService(pasteboard: board, read: { try await repository.read($0) }, recordUse: { _ in },
                                  didWrite: { _ in })
-        // The wing is rendered apart from the clips used last, which would lead the band.
-        let usage = FrequentUsesOnly(store: LocalUsageStore(controller: harness.controller))
+        let usage = LocalUsageStore(controller: harness.controller)
         let services = QuickAccessServices(repository: repository, search: harness.service, paste: paste,
                                            preview: PreviewService(read: { try await repository.read($0) }),
                                            usage: usage)
@@ -596,7 +595,7 @@ final class QuickAccessSnapshotTests: XCTestCase {
             paste: PasteService(pasteboard: board, read: { try await twentyRepository.read($0) }, recordUse: { _ in },
                                 didWrite: { _ in }),
             preview: PreviewService(read: { try await twentyRepository.read($0) }),
-            usage: FrequentUsesOnly(store: LocalUsageStore(controller: twentyHarness.controller)))
+            usage: LocalUsageStore(controller: twentyHarness.controller))
         let twenty = openPanel(.medium, over: twentyServices)
         addTeardownBlock { twenty.state.close() }
         let twentyState = twenty.state
