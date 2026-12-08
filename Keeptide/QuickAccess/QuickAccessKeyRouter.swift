@@ -45,6 +45,18 @@ enum QuickAccessCommand: Equatable {
     case showTranslation, translate(into: String?), stopTranslation
     /// The translation's title, or ⌥⌘T: the menu of languages to translate into.
     case chooseTranslationLanguage
+    /// The question a result column shows before a request goes to a cloud model: answering it, and turning its "Don't
+    /// ask again" on or off.
+    case answerQuestion(send: Bool), keepAnswer(Bool)
+    case openAISettings, useOnThisMac
+    /// The page of the provider's account that sets right a request it turned away, in a browser.
+    case openAccountPage(AccountPage)
+    /// The system's request to download the languages a translation on this Mac needs.
+    case downloadLanguages(TranslationPair)
+    /// The engine chosen to make the selected image's text, or the selected clip's translation, again, in its column.
+    case extractTextWith(EngineChoice), translateWith(EngineChoice)
+    /// The result column's subtitle: the menu of engines to make what it shows with.
+    case chooseEngine
 }
 
 /// Translates panel keys into commands. Keys with native meaning where focus is, and

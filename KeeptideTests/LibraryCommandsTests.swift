@@ -162,7 +162,7 @@ final class LibraryCommandsTests: XCTestCase {
         XCTAssertTrue(fieldEditor.isFieldEditor)
         XCTAssertTrue(controller.validateMenuItem(next))
 
-        // Unless it is composing: the input method keeps the keys.
+        // Unless it is composing: then the lists stay.
         fieldEditor.setMarkedText(
             "ni", selectedRange: NSRange(location: 2, length: 0),
             replacementRange: NSRange(location: NSNotFound, length: 0)
@@ -506,26 +506,225 @@ final class LibraryCommandsTests: XCTestCase {
         XCTAssertEqual(extract.title, "Extract Text")
         XCTAssertEqual(extract.keyEquivalent, "t")
         XCTAssertEqual(extract.keyEquivalentModifierMask, [.shift, .command])
-        // Then what the column's buttons do, for the keyboard too.
-        let group = Array(item.items[index...index + 4])
+        // Then the engines to choose for the item's text and translation, what the column's buttons do, for the
+        // keyboard too, and its answers while it asks before sending.
+        let group = Array(item.items[index...index + 9])
         XCTAssertEqual(group.map(\.title),
-                       ["Extract Text", "Translate", "Translate To", "Copy Text", "Save Text as Snippet"])
-        XCTAssertEqual(group[1].keyEquivalent, "t")
-        XCTAssertEqual(group[1].keyEquivalentModifierMask, .command)
-        // Translate To is a submenu, AppKit's to open.
-        XCTAssertEqual([group[0], group[1], group[3], group[4]].map(\.action),
+                       ["Extract Text", "Extract Text With", "Translate", "Translate With", "Translate To",
+                        "Copy Text", "Save Text as Snippet", "Send", "Don't Send", "Don't Ask Again"])
+        XCTAssertEqual(group[2].keyEquivalent, "t")
+        XCTAssertEqual(group[2].keyEquivalentModifierMask, .command)
+        // The answers have no key: ⌘Return is the window's, and one on an answer the menu bar finds off would keep it
+        // from every other window. Nor do the With menus.
+        XCTAssertEqual([group[1], group[3], group[7], group[8], group[9]].map(\.keyEquivalent), ["", "", "", "", ""])
+        // Translate To is a submenu, AppKit's to open. The With menus are too, with actions of their own by which the
+        // menu asks whether they show.
+        XCTAssertEqual([group[0], group[1], group[2], group[3], group[5], group[6], group[7], group[8], group[9]]
+                        .map(\.action),
                        [#selector(LibraryWindowController.extractText(_:)),
+                        #selector(LibraryWindowController.chooseTextEngine(_:)),
                         #selector(LibraryWindowController.translateItem(_:)),
+                        #selector(LibraryWindowController.chooseTranslationEngine(_:)),
                         #selector(LibraryWindowController.copyResultText(_:)),
-                        #selector(LibraryWindowController.saveResultTextAsSnippet(_:))])
-        XCTAssertNotNil(group[2].submenu?.delegate, "Translate To lists its languages as it opens")
+                        #selector(LibraryWindowController.saveResultTextAsSnippet(_:)),
+                        #selector(LibraryWindowController.sendResultRequest(_:)),
+                        #selector(LibraryWindowController.cancelResultRequest(_:)),
+                        #selector(LibraryWindowController.toggleKeepResultAnswer(_:))])
+        XCTAssertNotNil(group[4].submenu?.delegate, "Translate To lists its languages as it opens")
+        XCTAssertTrue(group[1].submenu?.delegate === LibraryEngineMenu.extractText, "Its engines, as it opens")
+        XCTAssertTrue(group[3].submenu?.delegate === LibraryEngineMenu.translate)
+        // Their actions go to the library by the responder chain, as the other items' do; hidden until it says.
+        XCTAssertNil(group[1].target)
+        XCTAssertNil(group[3].target)
+        XCTAssertTrue(group[1].isHidden)
+        XCTAssertTrue(group[3].isHidden)
         XCTAssertEqual(group.compactMap(\.identifier?.rawValue),
-                       ["ItemMenu-ExtractText", "ItemMenu-Translate", "ItemMenu-TranslateTo",
-                        "ItemMenu-CopyResultText", "ItemMenu-SaveResultText"])
+                       ["ItemMenu-ExtractText", "ItemMenu-ExtractTextWith", "ItemMenu-Translate", "ItemMenu-TranslateWith",
+                        "ItemMenu-TranslateTo", "ItemMenu-CopyResultText", "ItemMenu-SaveResultText",
+                        "ItemMenu-SendResultRequest", "ItemMenu-DontSendResultRequest", "ItemMenu-DontAskAgain"])
         // After the item's favorite, collections and type, and before Show Snippet.
         XCTAssertTrue(item.items[index - 1].isSeparatorItem)
         XCTAssertEqual(item.items[index - 2].title, "Type")
-        XCTAssertTrue(item.items[index + 5].isSeparatorItem)
+        XCTAssertTrue(item.items[index + 10].isSeparatorItem)
+    }
+
+    func testTheItemMenuOffersTheEnginesForTheSelectedItemAndNamesWhereItsRequestsGo() throws {
+        let controller = LibraryWindowController(session: CaptureSession(), autosaveName: nil,
+                                                 setActivationPolicy: { _ in })
+        let window = try XCTUnwrap(controller.window)
+        addTeardownBlock { window.close() }
+        func item(_ title: String, _ action: Selector) -> NSMenuItem {
+            NSMenuItem(title: title, action: action, keyEquivalent: "")
+        }
+        let extract = item("Extract Text", #selector(LibraryWindowController.extractText(_:)))
+        let extractWith = item("Extract Text With", #selector(LibraryWindowController.chooseTextEngine(_:)))
+        let translate = item("Translate", #selector(LibraryWindowController.translateItem(_:)))
+        let translateWith = item("Translate With", #selector(LibraryWindowController.chooseTranslationEngine(_:)))
+        let here = RequestEngineOption(choice: .onThisMac, title: "On This Mac", isDefault: true)
+        let haiku = RequestEngineOption(choice: .cloud(.anthropic), title: "Claude Haiku 5.5", isDefault: true)
+        let alone = ActionMenu.Engines(options: [here], current: .onThisMac)
+        var engines: [DerivedTextOperation: ActionMenu.Engines] = [.extractText: alone, .translate: alone]
+        controller.commands.engineMenuForSelection = { engines[$0] }
+        controller.commands.updateItemContext(LibraryItemContext(canExtractText: true, canTranslate: true))
+
+        // With nothing but this Mac to choose, there are no With menus, and the items name nothing.
+        XCTAssertFalse(controller.validateMenuItem(extractWith))
+        XCTAssertTrue(extractWith.isHidden)
+        XCTAssertFalse(controller.validateMenuItem(translateWith))
+        XCTAssertTrue(translateWith.isHidden)
+        XCTAssertTrue(controller.validateMenuItem(extract))
+        XCTAssertEqual(extract.title, "Extract Text")
+        XCTAssertNil(extract.toolTip)
+
+        // Each With menu shows by its own task's engines: here only the translation has a cloud model to choose.
+        engines[.translate] = ActionMenu.Engines(
+            options: [here, haiku], current: .cloud(.openAI),
+            destination: RequestDestination(models: ["OpenAI"], unavailable: "Add an API key for OpenAI in Settings › AI."))
+        XCTAssertFalse(controller.validateMenuItem(extractWith))
+        XCTAssertTrue(extractWith.isHidden)
+        XCTAssertTrue(controller.validateMenuItem(translateWith))
+        XCTAssertFalse(translateWith.isHidden)
+        // Where a request goes to a cloud model, the item names it, and says why it can't go where it can't.
+        XCTAssertTrue(controller.validateMenuItem(translate))
+        XCTAssertEqual(translate.title, "Translate with OpenAI")
+        XCTAssertEqual(translate.toolTip, "Add an API key for OpenAI in Settings › AI.")
+        // And the other way about.
+        engines[.translate] = alone
+        engines[.extractText] = ActionMenu.Engines(options: [here, haiku], current: .cloud(.anthropic),
+                                                   destination: RequestDestination(models: ["Claude Haiku 5.5"]))
+        XCTAssertTrue(controller.validateMenuItem(extractWith))
+        XCTAssertFalse(extractWith.isHidden)
+        XCTAssertFalse(controller.validateMenuItem(translateWith))
+        XCTAssertTrue(translateWith.isHidden)
+        XCTAssertTrue(controller.validateMenuItem(extract))
+        XCTAssertEqual(extract.title, "Extract Text with Claude Haiku 5.5")
+        XCTAssertNil(extract.toolTip)
+        XCTAssertTrue(controller.validateMenuItem(translate))
+        XCTAssertEqual(translate.title, "Translate")
+        XCTAssertNil(translate.toolTip)
+
+        // Where the item can't be read, the With menu shows, off, as the item does, and the item names nothing.
+        controller.commands.updateItemContext(LibraryItemContext(canExtractText: false, canTranslate: true))
+        XCTAssertFalse(controller.validateMenuItem(extractWith))
+        XCTAssertFalse(extractWith.isHidden)
+        XCTAssertFalse(controller.validateMenuItem(extract))
+        XCTAssertEqual(extract.title, "Extract Text")
+        // While an input method composes, both are off, as Extract Text and Translate are.
+        controller.commands.updateItemContext(LibraryItemContext(canExtractText: true, canTranslate: true))
+        engines[.translate] = engines[.extractText]
+        let content = try XCTUnwrap(window.contentView)
+        let field = NSTextField(frame: NSRect(x: 0, y: 50, width: 200, height: 22))
+        content.addSubview(field)
+        XCTAssertTrue(window.makeFirstResponder(field))
+        let fieldEditor = try XCTUnwrap(window.firstResponder as? NSTextView)
+        fieldEditor.setMarkedText("ni", selectedRange: NSRange(location: 2, length: 0),
+                                  replacementRange: NSRange(location: NSNotFound, length: 0))
+        XCTAssertFalse(controller.validateMenuItem(extractWith))
+        XCTAssertFalse(controller.validateMenuItem(translateWith))
+        XCTAssertFalse(translateWith.isHidden)
+    }
+
+    func testTheColumnsEngineMenuListsTheEnginesAndChoosesOne() {
+        let here = RequestEngineOption(choice: .onThisMac, title: "On This Mac", isDefault: true)
+        let openAI = RequestEngineOption(choice: .cloud(.openAI), title: "OpenAI", isDefault: false,
+                                         help: "Add an API key for OpenAI in Settings › AI.")
+        var chosen: [EngineChoice] = []
+
+        let menu = LibraryWindowController.engineMenu("Translate With",
+                                                      ActionMenu.Engines(options: [here, openAI], current: .onThisMac)) {
+            chosen.append($0)
+        }
+
+        XCTAssertEqual(menu.title, "Translate With")
+        XCTAssertFalse(menu.autoenablesItems, "The items say themselves whether they are on")
+        XCTAssertEqual(menu.items.map(\.title), ["On This Mac", "OpenAI"])
+        XCTAssertEqual(menu.items.map(\.state), [.on, .off])
+        XCTAssertEqual(menu.items.map(\.isEnabled), [true, false], "One a request can't reach is off")
+        XCTAssertEqual(menu.items[1].toolTip, "Add an API key for OpenAI in Settings › AI.")
+        menu.performActionForItem(at: 0)
+        XCTAssertEqual(chosen, [.onThisMac])
+    }
+
+    func testAnEngineChosenIsForTheItemSelectedAsTheMenuListedTheEngines() {
+        let listed = Self.entry(.history, kind: .image)
+        let other = Self.entry(.history, kind: .image)
+        func selecting(_ entries: [LibraryEntry]) -> LibrarySelectionState {
+            .make(entries: entries, open: nil, hasCollections: false, canDelete: true)
+        }
+        let request = LibraryEngineRequest(operation: .extractText, choice: .onThisMac, item: listed.id, generation: 1)
+
+        XCTAssertTrue(request.isFor(selecting([listed])))
+        XCTAssertFalse(request.isFor(selecting([other])), "One selected since doesn't get it")
+        XCTAssertFalse(request.isFor(selecting([])))
+    }
+
+    func testAWithMenuListsTheEnginesForTheItemAndChoosesOne() {
+        let commands = LibraryWindowCommands()
+        let here = RequestEngineOption(choice: .onThisMac, title: "On This Mac", isDefault: false)
+        let haiku = RequestEngineOption(choice: .cloud(.anthropic), title: "Claude Haiku 5.5", isDefault: true)
+        let openAI = RequestEngineOption(choice: .cloud(.openAI), title: "OpenAI", isDefault: false,
+                                         help: "Add an API key for OpenAI in Settings › AI.")
+        var engines: ActionMenu.Engines? = ActionMenu.Engines(options: [here, haiku, openAI], current: .cloud(.anthropic))
+        commands.engineMenuForSelection = { _ in engines }
+        let selected = Self.entry(.history, kind: .image)
+        let selection = LibrarySelectionState.make(entries: [selected], open: nil, hasCollections: false,
+                                                   canDelete: true)
+        commands.updateItemContext(LibraryItemContext(selection: selection, canExtractText: true, canTranslate: true))
+        let lister = LibraryEngineMenu(.extractText)
+        lister.commands = commands
+        lister.isLibraryInFront = { true }
+        let menu = NSMenu(title: "Extract Text With")
+
+        lister.menuNeedsUpdate(menu)
+
+        // The one the item's requests go to is checked; one a request can't go to is off, saying why.
+        XCTAssertEqual(menu.items.map(\.title), ["On This Mac", "Claude Haiku 5.5", "OpenAI"])
+        XCTAssertEqual(menu.items.map(\.state), [.off, .on, .off])
+        XCTAssertEqual(menu.items.map(\.isEnabled), [true, true, false])
+        XCTAssertEqual(menu.items[2].toolTip, "Add an API key for OpenAI in Settings › AI.")
+        // Each its own, for assistive apps and UI tests: the menu bar's items share no action to tell them by.
+        XCTAssertEqual(menu.items.compactMap(\.identifier?.rawValue),
+                       ["ItemMenu-ExtractTextWith-OnThisMac", "ItemMenu-ExtractTextWith-Anthropic",
+                        "ItemMenu-ExtractTextWith-OpenAI"])
+        // Choosing one makes the text of the item selected as the menu opened with it.
+        menu.performActionForItem(at: 0)
+        XCTAssertEqual(commands.engineRequest?.operation, .extractText)
+        XCTAssertEqual(commands.engineRequest?.choice, .onThisMac)
+        XCTAssertEqual(commands.engineRequest?.item, selected.id)
+        let first = commands.engineRequest?.generation
+        menu.performActionForItem(at: 0)
+        XCTAssertNotEqual(commands.engineRequest?.generation, first, "Chosen again, it is asked for again")
+
+        // With nothing but this Mac to choose, nothing to choose for, an item that can't be made, or the library behind
+        // another window, it lists nothing to choose.
+        engines = ActionMenu.Engines(options: [here], current: .onThisMac)
+        lister.menuNeedsUpdate(menu)
+        XCTAssertEqual(menu.items.map(\.title), ["No Image to Read"])
+        XCTAssertFalse(menu.items[0].isEnabled)
+        engines = nil
+        lister.menuNeedsUpdate(menu)
+        XCTAssertEqual(menu.items.map(\.title), ["No Image to Read"])
+        engines = ActionMenu.Engines(options: [here, haiku], current: .onThisMac)
+        commands.updateItemContext(LibraryItemContext(selection: selection, canExtractText: false, canTranslate: true))
+        lister.menuNeedsUpdate(menu)
+        XCTAssertEqual(menu.items.map(\.title), ["No Image to Read"])
+        commands.updateItemContext(LibraryItemContext(selection: selection, canExtractText: true, canTranslate: true))
+        lister.isLibraryInFront = { false }
+        lister.menuNeedsUpdate(menu)
+        XCTAssertEqual(menu.items.map(\.title), ["No Image to Read"])
+        let translations = LibraryEngineMenu(.translate)
+        translations.commands = commands
+        translations.menuNeedsUpdate(menu)
+        XCTAssertEqual(menu.items.map(\.title), ["No Item to Translate"])
+        // Translate With's choice translates the item with it.
+        translations.isLibraryInFront = { true }
+        translations.menuNeedsUpdate(menu)
+        XCTAssertEqual(menu.items.compactMap(\.identifier?.rawValue),
+                       ["ItemMenu-TranslateWith-OnThisMac", "ItemMenu-TranslateWith-Anthropic"])
+        menu.performActionForItem(at: 1)
+        XCTAssertEqual(commands.engineRequest?.operation, .translate)
+        XCTAssertEqual(commands.engineRequest?.choice, .cloud(.anthropic))
+        XCTAssertEqual(commands.engineRequest?.item, selected.id)
     }
 
     func testTranslateIsForOneTextOrImageWhoseContentCanBeRead() {
@@ -617,6 +816,254 @@ final class LibraryCommandsTests: XCTestCase {
         XCTAssertEqual(save.title, "Save Translation as Snippet")
     }
 
+    func testTheItemMenuAnswersTheQuestionTheColumnAsksBeforeSending() {
+        let controller = LibraryWindowController(session: CaptureSession(), autosaveName: nil)
+        let send = NSMenuItem(title: "Send", action: #selector(LibraryWindowController.sendResultRequest(_:)),
+                              keyEquivalent: "")
+        let cancel = NSMenuItem(title: "Don't Send",
+                                action: #selector(LibraryWindowController.cancelResultRequest(_:)), keyEquivalent: "")
+        let keep = NSMenuItem(title: "Don't Ask Again",
+                              action: #selector(LibraryWindowController.toggleKeepResultAnswer(_:)), keyEquivalent: "")
+        var question: ActionMenu.Question?
+        var answers: [Bool] = []
+        var kept: [Bool] = []
+        controller.commands.resultColumnQuestion = { question }
+        controller.commands.answerResultQuestion = { answers.append($0) }
+        controller.commands.keepResultAnswer = { kept.append($0) }
+        controller.commands.updateItemContext(LibraryItemContext(resultColumnIsOpen: true))
+
+        // While the column asks nothing, they are hidden.
+        XCTAssertFalse(controller.validateMenuItem(send))
+        XCTAssertTrue(send.isHidden)
+        XCTAssertFalse(controller.validateMenuItem(cancel))
+        XCTAssertTrue(cancel.isHidden)
+        XCTAssertFalse(controller.validateMenuItem(keep))
+        XCTAssertTrue(keep.isHidden)
+
+        // While it asks, they are its answers, named for where the request would go.
+        question = ActionMenu.Question(provider: .anthropic, content: .text, offersDontAskAgain: true,
+                                       keepsAnswer: true)
+        XCTAssertTrue(controller.validateMenuItem(send))
+        XCTAssertFalse(send.isHidden)
+        XCTAssertEqual(send.title, "Send to Anthropic")
+        XCTAssertTrue(controller.validateMenuItem(cancel))
+        XCTAssertFalse(cancel.isHidden)
+        XCTAssertEqual(cancel.title, "Don't Send")
+        XCTAssertTrue(controller.validateMenuItem(keep))
+        XCTAssertFalse(keep.isHidden)
+        XCTAssertEqual(keep.title, "Don't Ask Again for Text Sent to Anthropic")
+        XCTAssertEqual(keep.state, .on)
+        controller.sendResultRequest(send)
+        controller.cancelResultRequest(cancel)
+        controller.toggleKeepResultAnswer(keep)
+        XCTAssertEqual(answers, [true, false])
+        XCTAssertEqual(kept, [false], "Turned off, as it was on")
+
+        // Neither has a key, whichever answer is the default: ⌘Return is the window's.
+        XCTAssertEqual(send.keyEquivalent, "")
+        XCTAssertEqual(cancel.keyEquivalent, "")
+        question = ActionMenu.Question(provider: .anthropic, content: .text, sendIsDefault: false)
+        XCTAssertTrue(controller.validateMenuItem(send))
+        XCTAssertTrue(controller.validateMenuItem(cancel))
+        XCTAssertEqual(send.keyEquivalent, "")
+        XCTAssertEqual(cancel.keyEquivalent, "")
+        // Chosen from the menu, each is what it says, though for text that looks like it holds a credential the
+        // column's default is not to send.
+        controller.sendResultRequest(send)
+        controller.cancelResultRequest(cancel)
+        XCTAssertEqual(answers, [true, false, true, false])
+        // An image's question names images.
+        question = ActionMenu.Question(provider: .openAI, content: .image, offersDontAskAgain: true)
+        XCTAssertTrue(controller.validateMenuItem(keep))
+        XCTAssertEqual(keep.title, "Don't Ask Again for Images Sent to OpenAI")
+        XCTAssertEqual(keep.state, .off)
+        // A question that offers no "Don't ask again" hides it.
+        question = ActionMenu.Question(provider: .openAI, content: .image)
+        XCTAssertTrue(controller.validateMenuItem(send))
+        XCTAssertEqual(send.title, "Send to OpenAI")
+        XCTAssertFalse(controller.validateMenuItem(keep))
+        XCTAssertTrue(keep.isHidden)
+        // Nor are they offered while the column is closed.
+        controller.commands.updateItemContext(LibraryItemContext(resultColumnIsOpen: false))
+        XCTAssertFalse(controller.validateMenuItem(send))
+        XCTAssertTrue(send.isHidden)
+    }
+
+    func testCommandReturnAnswersTheColumnsQuestionAsItsDefaultButtonDoes() throws {
+        let controller = LibraryWindowController(session: CaptureSession(), autosaveName: nil,
+                                                 setActivationPolicy: { _ in })
+        let window = try XCTUnwrap(controller.window)
+        addTeardownBlock { window.close() }
+        var question: ActionMenu.Question?
+        var answers: [Bool] = []
+        controller.commands.resultColumnQuestion = { question }
+        controller.commands.answerResultQuestion = { answers.append($0) }
+        controller.commands.updateItemContext(LibraryItemContext(resultColumnIsOpen: true))
+        func commandReturn(_ keyCode: Int = kVK_Return,
+                           _ modifiers: NSEvent.ModifierFlags = .command) throws -> NSEvent {
+            try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers, timestamp: 0,
+                                           windowNumber: window.windowNumber, context: nil, characters: "\r",
+                                           charactersIgnoringModifiers: "\r", isARepeat: false,
+                                           keyCode: UInt16(keyCode)))
+        }
+        XCTAssertFalse(window.performKeyEquivalent(with: try commandReturn()), "Nothing asked: the key goes on")
+
+        // The window takes it while the column asks, answering as the column's default button does.
+        question = ActionMenu.Question(provider: .anthropic, content: .text)
+        XCTAssertTrue(window.performKeyEquivalent(with: try commandReturn()))
+        XCTAssertTrue(window.performKeyEquivalent(with: try commandReturn(kVK_ANSI_KeypadEnter)))
+        XCTAssertEqual(answers, [true, true])
+        // Text that looks like it holds a credential isn't sent.
+        question = ActionMenu.Question(provider: .anthropic, content: .text, sendIsDefault: false)
+        XCTAssertTrue(window.performKeyEquivalent(with: try commandReturn()))
+        XCTAssertEqual(answers, [true, true, false])
+        // With another modifier, aimed at another window, or the column closed, it is someone else's.
+        XCTAssertFalse(window.performKeyEquivalent(with: try commandReturn(kVK_Return, [.command, .option])))
+        let elsewhere = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command,
+                                                       timestamp: 0, windowNumber: 0, context: nil, characters: "\r",
+                                                       charactersIgnoringModifiers: "\r", isARepeat: false,
+                                                       keyCode: UInt16(kVK_Return)))
+        XCTAssertFalse(window.performKeyEquivalent(with: elsewhere))
+        controller.commands.updateItemContext(LibraryItemContext(resultColumnIsOpen: false))
+        XCTAssertFalse(window.performKeyEquivalent(with: try commandReturn()))
+        XCTAssertEqual(answers.count, 3)
+    }
+
+    func testAHeldOrComposedCommandReturnAnswersNothingMore() throws {
+        let controller = LibraryWindowController(session: CaptureSession(), autosaveName: nil,
+                                                 setActivationPolicy: { _ in })
+        let window = try XCTUnwrap(controller.window)
+        addTeardownBlock { window.close() }
+        var answers: [Bool] = []
+        controller.commands.resultColumnQuestion = { ActionMenu.Question(provider: .anthropic, content: .text) }
+        controller.commands.answerResultQuestion = { answers.append($0) }
+        controller.commands.updateItemContext(LibraryItemContext(resultColumnIsOpen: true))
+        func commandReturn(isARepeat: Bool) throws -> NSEvent {
+            try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command, timestamp: 0,
+                                           windowNumber: window.windowNumber, context: nil, characters: "\r",
+                                           charactersIgnoringModifiers: "\r", isARepeat: isARepeat,
+                                           keyCode: UInt16(kVK_Return)))
+        }
+
+        // Held down, it has answered already: a question asked meanwhile is left for the person.
+        XCTAssertTrue(window.performKeyEquivalent(with: try commandReturn(isARepeat: true)))
+        XCTAssertEqual(answers, [])
+        // While an input method composes in the text, the key is the composition's.
+        let content = try XCTUnwrap(window.contentView)
+        let field = NSTextField(frame: NSRect(x: 0, y: 50, width: 200, height: 22))
+        content.addSubview(field)
+        XCTAssertTrue(window.makeFirstResponder(field))
+        let fieldEditor = try XCTUnwrap(window.firstResponder as? NSTextView)
+        fieldEditor.setMarkedText("ni", selectedRange: NSRange(location: 2, length: 0),
+                                  replacementRange: NSRange(location: NSNotFound, length: 0))
+        XCTAssertTrue(fieldEditor.hasMarkedText())
+        XCTAssertFalse(window.performKeyEquivalent(with: try commandReturn(isARepeat: false)))
+        XCTAssertEqual(answers, [])
+    }
+
+    func testTheItemMenusAnswersAreOffWhileAnInputMethodComposes() throws {
+        let controller = LibraryWindowController(session: CaptureSession(), autosaveName: nil,
+                                                 setActivationPolicy: { _ in })
+        let window = try XCTUnwrap(controller.window)
+        addTeardownBlock { window.close() }
+        var question = ActionMenu.Question(provider: .anthropic, content: .text, offersDontAskAgain: true)
+        controller.commands.resultColumnQuestion = { question }
+        controller.commands.updateItemContext(LibraryItemContext(resultColumnIsOpen: true))
+        let send = NSMenuItem(title: "Send", action: #selector(LibraryWindowController.sendResultRequest(_:)),
+                              keyEquivalent: "")
+        let cancel = NSMenuItem(title: "Don't Send",
+                                action: #selector(LibraryWindowController.cancelResultRequest(_:)), keyEquivalent: "")
+        let keep = NSMenuItem(title: "Don't Ask Again",
+                              action: #selector(LibraryWindowController.toggleKeepResultAnswer(_:)), keyEquivalent: "")
+        XCTAssertTrue(controller.validateMenuItem(send))
+        XCTAssertTrue(controller.validateMenuItem(cancel))
+        XCTAssertTrue(controller.validateMenuItem(keep))
+
+        // While an input method composes in the text, the answers are off, as Extract Text and Translate are.
+        let content = try XCTUnwrap(window.contentView)
+        let field = NSTextField(frame: NSRect(x: 0, y: 50, width: 200, height: 22))
+        content.addSubview(field)
+        XCTAssertTrue(window.makeFirstResponder(field))
+        let fieldEditor = try XCTUnwrap(window.firstResponder as? NSTextView)
+        fieldEditor.setMarkedText("ni", selectedRange: NSRange(location: 2, length: 0),
+                                  replacementRange: NSRange(location: NSNotFound, length: 0))
+        XCTAssertTrue(fieldEditor.hasMarkedText())
+        XCTAssertFalse(controller.validateMenuItem(send))
+        XCTAssertFalse(send.isHidden, "Still the question's answer, only off")
+        XCTAssertFalse(controller.validateMenuItem(cancel))
+        XCTAssertFalse(controller.validateMenuItem(keep))
+        // Off, they still follow the question, as the menu shows them.
+        question = ActionMenu.Question(provider: .openAI, content: .image, offersDontAskAgain: true)
+        XCTAssertFalse(controller.validateMenuItem(send))
+        XCTAssertEqual(send.title, "Send to OpenAI")
+        XCTAssertFalse(controller.validateMenuItem(keep))
+        XCTAssertEqual(keep.title, "Don't Ask Again for Images Sent to OpenAI")
+
+        // Once the composition ends, they are on again.
+        fieldEditor.unmarkText()
+        XCTAssertTrue(controller.validateMenuItem(send))
+        XCTAssertTrue(controller.validateMenuItem(cancel))
+        XCTAssertTrue(controller.validateMenuItem(keep))
+    }
+
+    func testTheItemMenusAnswersAreOffWhileASheetCoversTheWindow() async throws {
+        let controller = LibraryWindowController(session: CaptureSession(), autosaveName: nil,
+                                                 setActivationPolicy: { _ in })
+        let window = try XCTUnwrap(controller.window)
+        addTeardownBlock { window.close() }
+        var question = ActionMenu.Question(provider: .anthropic, content: .text)
+        controller.commands.resultColumnQuestion = { question }
+        controller.commands.updateItemContext(LibraryItemContext(resultColumnIsOpen: true))
+        let send = NSMenuItem(title: "Send", action: #selector(LibraryWindowController.sendResultRequest(_:)),
+                              keyEquivalent: "")
+        XCTAssertTrue(controller.validateMenuItem(send))
+        // A sheet shows the window it covers, and the Library in it would say what its own selection allows: a plain
+        // view stands in for it.
+        window.contentViewController = nil
+        window.contentView = NSView(frame: NSRect(x: 0, y: 0, width: 400, height: 300))
+
+        // While a sheet over the window, as New Collection's, has the keys, the answers are off.
+        let sheet = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 280, height: 120), styleMask: [.titled],
+                            backing: .buffered, defer: false)
+        window.beginSheet(sheet, completionHandler: { _ in })
+        defer {
+            if window.attachedSheet === sheet { window.endSheet(sheet) }
+            sheet.orderOut(nil)
+        }
+        XCTAssertTrue(window.attachedSheet === sheet)
+        XCTAssertFalse(controller.validateMenuItem(send))
+        XCTAssertFalse(send.isHidden, "Still the question's answer, only off")
+        // Off, Send still follows the question, as the menu shows it.
+        question = ActionMenu.Question(provider: .openAI, content: .text)
+        XCTAssertFalse(controller.validateMenuItem(send))
+        XCTAssertEqual(send.title, "Send to OpenAI")
+
+        // Once the sheet is gone, they are on again.
+        window.endSheet(sheet)
+        try await SearchTestSupport.waitUntil { window.attachedSheet == nil }
+        XCTAssertTrue(controller.validateMenuItem(send))
+    }
+
+    func testEscapeAnswersTheColumnsQuestionBeforeItClosesTheColumn() {
+        let controller = LibraryWindowController(session: CaptureSession(), autosaveName: nil)
+        var asks = true
+        var answers: [Bool] = []
+        controller.commands.resultColumnQuestion = {
+            asks ? ActionMenu.Question(provider: .anthropic, content: .text) : nil
+        }
+        controller.commands.answerResultQuestion = { answers.append($0) }
+        controller.commands.updateItemContext(LibraryItemContext(resultColumnIsOpen: true))
+
+        XCTAssertTrue(controller.commands.cancelResultColumn(isCommandPeriod: false))
+
+        // Nothing is sent, and the column stays.
+        XCTAssertEqual(answers, [false])
+        XCTAssertEqual(controller.commands.closeResultColumnRequest, 0)
+        asks = false
+        XCTAssertTrue(controller.commands.cancelResultColumn(isCommandPeriod: false))
+        XCTAssertEqual(controller.commands.closeResultColumnRequest, 1)
+    }
+
     func testTheTextBesideAnImageIsCopiedAndSavedFromTheItemMenuOnceItIsWhole() {
         let controller = LibraryWindowController(session: CaptureSession(), autosaveName: nil)
         let copy = NSMenuItem(title: "Copy Text", action: #selector(LibraryWindowController.copyResultText(_:)),
@@ -661,7 +1108,7 @@ final class LibraryCommandsTests: XCTestCase {
             replacementRange: NSRange(location: NSNotFound, length: 0)
         )
 
-        XCTAssertFalse(controller.validateMenuItem(extract), "The input method keeps ⇧⌘T while it composes")
+        XCTAssertFalse(controller.validateMenuItem(extract), "⇧⌘T does nothing while an input method composes")
     }
 
     func testExtractTextIsForOneImageWhoseContentCanBeRead() {

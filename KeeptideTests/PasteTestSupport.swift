@@ -50,6 +50,8 @@ final class PasteFixture {
 /// By default every check passes for TextEdit, with V on key code 9.
 @MainActor
 final class FakeDirectPasteSystem {
+    /// A macOS before 27.3 unless a test says otherwise: whatever this Mac runs, Keeptide sees all the access it has.
+    var setup: DirectPasteSetup = .accessibility
     var front: PasteTarget? = .textEdit
     var permitted = true
     var secureInput = false
@@ -69,6 +71,7 @@ final class FakeDirectPasteSystem {
 
     var system: DirectPasteSystem {
         DirectPasteSystem(
+            setup: setup,
             frontmostTarget: {
                 self.probes += 1
                 self.onProbe?()

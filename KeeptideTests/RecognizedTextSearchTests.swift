@@ -215,7 +215,7 @@ final class RecognizedTextSearchTests: XCTestCase {
                 context.reset()
                 defer { context.reset() }
                 return try StoredRecords.searchProjection(itemIDs: [image.itemID], maximumTextBytes: .max,
-                                                          identity: identity, in: context)
+                                                          identity: identity, textLinksSince: .distantPast, in: context)
             }
         }
         let made = try await projected()

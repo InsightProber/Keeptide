@@ -245,11 +245,13 @@ actor HistoryConsumer {
         while !remaining.isEmpty {
             try Task.checkCancellation()
             let batch = Array(remaining.prefix(Self.batchSize))
+            let textLinksSince = controller.textLinksSince
             let projected = try await controller.perform { context in
                 context.reset()
                 defer { context.reset() }
                 return try StoredRecords.searchProjection(
-                    itemIDs: batch, maximumTextBytes: Self.textByteBudget, identity: identity, in: context
+                    itemIDs: batch, maximumTextBytes: Self.textByteBudget, identity: identity,
+                    textLinksSince: textLinksSince, in: context
                 )
             }
             guard projected.processed > 0 else { throw SearchIndexError.corrupt }

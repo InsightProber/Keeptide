@@ -51,6 +51,69 @@ final class ProviderConnectionsTests: XCTestCase {
         }.joined(separator: "\n")
     }
 
+    func testARequestReadsItsProvidersKeyAndSaysWhyWhenItCant() async throws {
+        let defaults = try preferences()
+        let keychain = KeychainStandIn()
+        let connections = connections(defaults, keychain: keychain)
+        await assertNoKey(connections, "Add an API key for Anthropic in Settings › AI.")
+
+        _ = try await connections.keep(listing(claudeKey, .anthropic, [haiku]))
+        let key = try await connections.key(for: .anthropic)
+        XCTAssertEqual(key.value, claudeKey.value)
+
+        // Gone from the keychain, as when deleted in Keychain Access, or not to be read.
+        keychain.answer(errSecItemNotFound, to: .copy)
+        await assertNoKey(connections, CredentialError.missing(.anthropic).message)
+        keychain.answer(errSecAuthFailed, to: .copy)
+        await assertNoKey(connections, CredentialError.unreadable(.anthropic, errSecAuthFailed).message)
+        // An item that holds another provider's key: that key is never sent.
+        keychain.answer(errSecSuccess, data: Data(openAIKey.value.utf8), to: .copy)
+        await assertNoKey(connections, "The key kept for Anthropic isn't one of its API keys. Replace it in Settings › AI.")
+    }
+
+    func testAKeyRemovedWhileARequestReadsItIsntSent() async throws {
+        let defaults = try preferences()
+        let keychain = KeychainStandIn()
+        let connections = connections(defaults, keychain: keychain)
+        _ = try await connections.keep(listing(claudeKey, .anthropic, [haiku]))
+        let copying = ReadStarted()
+        let release = DispatchSemaphore(value: 0)
+        keychain.whileCopying {
+            copying.mark()
+            release.wait()
+        }
+
+        let reading = Task { try await connections.key(for: .anthropic) }
+        let readStarted = await waitUntil { copying.isMarked }
+        XCTAssertTrue(readStarted)
+        let removing = Task { try await connections.remove(.anthropic) }
+        let changeBegun = await waitUntil { connections.changing.contains(.anthropic) }
+        XCTAssertTrue(changeBegun)
+        release.signal()
+
+        do {
+            _ = try await reading.value
+            XCTFail("A key being removed was read for a request")
+        } catch let error as GenerationError {
+            XCTAssertEqual(error, GenerationError(kind: .keyChanged,
+                                                  message: "The Anthropic API key changed. Try again."))
+        }
+        try await removing.value
+    }
+
+    private func assertNoKey(_ connections: ProviderConnections, _ message: String,
+                             line: UInt = #line) async {
+        do {
+            _ = try await connections.key(for: .anthropic)
+            XCTFail("A key was read", line: line)
+        } catch let error as GenerationError {
+            XCTAssertEqual(error.kind, .keyUnavailable, line: line)
+            XCTAssertEqual(error.message, message, line: line)
+        } catch {
+            XCTFail("\(error)", line: line)
+        }
+    }
+
     func testAKeyIsKeptInTheKeychainAndWhatIsKeptOfItAndItsModelsIsReadBack() async throws {
         let defaults = try preferences()
         let keychain = KeychainStandIn()
@@ -308,6 +371,19 @@ final class ProviderConnectionsTests: XCTestCase {
         XCTAssertEqual(connections.failures, [:], "Nothing is kept of a key not kept")
         XCTAssertFalse(stored(in: defaults).contains(openAIKey.value))
         XCTAssertFalse(stored(in: defaults).contains(claudeKey.value))
+    }
+
+    func testAConnectionCancelledBeforeTheKeyIsSentSendsNothing() async throws {
+        let providers = ProvidersStandIn()
+        let connections = connections(try preferences(), providers: providers)
+        let key = openAIKey
+
+        let connecting = Task { try await connections.connect(key, to: .openAI) }
+        connecting.cancel()
+        let result = await connecting.result
+
+        XCTAssertThrowsError(try result.get()) { XCTAssertTrue($0 is CancellationError, "\($0)") }
+        XCTAssertTrue(providers.asked.isEmpty)
     }
 
     func testRefreshingListsWithTheKeptKeyAndKeepsOnlyAWholeList() async throws {
@@ -711,71 +787,6 @@ final class ProviderConnectionsTests: XCTestCase {
     }
 }
 
-/// The providers' lists as a test says them, which records who was asked with which key. What `whileListing` gives
-/// runs as the next list is being read, before it is given, so that a test can change things at that moment.
-private final class ProvidersStandIn: @unchecked Sendable {
-    private let lock = NSLock()
-    private var answers: [ProviderPreset.ID: Result<[RemoteModel], any Error>] = [:]
-    private var recorded: [(provider: ProviderPreset.ID, key: String)] = []
-    private var meanwhile: (@Sendable () async -> Void)?
-
-    var asked: [(provider: ProviderPreset.ID, key: String)] { lock.withLock { recorded } }
-
-    /// Gives `result` for each list `provider` is asked for from now on; until then, a list of no models.
-    func answer(_ provider: ProviderPreset.ID, with result: Result<[RemoteModel], any Error>) {
-        lock.withLock { answers[provider] = result }
-    }
-
-    /// Runs `action` as the next list is read, once.
-    func whileListing(_ action: @escaping @Sendable () async -> Void) {
-        lock.withLock { meanwhile = action }
-    }
-
-    var list: ModelLister {
-        { provider, key in
-            let (answer, meanwhile) = self.lock.withLock {
-                self.recorded.append((provider, key.value))
-                defer { self.meanwhile = nil }
-                return (self.answers[provider], self.meanwhile)
-            }
-            await meanwhile?()
-            return try (answer ?? .success([])).get()
-        }
-    }
-}
-
-/// A moment one side says has come, from any thread, and the other waits for.
-private struct Signal: Sendable {
-    private let stream: AsyncStream<Void>
-    private let continuation: AsyncStream<Void>.Continuation
-
-    init() {
-        (stream, continuation) = AsyncStream<Void>.makeStream()
-    }
-
-    func give() {
-        continuation.yield()
-    }
-
-    /// Waits until the moment comes, or ten seconds pass; whether it came.
-    func wait() async -> Bool {
-        let stream = stream
-        return await withTaskGroup(of: Bool.self) { group in
-            group.addTask {
-                for await _ in stream { return true }
-                return false
-            }
-            group.addTask {
-                try? await Task.sleep(for: .seconds(10))
-                return false
-            }
-            let came = await group.next() ?? false
-            group.cancelAll()
-            return came
-        }
-    }
-}
-
 /// A task, for something that runs while it does to cancel it.
 private final class TaskHolder: @unchecked Sendable {
     private let lock = NSLock()
@@ -787,17 +798,14 @@ private final class TaskHolder: @unchecked Sendable {
     }
 }
 
-/// A clock a test sets.
-private final class TestClock: @unchecked Sendable {
+/// Whether a keychain read has begun, marked from the keychain's own thread.
+private final class ReadStarted: @unchecked Sendable {
     private let lock = NSLock()
-    private var value: Date
+    private var marked = false
 
-    init(_ start: Date) {
-        value = start
+    func mark() {
+        lock.withLock { marked = true }
     }
 
-    var now: Date {
-        get { lock.withLock { value } }
-        set { lock.withLock { value = newValue } }
-    }
+    var isMarked: Bool { lock.withLock { marked } }
 }

@@ -9,9 +9,10 @@ protocol QuickAccessSearch: Sendable {
 
 extension SearchService: QuickAccessSearch {}
 
-/// Where quick access reads how often clips were used: the local usage store, or a stand-in in tests.
+/// Where quick access reads how clips were used: the local usage store, or a stand-in in tests.
 protocol QuickAccessUsage: Sendable {
     func frequent(minimumCount: Int64, since: Date, limit: Int) async throws -> [UsageSummary]
+    func recentlyUsed(limit: Int) async throws -> [UsageSummary]
 }
 
 extension LocalUsageStore: QuickAccessUsage {}
@@ -50,7 +51,8 @@ struct QuickAccessServices {
     /// What the strip frames and the image preview show comes from here; without it they show only what a
     /// row already knows.
     var preview: PreviewService? = nil
-    /// How often clips were used, for the frequent wing; without it there is no wing.
+    /// How clips were used: the frequent wing, and the clips used last, which it places among the recent clips.
+    /// Without it there is no wing, and the recent clips go by their copies alone.
     var usage: (any QuickAccessUsage)? = nil
     /// Saving a capture as a snippet uses the same service and transaction rules as the library.
     var library: LibraryService? = nil
@@ -70,6 +72,19 @@ struct QuickAccessServices {
     var linkPreviews: LinkPreviewCenter? = nil
     /// Catches a pending usage mirror up before an activity-ordered browse reads it.
     var synchronizeSearch: (@MainActor @Sendable () async throws -> Void)? = nil
+    /// The engine a person's request for a task goes to, as Settings › AI chose it, made as they ask: nil for this
+    /// Mac's, or why the request can't go. Without it, every request is made on this Mac.
+    var requestEngine: (@MainActor (DerivedTextOperation) -> Result<(any ChosenEngine)?, GenerationError>)? = nil
+    /// The engines a person may choose for one request for a task, as its With menu lists them. Without it, no With
+    /// menu is offered.
+    var engineChoices: (@MainActor (DerivedTextOperation) -> [RequestEngineOption])? = nil
+    /// Whether those engines offer more than this Mac's, told without naming their models, as the panel asks each time
+    /// it draws. Without it, the engines are counted.
+    var offersEngineChoice: (@MainActor (DerivedTextOperation) -> Bool)? = nil
+    /// The engine a person's request for a task goes to where they chose a provider for it, made as they ask, or why
+    /// the request can't go. Without it, such a request is made on this Mac.
+    var providerEngine: (@MainActor (DerivedTextOperation, ProviderPreset.ID)
+        -> Result<any ChosenEngine, GenerationError>)? = nil
 }
 
 /// A column of derived text beside the preview: the text recognized in an image, or a translation.
@@ -96,45 +111,67 @@ struct KeptResult: Equatable {
 /// what the store kept of exactly this content, apart from the panel's selection and preview.
 @MainActor
 enum ResultColumnContents {
+    /// What a column shows; the saved result behind it while there is text to take; and what made what the store kept,
+    /// where that is what the column shows, as people see the engine. `keptBy` is nil where the column shows what the
+    /// library knows of, or nothing made: `DerivedTextCoordinator.engineName(for:operation:)` names that.
+    typealias Contents<Column> = (column: Column, result: DerivedText?, keptBy: String?)
+
     /// What the text column shows for an image, and the saved result behind it when that is what it shows. Until
     /// `kept` is what the store said of exactly this image, the column is still reading. A recognition that failed
     /// leaves what was made before, in this session or an earlier one, and says so while it is the latest
     /// recognition's ending.
     static func text(for ref: ContentRef, in derivedText: DerivedTextCoordinator,
-                     kept: KeptResult?) -> (column: TextColumn, result: DerivedText?) {
+                     kept: KeptResult?) -> Contents<TextColumn> {
+        if let question = derivedText.question(for: ref, operation: .extractText) {
+            return (.asking(question), nil, nil)
+        }
         let savedIsRead = kept?.isRead(for: ref) == true
         let saved = savedIsRead ? kept?.result : nil
-        if let job = derivedText.job(for: ref, operation: .extractText) { return (.recognizing(job.snapshot), nil) }
+        // A recognition made in the background for a copy shows nothing until its text is made: the column offers to
+        // extract it, which takes it over. One made for the card the column shows is shown as the person's is.
+        if let job = derivedText.job(for: ref, operation: .extractText), job.priority > .automatic {
+            return (.recognizing(job.snapshot), nil, nil)
+        }
         let made: (column: TextColumn, result: DerivedText?)
         switch derivedText.outcome(for: ref, operation: .extractText) {
         // Recognition on this Mac ends whole or not at all, so the text being saved is whole.
         case .saving(let text, let request, _)?:
             made = (.text(text, keepsLineBreaks: request.keepsLineBreaks, status: .complete), nil)
-        case .saved(let result)?: made = (column(showing: result), result)
+        case .saved(let result)?: made = shown(result)
         case .noText?: made = (.noText, nil)
         case .notSaved(let text, let request, _)?:
             made = (.unsaved(text, keepsLineBreaks: request.keepsLineBreaks), nil)
         case .failed(let error)?:
-            guard savedIsRead else { return (.loading, nil) }
+            guard savedIsRead else { return (.loading, nil, nil) }
             guard let saved else {
                 // Tried again once the store has said it kept none.
-                return (derivedText.isWaitingToStart(ref, operation: .extractText) ? .loading : .failed(error), nil)
+                let isWaiting = derivedText.isWaitingToStart(ref, operation: .extractText)
+                return (isWaiting ? .loading : .failed(error), nil, nil)
             }
-            let kept = column(showing: saved)
+            // What was kept stays, named for what made it rather than for the recognition that failed.
+            let kept = shown(saved)
             let isLatest = derivedText.showsLatestEnding(for: ref, operation: .extractText)
-            return (isLatest ? .failedAgain(kept, error) : kept, saved)
+            return (isLatest ? .failedAgain(kept.column, error) : kept.column, kept.result, saved.engine)
         case nil:
-            guard savedIsRead else { return (.loading, nil) }
-            if let saved { return (column(showing: saved), saved) }
+            guard savedIsRead else { return (.loading, nil, nil) }
+            if let saved {
+                let kept = shown(saved)
+                return (kept.column, kept.result, saved.engine)
+            }
             // Text the person asked for starts once the store has said it kept none.
-            return (derivedText.isWaitingToStart(ref, operation: .extractText) ? .loading : .notStarted, nil)
+            return (derivedText.isWaitingToStart(ref, operation: .extractText) ? .loading : .notStarted, nil, nil)
         }
-        guard let failure = derivedText.failure(for: ref, operation: .extractText) else { return made }
-        return (.failedAgain(made.column, failure), made.result)
+        guard let failure = derivedText.failure(for: ref, operation: .extractText) else {
+            return (made.column, made.result, nil)
+        }
+        return (.failedAgain(made.column, failure), made.result, nil)
     }
 
-    private static func column(showing result: DerivedText) -> TextColumn {
-        .text(result.text, keepsLineBreaks: result.keepsLineBreaks, status: result.status)
+    /// What the column shows of a result made or kept, and the result behind it while there is text to take: an image
+    /// kept as having no text says so, with nothing to take.
+    private static func shown(_ result: DerivedText) -> (column: TextColumn, result: DerivedText?) {
+        guard !result.text.isEmpty else { return (.noText, nil) }
+        return (.text(result.text, keepsLineBreaks: result.keepsLineBreaks, status: result.status), result)
     }
 
     /// What the translation column shows for a text or an image, and the saved result behind it when that is what it
@@ -142,17 +179,20 @@ enum ResultColumnContents {
     /// whether the item is an image, whose missing text is said as an image's. A translation that failed leaves what
     /// was made before, in this session or an earlier one, and says so while it is the latest translation's ending.
     static func translation(for ref: ContentRef, isImage: Bool, in derivedText: DerivedTextCoordinator,
-                            kept: KeptResult?) -> (column: TranslationColumn, result: DerivedText?) {
+                            kept: KeptResult?) -> Contents<TranslationColumn> {
+        if let question = derivedText.question(for: ref, operation: .translate) {
+            return (.asking(question), nil, nil)
+        }
         let savedIsRead = kept?.isRead(for: ref) == true
         let saved = savedIsRead ? kept?.result : nil
         if let job = derivedText.job(for: ref, operation: .translate) {
             let into = derivedText.runningRequest(for: ref, operation: .translate)?.targetLanguage
-            return (.translating(job.snapshot, into: into), nil)
+            return (.translating(job.snapshot, into: into), nil, nil)
         }
         // The text in an image is recognized first, as soon as this Mac's lane has room.
         if let target = derivedText.translationWaitingForText(ref) {
             let hasStarted = derivedText.job(for: ref, operation: .extractText)?.hasStarted == true
-            return (.recognizingText(into: target.translationCode, hasStarted: hasStarted), nil)
+            return (.recognizingText(into: target.translationCode, hasStarted: hasStarted), nil, nil)
         }
         let made: (column: TranslationColumn, result: DerivedText?)
         switch derivedText.outcome(for: ref, operation: .translate) {
@@ -166,24 +206,27 @@ enum ResultColumnContents {
             made = (.unsaved(text, into: request.targetLanguage, status: status), nil)
         case .failed(let error)?:
             let asked = derivedText.failedRequest(for: ref, operation: .translate)?.targetLanguage
-            guard savedIsRead else { return (.loading, nil) }
+            guard savedIsRead else { return (.loading, nil, nil) }
             guard let saved else {
                 // Tried again once the store has said it kept none.
                 let isWaiting = derivedText.isWaitingToStart(ref, operation: .translate)
-                return (isWaiting ? .loading : .failed(error, asked: asked), nil)
+                return (isWaiting ? .loading : .failed(error, asked: asked), nil, nil)
             }
+            // What was kept stays, named for what made it rather than for the translation that failed.
             let kept = translationColumn(showing: saved)
             let isLatest = derivedText.showsLatestEnding(for: ref, operation: .translate)
-            return (isLatest ? .failedAgain(kept, error, asked: asked) : kept, saved)
+            return (isLatest ? .failedAgain(kept, error, asked: asked) : kept, saved, saved.engine)
         case nil:
-            guard savedIsRead else { return (.loading, nil) }
-            if let saved { return (translationColumn(showing: saved), saved) }
+            guard savedIsRead else { return (.loading, nil, nil) }
+            if let saved { return (translationColumn(showing: saved), saved, saved.engine) }
             // A translation the person asked for starts once the store has said it kept none.
-            return (derivedText.isWaitingToStart(ref, operation: .translate) ? .loading : .notStarted, nil)
+            return (derivedText.isWaitingToStart(ref, operation: .translate) ? .loading : .notStarted, nil, nil)
         }
-        guard let failure = derivedText.failure(for: ref, operation: .translate) else { return made }
+        guard let failure = derivedText.failure(for: ref, operation: .translate) else {
+            return (made.column, made.result, nil)
+        }
         let asked = derivedText.failedRequest(for: ref, operation: .translate)?.targetLanguage
-        return (.failedAgain(made.column, failure, asked: asked), made.result)
+        return (.failedAgain(made.column, failure, asked: asked), made.result, nil)
     }
 
     private static func translationColumn(showing result: DerivedText) -> TranslationColumn {
@@ -204,15 +247,19 @@ enum ResultMarks {
                      kept: [ContentRef: DerivedTextSummary], answered: Set<ContentRef>) -> StripTextMark? {
         guard kind == .image else { return nil }
         let (job, outcome) = derivedText.cardState(for: ref, operation: .extractText)
-        if let job { return job.hasStarted ? .recognizing : .waiting }
-        // Text cut off at its length limit is text, as it is when made in this showing.
-        let isKept = kept[ref] != nil
+        // A recognition made in the background, for a copy or for the card a column shows, isn't shown until it is
+        // made.
+        if let job, job.priority == .user { return job.hasStarted ? .recognizing : .waiting }
+        // Text cut off at its length limit is text, as it is when made in this showing; an image kept as having no text
+        // has none.
+        let isKept = kept[ref]?.hasText == true
         switch outcome {
         case .saving?, .saved?, .notSaved?: return .hasText
-        // A failure leaves the text kept from before, which the store is asked for first.
+        // A failure leaves what was kept from before, which the store is asked for first: text, or that the image has
+        // none, which marks nothing, as when it is found in this showing.
         case .failed(let error)?:
-            if isKept { return .hasText }
-            return answered.contains(ref) ? .failed(error.message) : nil
+            if let summary = kept[ref] { return summary.hasText ? .hasText : nil }
+            return answered.contains(ref) ? .failed(error.shownMessage) : nil
         case .noText?: return nil
         case nil: return isKept ? .hasText : nil
         }
@@ -230,7 +277,8 @@ enum ResultMarks {
         }
         guard QuickAccessState.isTranslatable(kind) else { return nil }
         let (job, outcome) = derivedText.cardState(for: ref, operation: .translate)
-        // A translation made in the background isn't shown until it is made.
+        // A translation made in the background, for a copy or for the card a column shows, isn't shown until it is
+        // made.
         if let job, job.priority == .user {
             guard job.hasStarted else { return .waiting }
             let into = derivedText.runningRequest(for: ref, operation: .translate)?.targetLanguage
@@ -246,9 +294,139 @@ enum ResultMarks {
         // A failure leaves the translation kept from before, which the store is asked for first.
         case .failed(let error)?:
             guard answered.contains(ref) else { return nil }
-            return before ?? .failed(error.message)
+            return before ?? .failed(error.shownMessage)
         case .noText?: return nil
         case nil: return before
+        }
+    }
+}
+
+/// Where a result column's text is made, or was, as the column's words name it: on this Mac, or by a cloud model,
+/// by its name once that is known.
+enum ColumnEngine: Equatable {
+    case onThisMac
+    case cloud(String?)
+
+    /// The engine a result names as the one that made it: this Mac's, or a cloud model, by its name where it has one.
+    init(named engine: String?) {
+        guard let engine, engine != GenerationInfo.onThisMac else {
+            self = .onThisMac
+            return
+        }
+        self = .cloud(engine == GenerationInfo.cloudModel ? nil : engine)
+    }
+
+    /// Where, as the words put it after what was done: "on this Mac", "with Claude Haiku 5.5", or "with a cloud model".
+    var phrase: String {
+        switch self {
+        case .onThisMac: "on this Mac"
+        case .cloud(let name?): "with \(name)"
+        case .cloud(nil): "with a cloud model"
+        }
+    }
+
+    /// The same, said on its own: "On this Mac", "With Claude Haiku 5.5".
+    var title: String { phrase.prefix(1).uppercased() + phrase.dropFirst() }
+
+    /// What a request says until the provider of the cloud model it went to has taken it: "Sending to Claude Haiku
+    /// 5.5…", or "Sending to a cloud model…". Nil on this Mac, which sends nothing.
+    var sending: String? {
+        switch self {
+        case .onThisMac: nil
+        case .cloud(let name?): "Sending to \(name)…"
+        case .cloud(nil): "Sending to a cloud model…"
+        }
+    }
+}
+
+/// What a cloud model's result took, as its provider counted it, and about what that cost.
+enum UsageWords {
+    /// "1,180 tokens, about $0.001", or "1,180 tokens": the tokens the provider counted, in and out, and what they cost
+    /// at `price`, priced only where it counted both, as the month's estimate is. Nil where it counted none.
+    static func describe(_ usage: GenerationUsage, price: ModelPrice?) -> String? {
+        guard usage.inputTokens != nil || usage.outputTokens != nil else { return nil }
+        let count = (usage.inputTokens ?? 0) + (usage.outputTokens ?? 0)
+        let tokens = count == 1 ? "1 token" : count.formatted(.number.locale(Locale(identifier: "en_US"))) + " tokens"
+        guard let price, let input = usage.inputTokens, let output = usage.outputTokens else { return tokens }
+        return tokens + ", " + CostEstimate.describe(price.cost(input: input, output: output))
+    }
+
+    /// What `result` took and cost, priced as the list prices the model it names: nil without a result, or for one
+    /// whose engine counted nothing, as this Mac's.
+    static func describe(_ result: DerivedText?) -> String? {
+        guard let result, let usage = result.usage else { return nil }
+        return describe(usage, price: result.model.flatMap(ModelCatalog.price(ofModel:)))
+    }
+}
+
+/// What a column offers beside why a request failed, where something other than trying again sets it right: Settings ›
+/// AI, where a key is added again or another model chosen; this Mac, which makes it instead; the page of the provider's
+/// account where credit is bought or a spending limit raised; or the system's download of the languages a translation
+/// on this Mac needs. Only what a cloud model's provider says, what a cloud model can't take, and languages not
+/// downloaded offer any.
+enum FailureAction: Equatable {
+    /// The provider didn't take the key, or there is none to send; or the model can't make it: the key can't use it, it
+    /// is gone, or it can't take this much.
+    case openAISettings
+    /// The provider isn't available where the person is, the model declined, or the image or text is more than a cloud
+    /// model, or the account in a minute, takes.
+    case useOnThisMac
+    /// The account has no credit left, or reached a spending limit, which its page, in a browser, sets right.
+    case openAccountPage(AccountPage)
+    /// A translation on this Mac needs these languages downloaded, which the system asks the person about.
+    case downloadLanguages(TranslationPair)
+
+    /// What `error` offers; nil where trying again is all there is to do, or nothing would make it.
+    init?(_ error: GenerationError) {
+        switch error.kind {
+        case .keyRejected, .keyUnavailable, .accessDenied, .modelUnavailable, .inputTooLarge: self = .openAISettings
+        case .regionUnavailable, .imageTooLongForCloud, .declined, .tooLargeForAccount: self = .useOnThisMac
+        case .noCredit:
+            guard let page = error.accountPage else { return nil }
+            self = .openAccountPage(page)
+        case .languageNotDownloaded:
+            guard let pair = error.pair else { return nil }
+            self = .downloadLanguages(pair)
+        default: return nil
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .openAISettings: "Open Settings › AI"
+        case .useOnThisMac: "Use on This Mac"
+        case .openAccountPage(let page):
+            switch page.kind {
+            case .billing: "Open Billing"
+            case .spendingLimits: "Open Spending Limits"
+            }
+        case .downloadLanguages: "Download…"
+        }
+    }
+
+    /// What its button's help tag says it does.
+    var help: String {
+        switch self {
+        case .openAISettings: "Opens Settings › AI, where API keys are added and models chosen."
+        case .useOnThisMac: "Makes it on this Mac, without changing Settings › AI."
+        case .openAccountPage(let page):
+            switch page.kind {
+            case .billing: "Opens your \(page.provider.displayName) account's billing page in your browser."
+            case .spendingLimits: "Opens your \(page.provider.displayName) account's spending limits in your browser."
+            }
+        case .downloadLanguages(let pair):
+            "Asks macOS to download \(pair.source.displayName) and \(pair.target.displayName) for translating on this "
+                + "Mac."
+        }
+    }
+
+    /// What the column does for it.
+    var command: QuickAccessCommand {
+        switch self {
+        case .openAISettings: .openAISettings
+        case .useOnThisMac: .useOnThisMac
+        case .openAccountPage(let page): .openAccountPage(page)
+        case .downloadLanguages(let pair): .downloadLanguages(pair)
         }
     }
 }
@@ -259,6 +437,8 @@ enum TextColumn: Equatable {
     case loading
     /// Nothing has been made of the image's text yet: the column offers to extract it.
     case notStarted
+    /// The person is asked before the image goes to a cloud model, and nothing has started.
+    case asking(SendQuestion)
     /// Recognition is waiting or under way.
     case recognizing(GenerationSnapshot)
     /// The image's text, made now or kept from before, line by line or in paragraphs as `keepsLineBreaks` says.
@@ -279,7 +459,7 @@ extension TextColumn {
         switch self {
         case .text(_, let keeps, _), .unsaved(_, let keeps): keeps
         case .failedAgain(let kept, _): kept.keepsLineBreaks
-        case .loading, .notStarted, .recognizing, .noText, .failed: nil
+        case .loading, .notStarted, .asking, .recognizing, .noText, .failed: nil
         }
     }
 
@@ -289,7 +469,44 @@ extension TextColumn {
         switch self {
         case .text(let text, _, .complete), .unsaved(let text, _): text
         case .failedAgain(let kept, _): kept.wholeText
-        case .text, .loading, .notStarted, .recognizing, .noText, .failed: nil
+        case .text, .loading, .notStarted, .asking, .recognizing, .noText, .failed: nil
+        }
+    }
+}
+
+extension TranslationColumn {
+    /// The column as it shows: beside a failure, Try Again counts down to `notBefore()`, when the wait holding the
+    /// request it would send ends, whichever failure the column shows; with none, it may be pressed. Asked only where
+    /// the column shows a failure.
+    func waiting(until notBefore: () -> Date?) -> TranslationColumn {
+        switch self {
+        case .failed(var error, let asked):
+            error.notBefore = notBefore()
+            return .failed(error, asked: asked)
+        case .failedAgain(let kept, var error, let asked):
+            error.notBefore = notBefore()
+            return .failedAgain(kept, error, asked: asked)
+        case .loading, .notStarted, .asking, .translating, .translation, .unsaved, .nothingToTranslate,
+             .recognizingText, .noTextInImage:
+            return self
+        }
+    }
+}
+
+extension TextColumn {
+    /// The column as it shows: beside a failure, Try Again counts down to `notBefore()`, when the wait holding the
+    /// request it would send ends, whichever failure the column shows; with none, it may be pressed. Asked only where
+    /// the column shows a failure.
+    func waiting(until notBefore: () -> Date?) -> TextColumn {
+        switch self {
+        case .failed(var error):
+            error.notBefore = notBefore()
+            return .failed(error)
+        case .failedAgain(let kept, var error):
+            error.notBefore = notBefore()
+            return .failedAgain(kept, error)
+        case .loading, .notStarted, .asking, .recognizing, .text, .unsaved, .noText:
+            return self
         }
     }
 }
@@ -300,6 +517,8 @@ enum TranslationColumn: Equatable {
     case loading
     /// Nothing was translated yet: the column offers to translate.
     case notStarted
+    /// The person is asked before the text, or the image, goes to a cloud model, and nothing has started.
+    case asking(SendQuestion)
     /// Translation is waiting or under way, into the language with this code.
     case translating(GenerationSnapshot, into: String?)
     /// The translation, made now or kept from before, into the language with this code: whole, or as far as it got
@@ -328,7 +547,18 @@ extension TranslationColumn {
              .nothingToTranslate(let into), .recognizingText(let into, _), .noTextInImage(let into),
              .failed(_, let into): into
         case .failedAgain(let kept, _, _): kept.language
-        case .loading, .notStarted: nil
+        case .loading, .notStarted, .asking: nil
+        }
+    }
+
+    /// The languages a translation on this Mac needs downloaded, where the column failed for want of them, whether or
+    /// not it left what it had; nil otherwise.
+    var languagesToDownload: TranslationPair? {
+        switch self {
+        case .failed(let error, _), .failedAgain(_, let error, _):
+            error.kind == .languageNotDownloaded ? error.pair : nil
+        case .loading, .notStarted, .asking, .translating, .translation, .unsaved, .nothingToTranslate,
+             .recognizingText, .noTextInImage: nil
         }
     }
 
@@ -338,8 +568,8 @@ extension TranslationColumn {
         switch self {
         case .translation(let text, _, .complete), .unsaved(let text, _, .complete): text
         case .failedAgain(let kept, _, _): kept.wholeText
-        case .translation, .unsaved, .loading, .notStarted, .translating, .nothingToTranslate, .recognizingText,
-             .noTextInImage, .failed: nil
+        case .translation, .unsaved, .loading, .notStarted, .asking, .translating, .nothingToTranslate,
+             .recognizingText, .noTextInImage, .failed: nil
         }
     }
 
@@ -347,8 +577,8 @@ extension TranslationColumn {
     var isTranslating: Bool {
         switch self {
         case .translating, .recognizingText: true
-        case .loading, .notStarted, .translation, .unsaved, .nothingToTranslate, .noTextInImage, .failed, .failedAgain:
-            false
+        case .loading, .notStarted, .asking, .translation, .unsaved, .nothingToTranslate, .noTextInImage, .failed,
+             .failedAgain: false
         }
     }
 
@@ -364,12 +594,20 @@ extension TranslationColumn {
         return false
     }
 
+    /// Why the latest translation failed, whether or not it left a translation from before; nil while it didn't.
+    var failure: GenerationError? {
+        switch self {
+        case .failed(let error, _), .failedAgain(_, let error, _): error
+        default: nil
+        }
+    }
+
     /// The latest translation failed, whether or not it left a translation from before: it can be tried again.
     var isFailed: Bool {
         switch self {
         case .failed, .failedAgain: true
-        case .loading, .notStarted, .translating, .translation, .unsaved, .nothingToTranslate, .recognizingText,
-             .noTextInImage: false
+        case .loading, .notStarted, .asking, .translating, .translation, .unsaved, .nothingToTranslate,
+             .recognizingText, .noTextInImage: false
         }
     }
 
@@ -377,8 +615,8 @@ extension TranslationColumn {
     var isIncomplete: Bool {
         switch self {
         case .translation(_, _, let status), .unsaved(_, _, let status): status != .complete
-        case .loading, .notStarted, .translating, .nothingToTranslate, .recognizingText, .noTextInImage, .failed,
-             .failedAgain: false
+        case .loading, .notStarted, .asking, .translating, .nothingToTranslate, .recognizingText, .noTextInImage,
+             .failed, .failedAgain: false
         }
     }
 
@@ -389,8 +627,8 @@ extension TranslationColumn {
     var askedLanguage: String? {
         switch self {
         case .failed(_, let asked), .failedAgain(_, _, let asked): asked ?? language
-        case .loading, .notStarted, .translating, .translation, .unsaved, .nothingToTranslate, .recognizingText,
-             .noTextInImage: language
+        case .loading, .notStarted, .asking, .translating, .translation, .unsaved, .nothingToTranslate,
+             .recognizingText, .noTextInImage: language
         }
     }
 }
@@ -602,8 +840,11 @@ final class QuickAccessState {
     /// The column beside the preview, while one is chosen. It shows only for a clip that has one, and stays chosen
     /// while the selection moves through clips that don't.
     private(set) var resultColumn: ResultColumn? {
-        // A translation made in the background for the card the column showed stops as the column closes.
-        didSet { if resultColumn != .translation { dropTranslationWhileViewed() } }
+        // What is made in the background for the card the column showed stops as the column closes.
+        didSet {
+            if resultColumn != .translation { dropTranslationWhileViewed() }
+            if resultColumn != .text { dropTextWhileViewed() }
+        }
     }
     /// Whether text recognized from now on keeps the image's line breaks or joins lines into paragraphs: the person's
     /// choice, which the panel gives as it opens and keeps as Keep Line Breaks changes it.
@@ -616,6 +857,10 @@ final class QuickAccessState {
     private(set) var keptAnswered: [DerivedTextOperation: Set<ContentRef>] = [:]
     /// The clips whose kept results of each operation have been read for, or are being read for, in this showing.
     @ObservationIgnored private var keptAsked: [DerivedTextOperation: Set<ContentRef>] = [:]
+    /// The engines a person chose for clips' text, and for their translations, with a With menu or Use on This Mac:
+    /// each clip's requests of the kind go to its own, as Try Again's and another language's do, until the panel opens
+    /// again.
+    private var chosenEngines: [DerivedTextOperation: [ContentRef: EngineChoice]] = [:]
     /// The clip, and the column beside it, whose result was copied just now: the preview's bar says so for a moment,
     /// beside that result.
     private var copied: (ref: ContentRef, column: ResultColumn)?
@@ -641,9 +886,19 @@ final class QuickAccessState {
     /// How long a card shows in the translation column before Translate automatically translates it, so cards passed
     /// over while moving through the list cost nothing.
     var viewedTranslationDelay: Duration = .milliseconds(600)
-    /// The card the column shows whose translation is made in the background while it shows.
+    /// The card the column shows whose translation is made in the background while it shows, or that the person asked
+    /// for a translation of: it isn't translated in the background again until it is left.
     @ObservationIgnored private var viewedTranslation: ContentRef?
     @ObservationIgnored private var viewedTranslationWait: Task<Void, Never>?
+    /// Whether the image card moved to while the text column shows has its text recognized in the background, as
+    /// Settings' Extract text automatically says; the panel gives it as it opens.
+    var extractsTextAutomatically = false
+    /// How long an image card shows in the text column before Extract text automatically recognizes its text.
+    var viewedTextDelay: Duration = .milliseconds(600)
+    /// The image card the column shows whose text is recognized in the background while it shows, or whose text the
+    /// person asked for: it isn't recognized in the background again until it is left.
+    @ObservationIgnored private var viewedText: ContentRef?
+    @ObservationIgnored private var viewedTextWait: Task<Void, Never>?
     /// The language Settings fixes translations in; nil for the last used one.
     private var fixedTranslationTarget: String?
     /// What the panel knows of the languages translations can be made in: those Translation offers, read again each
@@ -687,6 +942,8 @@ final class QuickAccessState {
     @ObservationIgnored var announce: (@MainActor (String) -> Void)?
 
     @ObservationIgnored private let services: @MainActor () -> QuickAccessServices?
+    /// This Mac's clock, which says whether the time a provider asked to wait has passed.
+    @ObservationIgnored private let now: () -> Date
     @ObservationIgnored private var session: PasteSession?
     @ObservationIgnored private var isOpen = false
     /// The session a copy is running for; a reopened panel's session can copy at once.
@@ -727,6 +984,9 @@ final class QuickAccessState {
     /// The session's one read of the frequent wing's candidates, in rank order: each the row of its clip, or nil where
     /// the clip cannot show. nil without a wing to read.
     @ObservationIgnored private var frequentRead: Task<[QuickAccessRow?], Never>?
+    /// The session's one read of the clips used from Keeptide last, which places them among the recent clips. nil
+    /// without one.
+    @ObservationIgnored private var recentUseRead: Task<RecentUses, Never>?
     /// The opening's read of the collections, or one asked for since.
     @ObservationIgnored private var collectionsRead: Task<Void, Never>?
     /// The list was changed, and VoiceOver is to hear which once its first page is in.
@@ -750,8 +1010,10 @@ final class QuickAccessState {
     }
 
     init(services: @escaping @MainActor () -> QuickAccessServices?,
-         preferredLanguages: @escaping () -> [String] = { Locale.preferredLanguages }) {
+         preferredLanguages: @escaping () -> [String] = { Locale.preferredLanguages },
+         now: @escaping () -> Date = { Date() }) {
         self.services = services
+        self.now = now
         translationLanguages = TranslationLanguageState(preferred: preferredLanguages)
     }
 
@@ -796,8 +1058,8 @@ final class QuickAccessState {
 
     /// What Return does with the translation of the selected clip.
     private var translationActions: QuickAccessActions {
-        QuickAccessActions.make(target: pasteTarget, availability: directPaste, kind: .text,
-                                takesText: true, resultName: "Translation")
+        QuickAccessActions.make(target: pasteTarget, availability: directPaste, kind: .text, takesText: true,
+                                resultName: "Translation")
     }
 
     /// What the panel offers for a listed row, such as the one a right-click is on, which need not be the selected one.
@@ -824,6 +1086,7 @@ final class QuickAccessState {
         keptResults = [:]
         keptAnswered = [:]
         keptAsked = [:]
+        chosenEngines = [:]
         hiddenFacets = []
         leftCollections = [:]
         isOpen = true
@@ -842,12 +1105,18 @@ final class QuickAccessState {
 
     func close() {
         isOpen = false
+        // Nobody is left to answer what the result columns asked: nothing they asked about is sent.
+        services()?.derivedText?.putAwayQuestions()
         translationLanguages.cancelReads()
+        checkingDownloadedPair?.cancel()
+        checkingDownloadedPair = nil
         // A list changed just before closing is not announced later.
         announcesList = false
         cancelLoads()
         frequentRead?.cancel()
         frequentRead = nil
+        recentUseRead?.cancel()
+        recentUseRead = nil
         collectionsRead?.cancel()
         collectionsRead = nil
         detailLoads.values.forEach { $0.cancel() }
@@ -864,6 +1133,21 @@ final class QuickAccessState {
         isLoadingOriginalPreview = false
         failure = nil
         dropCommandReview()
+    }
+
+    /// Settings cleared every saved result: what the panel read of them is forgotten, and an open panel reads the
+    /// framed cards' marks and the open column's result again.
+    func savedResultsCleared() {
+        keptResults = [:]
+        keptAnswered = [:]
+        keptAsked = [:]
+        guard isOpen else { return }
+        let kinds = Dictionary(selection.rows.map { ($0.ref, $0.kind) }, uniquingKeysWith: { first, _ in first })
+        let framed = Array(details.keys)
+        readKeptResults(of: framed.filter { kinds[$0] == .image }, operation: .extractText)
+        readKeptResults(of: framed.filter { kinds[$0].map(Self.isTranslatable) == true }, operation: .translate)
+        readSavedText()
+        readSavedTranslation()
     }
 
     /// The library opened or closed; an open panel reloads its current query. The new session keeps the target
@@ -1132,6 +1416,124 @@ final class QuickAccessState {
         return row.ref
     }
 
+    /// How long is left before the selected clip's request for `operation` may be sent again, as Try Again, ⌘T and
+    /// ⇧⌘T ask for it, where the provider it goes to turned it away for too many requests and said how long to wait;
+    /// nil where it may be sent now, as to another engine. The column needn't show it: asked for meanwhile, the column
+    /// shows why and how long is left, and sends nothing.
+    func tooSoonToTryAgain(_ operation: DerivedTextOperation) -> Duration? {
+        guard let row = selection.selectedRow else { return nil }
+        return waitHolding(operation, of: row)?.waitLeft(at: now())
+    }
+
+    /// How long is left before translating the selected clip into `language`, or with none into the language Try Again
+    /// asks for, may be asked for, where the provider it goes to turned that translation away for too many requests.
+    /// Another language, or another engine, is a new request, which goes.
+    func tooSoonToTranslate(into language: Locale.Language?) -> Duration? {
+        guard let row = selection.selectedRow else { return nil }
+        return waitHolding(.translate, of: row, into: language)?.waitLeft(at: now())
+    }
+
+    /// How long is left before the selected clip's request for `operation` may go where `choice` sends it, as a With
+    /// menu chose it, where that provider turned it away for too many requests; nil for another engine.
+    func tooSoon(_ operation: DerivedTextOperation, choosing choice: EngineChoice) -> Duration? {
+        guard let row = selection.selectedRow else { return nil }
+        return waitHolding(operation, of: row, choosing: choice)?.waitLeft(at: now())
+    }
+
+    /// The wait that holds `row`'s request for `operation`, made with `choice`, else with the engine its requests go to
+    /// now, and for a translation into `language`, else the one Try Again asks for; nil where it may be sent now. An
+    /// image translated with a cloud model is read first, where its text isn't known, by the engine that reads its
+    /// text, unless the model reads it and translates in one request; with this Mac's, here.
+    private func waitHolding(_ operation: DerivedTextOperation, of row: QuickAccessRow,
+                             into language: Locale.Language? = nil,
+                             choosing choice: EngineChoice? = nil) -> GenerationError? {
+        guard let derivedText = services()?.derivedText else { return nil }
+        let isImageTranslation = operation == .translate && row.kind == .image
+        // Most clips have no wait: their engines needn't be made.
+        guard derivedText.hasWaits(for: row.ref, operation: operation)
+                || isImageTranslation && derivedText.hasWaits(for: row.ref, operation: .extractText) else { return nil }
+        // A With menu's choice names its provider, whether or not its engine can be made.
+        let engine: (any ChosenEngine)?
+        let providers: Set<ProviderPreset.ID>
+        switch choice {
+        case .cloud(let provider)?:
+            engine = if case .success(let made)? = services()?.providerEngine?(operation, provider) { made } else { nil }
+            providers = [provider]
+        case .onThisMac?:
+            (engine, providers) = (nil, [])
+        case nil:
+            engine = chosenEngine(for: operation, of: row.ref)
+            providers = DerivedTextCoordinator.providers(of: engine)
+        }
+        guard operation == .translate else {
+            return derivedText.waitingFailure(for: row.ref, operation: operation, sendingTo: providers)
+        }
+        let target = requestedTarget(language, for: row, derivedText)
+        guard isImageTranslation else {
+            return derivedText.waitingFailure(for: row.ref, operation: .translate, sendingTo: providers, into: target)
+        }
+        let readsHere = (choice ?? self.choice(for: .translate, of: row.ref)) == .onThisMac
+        let reader = readsFirst(row.ref) && !readsHere ? chosenEngine(for: .extractText, of: row.ref) : nil
+        return derivedText.waitingFailure(translatingImage: row.ref, into: target, recognizingWith: reader,
+                                          translatingWith: engine, sendingTo: providers)
+    }
+
+    /// The language translating `row` asks for: `language`; else, as Try Again asks for it, after a translation into
+    /// the language its text is in already, the next one, else the language that failed or the one shown, else the
+    /// one translations are made in; in the region the person wants it in. A column not open for `row` shows, once it
+    /// opens, the request under way, else the latest one's ending.
+    private func requestedTarget(_ language: Locale.Language?, for row: QuickAccessRow,
+                                 _ derivedText: DerivedTextCoordinator) -> Locale.Language {
+        let isShown = translationColumnRef == row.ref
+        let column = isShown ? translationColumnContents?.column : nil
+        let asked = isShown ? column?.askedLanguage
+            : derivedText.runningRequest(for: row.ref, operation: .translate)?.targetLanguage
+                ?? derivedText.failedRequest(for: row.ref, operation: .translate)?.targetLanguage
+                ?? derivedText.shownRequest(for: row.ref, operation: .translate)?.targetLanguage
+        var target = language ?? asked.map(Locale.Language.init(identifier:)) ?? translationTarget
+        if language == nil, case .failed(let error, _)? = column, error.kind == .alreadyInTargetLanguage,
+           let next = translationTarget(after: target) {
+            target = next
+        }
+        return translationLanguages.variant(of: target)
+    }
+
+    /// How long is left before choosing the language with `code` from a language menu may translate the selected clip,
+    /// where it asks for the translation that waits (`tooSoonToTranslate(into:)`); nil where choosing it makes nothing,
+    /// as for a translation in it shown or under way.
+    func tooSoonToChooseLanguage(_ code: String) -> Duration? {
+        guard let code = TranslationTargets.code(of: code), let row = selection.selectedRow,
+              let derivedText = services()?.derivedText else { return nil }
+        let language = translationLanguages.variant(of: Locale.Language(identifier: code))
+        guard !showsTranslation(of: row, into: language, derivedText) else { return nil }
+        return tooSoonToTranslate(into: language)
+    }
+
+    /// Whether the column shows a translation of `row` into `language`, whole or under way, which choosing that
+    /// language leaves as it is. One made in the background becomes the person's, made again as theirs.
+    private func showsTranslation(of row: QuickAccessRow, into language: Locale.Language,
+                                  _ derivedText: DerivedTextCoordinator) -> Bool {
+        let isBackground = derivedText.job(for: row.ref, operation: .translate).map { $0.priority < .user } ?? false
+        guard !isBackground, let column = translationColumn, column.isTranslating || column.wholeText != nil else {
+            return false
+        }
+        return column.language.map(Locale.Language.init(identifier:))?.isSameLanguage(as: language) == true
+    }
+
+    /// Shows `column` for the selected clip without asking for anything: what was made of it, or why making it failed
+    /// and how long is left, shows as it is.
+    func showResultColumn(_ column: ResultColumn) {
+        guard let row = selection.selectedRow, services()?.derivedText != nil else { return }
+        switch column {
+        case .text:
+            guard row.kind == .image else { return }
+        case .translation:
+            guard Self.isTranslatable(row.kind) else { return }
+            readTranslationLanguages()
+        }
+        openResultColumn(column)
+    }
+
     /// What a card says of the text in its image: a recognition under way or waiting its turn, text made or kept,
     /// or why making it failed. Nothing for a clip that isn't an image, an image whose text was never made, or one
     /// with none in it.
@@ -1194,7 +1596,10 @@ final class QuickAccessState {
 
     /// What the text column shows, while it shows: a job under way, then how the latest job ended, and otherwise what
     /// an earlier one saved.
-    var textColumn: TextColumn? { textColumnContents?.column }
+    var textColumn: TextColumn? {
+        guard let column = textColumnContents?.column, let row = selection.selectedRow else { return nil }
+        return column.waiting { waitHolding(.extractText, of: row)?.notBefore }
+    }
 
     /// The whole result the text column shows, as it was saved: what Return takes.
     var textColumnResult: DerivedText? {
@@ -1204,7 +1609,7 @@ final class QuickAccessState {
 
     /// What the text column shows, and the saved result behind it when that is what it shows, from what the store kept
     /// of the image once it has said.
-    private var textColumnContents: (column: TextColumn, result: DerivedText?)? {
+    private var textColumnContents: ResultColumnContents.Contents<TextColumn>? {
         guard let ref = textColumnRef, let derivedText = services()?.derivedText else { return nil }
         return ResultColumnContents.text(for: ref, in: derivedText, kept: keptText)
     }
@@ -1221,32 +1626,288 @@ final class QuickAccessState {
     }
 
     /// Opens the preview with the text in the selected image beside it, and recognizes the text unless something was
-    /// made of it already; a failure is tried again. Asked for while the column says a recognition failed, it tries
-    /// again. The recognition starts whatever the selection does next. Nothing happens for a clip that isn't an image.
+    /// made of it already; a failure is tried again. Asked for while the column says a recognition failed, or found no
+    /// text, it tries again. The recognition starts whatever the selection does next. Nothing happens for a clip that
+    /// isn't an image.
     func showTextInImage() {
-        guard let row = selection.selectedRow, row.kind == .image, let derivedText = services()?.derivedText else {
-            return
-        }
-        if textColumnRef == row.ref, textColumn?.isFailed == true {
+        guard let row = selection.selectedRow, row.kind == .image, services()?.derivedText != nil else { return }
+        if textColumnRef == row.ref, textColumn?.offersTryAgain == true {
             extractText()
             return
         }
-        resultColumn = .text
-        if !isPreviewExpanded {
-            isPreviewExpanded = true
-            loadPreview()
+        openResultColumn(.text)
+        let engine = chosenEngine(for: .extractText, of: row.ref)
+        askForThePerson(row.ref, .extractText) {
+            $0.extractTextUnlessMade(from: row.ref, keepingLineBreaks: keepsLineBreaks, using: engine)
         }
-        derivedText.extractTextUnlessMade(from: row.ref, keepingLineBreaks: keepsLineBreaks)
     }
 
     func closeResultColumn() {
         resultColumn = nil
     }
 
-    /// Recognizes the text in the image the column shows, again if it was made before.
+    /// Makes what the open column shows again on this Mac, as it was asked for: what a person asks for where a cloud
+    /// model couldn't make it. The clip's requests of the kind are made here until the panel opens again, as With
+    /// makes them; Settings still chooses where other clips' go.
+    func useOnThisMac() {
+        switch resultColumn {
+        case .text?: extractText(with: .onThisMac)
+        case .translation?: translate(with: .onThisMac)
+        case nil: break
+        }
+    }
+
+    /// The system's request to download the languages a translation on this Mac needs, while it asks. The band runs
+    /// it, so the system asks in a sheet over the panel, which stays open until the sheet is answered. A panel closed
+    /// all the same, as by Close All, keeps the request and shows again with the sheet; an answer then ends it, and a
+    /// closed panel reads and translates nothing.
+    private(set) var languageDownload: LanguageDownload?
+    /// The clip whose translation asked for `languageDownload`.
+    @ObservationIgnored private var languageDownloadRef: ContentRef?
+    /// Reads what the pair needs once the person has answered, and translates again where it is downloaded.
+    @ObservationIgnored private(set) var checkingDownloadedPair: Task<Void, Never>?
+
+    /// Asks the system to download `pair`'s languages, as the translation column's Download… does. A request still
+    /// under way gives way to it.
+    func downloadLanguages(_ pair: TranslationPair) {
+        guard let ref = translationColumnRef, let derivedText = services()?.derivedText else { return }
+        languageDownloadRef = ref
+        languageDownload = derivedText.languageDownload(pair, after: languageDownload)
+    }
+
+    /// The person answered the system about `download`'s languages: the language menu's marks are read again, and
+    /// where the pair is downloaded now and the column still says the same clip's translation needs it, the clip is
+    /// translated again, as Try Again does, which is what the languages were downloaded for. The system says nothing of
+    /// whether they were, and languages still downloading in the background aren't downloaded yet: Try Again
+    /// translates once they are. A panel closed meanwhile reads nothing: it reads the marks again as it opens.
+    func languageDownloadEnded(_ download: LanguageDownload) {
+        guard download === languageDownload else { return }
+        languageDownload = nil
+        let ref = languageDownloadRef
+        languageDownloadRef = nil
+        guard isOpen, let derivedText = services()?.derivedText else { return }
+        translationLanguages.showAgain(in: derivedText)
+        readTranslationLanguages()
+        checkingDownloadedPair?.cancel()
+        checkingDownloadedPair = Task { [weak self] in
+            let status = await derivedText.status(of: download.pair)
+            guard !Task.isCancelled, let self, status == .installed, let ref, translationColumnRef == ref,
+                  translationColumn?.languagesToDownload == download.pair else { return }
+            translate()
+        }
+    }
+
+    /// Where the text column's text is made, or was: what made what the store kept, where that is what it shows; else
+    /// what makes, or made, what it shows, as the library knows it; and while it shows nothing made, as while it offers
+    /// to extract the text, the engine Settings chose for the task.
+    var textColumnEngine: ColumnEngine {
+        columnEngine(for: textColumnRef, operation: .extractText, keptBy: textColumnContents?.keptBy)
+    }
+
+    /// Where the translation column's translation is made, or was, as the text column's text is; while the text in
+    /// an image is read first, where it is read.
+    var translationColumnEngine: ColumnEngine {
+        let contents = translationColumnContents
+        if contents?.column.isRecognizingText == true {
+            return columnEngine(for: translationColumnRef, operation: .extractText, keptBy: nil)
+        }
+        return columnEngine(for: translationColumnRef, operation: .translate, keptBy: contents?.keptBy)
+    }
+
+    /// What the result the text column shows took, as its model counted it, and about what that cost: nil while it
+    /// shows no saved result, or one whose engine counted nothing, as this Mac's.
+    var textColumnUsage: String? { UsageWords.describe(textColumnContents?.result) }
+
+    /// What the translation the column shows took, and about what that cost, as for the text column.
+    var translationColumnUsage: String? { UsageWords.describe(translationColumnContents?.result) }
+
+    /// What VoiceOver calls the translation column by: where its translation is made, or was, or is to be. While the
+    /// text in an image is read first, the engine that is to translate it, where the subtitle names the one reading it.
+    var translationColumnTitleEngine: ColumnEngine {
+        guard translationColumn?.isRecognizingText == true, let ref = translationColumnRef,
+              let name = services()?.derivedText?.translatorName(waitingFor: ref) else { return translationColumnEngine }
+        return ColumnEngine(named: name)
+    }
+
+    private func columnEngine(for ref: ContentRef?, operation: DerivedTextOperation, keptBy: String?) -> ColumnEngine {
+        if let keptBy { return ColumnEngine(named: keptBy) }
+        if let ref, let name = services()?.derivedText?.engineName(for: ref, operation: operation) {
+            return ColumnEngine(named: name)
+        }
+        switch engine(for: operation, of: ref) {
+        case .success(let engine?)?: return .cloud((engine as? any SendingEngine)?.model.displayName)
+        case .failure?: return .cloud(nil)
+        case .success(nil)?, nil: return .onThisMac
+        }
+    }
+
+    /// The engine a person's request for `ref`'s `operation` goes to, made as they ask: nil for this Mac's, or one that
+    /// says why the request can't go.
+    private func chosenEngine(for operation: DerivedTextOperation, of ref: ContentRef) -> (any ChosenEngine)? {
+        switch engine(for: operation, of: ref) {
+        case .success(let engine)?: engine
+        case .failure(let reason)?: RefusedEngine(reason: reason)
+        case nil: nil
+        }
+    }
+
+    /// The engine `ref`'s requests for `operation` go to: the one a person chose for it, else the one Settings chose
+    /// for the task; nil for this Mac's. Or why they can't go; nil where nothing says, as this Mac's.
+    private func engine(for operation: DerivedTextOperation,
+                        of ref: ContentRef?) -> Result<(any ChosenEngine)?, GenerationError>? {
+        switch ref.flatMap({ choice(for: operation, of: $0) }) {
+        case .onThisMac?: .success(nil)
+        case .cloud(let provider)?: services()?.providerEngine?(operation, provider).map { $0 }
+        case nil: services()?.requestEngine?(operation)
+        }
+    }
+
+    /// The engine that reads the text in the image `ref` for its translation, where it isn't known: this Mac's where
+    /// this Mac was chosen to translate it, else the one its text is made with.
+    private func readingEngine(of ref: ContentRef) -> (any ChosenEngine)? {
+        choice(for: .translate, of: ref) == .onThisMac ? nil : chosenEngine(for: .extractText, of: ref)
+    }
+
+    // MARK: Choosing an engine for one clip
+
+    /// The engines a With menu offers for `operation`: this Mac's, then each cloud model a person may choose; none
+    /// where requests go nowhere else.
+    func engineOptions(for operation: DerivedTextOperation) -> [RequestEngineOption] {
+        services()?.engineChoices?(operation) ?? []
+    }
+
+    /// Whether a person may choose the engine for `operation`: cloud models are offered beside this Mac.
+    func offersEngineChoice(for operation: DerivedTextOperation) -> Bool {
+        if let offers = services()?.offersEngineChoice { return offers(operation) }
+        return engineOptions(for: operation).count > 1
+    }
+
+    /// The engine `ref`'s requests for `operation` go to, which its With menu checks: the one chosen for it, else the
+    /// one Settings chose for the task. Nil where no With menu is offered.
+    func currentEngine(for operation: DerivedTextOperation, of ref: ContentRef?) -> EngineChoice? {
+        let settings = engineOptions(for: operation).first(where: \.isDefault)?.choice
+        return ref.flatMap { choice(for: operation, of: $0) } ?? settings
+    }
+
+    /// Where a request for `row`'s `operation` goes, as the item that makes it says: the cloud model that makes it, and
+    /// for the translation of an image whose text isn't known yet, first the one that reads it, as
+    /// `RequestDestination(_:maker:reader:translatesHere:)` sets out.
+    func requestDestination(for operation: DerivedTextOperation, of row: QuickAccessRow?) -> RequestDestination {
+        let readsImage = operation == .translate && row.map { $0.kind == .image && readsFirst($0.ref) } == true
+        return RequestDestination(operation, maker: currentOption(for: operation, of: row?.ref),
+                                  reader: readsImage ? currentOption(for: .extractText, of: row?.ref) : nil,
+                                  translatesHere: row.map { choice(for: .translate, of: $0.ref) == .onThisMac } == true)
+    }
+
+    /// The engine `ref`'s requests for `operation` go to, as its With menu offers it, or names one it offers no more.
+    private func currentOption(for operation: DerivedTextOperation, of ref: ContentRef?) -> RequestEngineOption? {
+        RequestEngineOption.offered(currentEngine(for: operation, of: ref), among: engineOptions(for: operation)) {
+            if case .failure(let error)? = services()?.providerEngine?(operation, $0) { error.message } else { nil }
+        }
+    }
+
+    /// Whether translating the image `ref` reads it first: its text isn't known in this session, nor kept from before,
+    /// as far as its card knows.
+    private func readsFirst(_ ref: ContentRef) -> Bool {
+        services()?.derivedText?.needsReading(ref) == true && keptResults[.extractText]?[ref] == nil
+    }
+
+    /// The engine a person chose for `ref`'s requests for `operation`, where they chose one since the panel opened.
+    private func choice(for operation: DerivedTextOperation, of ref: ContentRef) -> EngineChoice? {
+        chosenEngines[operation]?[ref]
+    }
+
+    /// Makes the text in the selected image with `choice`, as Extract Text With chose it: in the column, opened where
+    /// it isn't, again where it was made before. The image's text is made there until the panel opens again, as Try
+    /// Again makes it. Nothing happens for a clip that isn't an image.
+    func extractText(with choice: EngineChoice) {
+        guard let row = selection.selectedRow, row.kind == .image, services()?.derivedText != nil else { return }
+        chosenEngines[.extractText, default: [:]][row.ref] = choice
+        openResultColumn(.text)
+        extractText()
+    }
+
+    /// Translates the selected text, or the text in the selected image, with `choice`, as Translate With chose it: in
+    /// the column, opened where it isn't, again where it was translated before, into the language Try Again would
+    /// translate it into: that of the latest request, else the one Translate would translate it into. The clip is
+    /// translated there until the panel opens again, as Try Again and another language translate it. Nothing happens
+    /// for a clip that can't be translated.
+    func translate(with choice: EngineChoice) {
+        guard let row = selection.selectedRow, Self.isTranslatable(row.kind),
+              let derivedText = services()?.derivedText else { return }
+        chosenEngines[.translate, default: [:]][row.ref] = choice
+        // Told before the column opens, as `tooSoon(_:choosing:)` tells it, whatever the column reads meanwhile.
+        let target = requestedTarget(nil, for: row, derivedText)
+        if translationColumnRef != row.ref { openResultColumn(.translation) }
+        translate(into: target)
+    }
+
+    /// Shows `column` beside the preview, opening the preview where it is closed.
+    private func openResultColumn(_ column: ResultColumn) {
+        resultColumn = column
+        if !isPreviewExpanded {
+            isPreviewExpanded = true
+            loadPreview()
+        }
+    }
+
+    // MARK: Asking before sending
+
+    /// The question the result column shows before a request of the person's goes to a cloud model. None shows while
+    /// a command waits on the review card, which lies in the preview's place.
+    var shownQuestion: SendQuestion? {
+        guard commandReview == nil else { return nil }
+        switch resultColumn {
+        case .text?: if case .asking(let question)? = textColumn { return question }
+        case .translation?: if case .asking(let question)? = translationColumn { return question }
+        case nil: break
+        }
+        return nil
+    }
+
+    /// The item and operation the question shown is about.
+    var shownQuestionSubject: (ref: ContentRef, operation: DerivedTextOperation)? {
+        guard shownQuestion != nil else { return nil }
+        switch resultColumn {
+        case .text?: return textColumnRef.map { ($0, .extractText) }
+        case .translation?: return translationColumnRef.map { ($0, .translate) }
+        case nil: return nil
+        }
+    }
+
+    /// Whether sending the question shown keeps the answer, as its "Don't ask again" says.
+    var keepsAnswer: Bool {
+        guard let asked = shownQuestionSubject else { return false }
+        return services()?.derivedText?.keepsAnswer(for: asked.ref, operation: asked.operation) ?? false
+    }
+
+    /// Turns the shown question's "Don't ask again" on or off.
+    func setKeepsAnswer(_ keeps: Bool) {
+        guard let asked = shownQuestionSubject else { return }
+        services()?.derivedText?.setKeepsAnswer(keeps, for: asked.ref, operation: asked.operation)
+    }
+
+    /// Answers the question the result column shows: sends the request, keeping the answer when "Don't ask again" is
+    /// on, or cancels it.
+    func answerQuestion(send: Bool) {
+        guard let asked = shownQuestionSubject, let derivedText = services()?.derivedText else { return }
+        derivedText.answer(for: asked.ref, operation: asked.operation, send: send)
+    }
+
+    /// Answers as the question's default button does: Send, or Don't Send for text that looks like it holds a
+    /// credential.
+    func answerQuestionByDefault() {
+        answerQuestion(send: shownQuestion?.sendIsDefault == true)
+    }
+
+    /// Recognizes the text in the image the column shows, again if it was made before: with the engine chosen for the
+    /// image, or else the one Settings chose for the task.
     func extractText() {
         guard let ref = textColumnRef else { return }
-        services()?.derivedText?.extractText(from: ref, keepingLineBreaks: keepsLineBreaks)
+        let engine = chosenEngine(for: .extractText, of: ref)
+        askForThePerson(ref, .extractText) {
+            $0.extractText(from: ref, keepingLineBreaks: keepsLineBreaks, using: engine)
+        }
     }
 
     /// Whether there is a recognition to stop in the column: one under way or waiting its turn, or one asked for that
@@ -1315,7 +1976,11 @@ final class QuickAccessState {
     private func textAtHand(for row: QuickAccessRow, _ derivedText: DerivedTextCoordinator) -> String? {
         if row.kind == .image {
             if let recognized = derivedText.recognizedText(in: row.ref) { return recognized }
-            return keptText?.isRead(for: row.ref) == true ? keptText?.result?.text : nil
+            // An image kept as having no text has none to tell its language from yet.
+            guard keptText?.isRead(for: row.ref) == true, let kept = keptText?.result?.text, !kept.isEmpty else {
+                return nil
+            }
+            return kept
         }
         guard previewedRef == row.ref, case .text(let text, _) = TranslationOriginal(preview) else { return nil }
         return text
@@ -1333,22 +1998,20 @@ final class QuickAccessState {
         let language = translationLanguages.variant(of: Locale.Language(identifier: code))
         guard let row = selection.selectedRow, Self.isTranslatable(row.kind),
               let derivedText = services()?.derivedText else { return code }
-        resultColumn = .translation
-        if !isPreviewExpanded {
-            isPreviewExpanded = true
-            loadPreview()
-        }
+        openResultColumn(.translation)
         readTranslationLanguages()
-        // One made in the background in that language becomes the person's, made again as theirs.
-        let isBackground = derivedText.job(for: row.ref, operation: .translate)?.priority == .automatic
-        if !isBackground, let column = translationColumn, column.isTranslating || column.wholeText != nil,
-           column.language.map(Locale.Language.init(identifier:))?.isSameLanguage(as: language) == true {
-            return code
-        }
-        if row.kind == .image {
-            derivedText.translateText(inImage: row.ref, to: language, keepingLineBreaks: keepsLineBreaks)
-        } else {
-            derivedText.translate(row.ref, to: language)
+        if showsTranslation(of: row, into: language, derivedText) { return code }
+        // The language the provider turned away for too many requests isn't sent to it again before the time it said:
+        // the library sends nothing, and the column shows why and how long is left.
+        let translator = chosenEngine(for: .translate, of: row.ref)
+        let reader = row.kind == .image ? readingEngine(of: row.ref) : nil
+        askForThePerson(row.ref, .translate) {
+            if row.kind == .image {
+                $0.translateText(inImage: row.ref, to: language, keepingLineBreaks: keepsLineBreaks,
+                                 recognizingWith: reader, translatingWith: translator)
+            } else {
+                $0.translate(row.ref, to: language, using: translator)
+            }
         }
         return code
     }
@@ -1363,7 +2026,10 @@ final class QuickAccessState {
 
     /// What the translation column shows, while it shows: a job under way, then how the latest job ended, and
     /// otherwise what an earlier one saved.
-    var translationColumn: TranslationColumn? { translationColumnContents?.column }
+    var translationColumn: TranslationColumn? {
+        guard let column = translationColumnContents?.column, let row = selection.selectedRow else { return nil }
+        return column.waiting { waitHolding(.translate, of: row)?.notBefore }
+    }
 
     /// The whole translation the column shows, as it was saved: what Return takes.
     var translationColumnResult: DerivedText? {
@@ -1379,7 +2045,7 @@ final class QuickAccessState {
 
     /// What the translation column shows, and the saved result behind it when that is what it shows, from what the
     /// store kept of the clip once it has said.
-    private var translationColumnContents: (column: TranslationColumn, result: DerivedText?)? {
+    private var translationColumnContents: ResultColumnContents.Contents<TranslationColumn>? {
         guard let ref = translationColumnRef, let derivedText = services()?.derivedText else { return nil }
         return ResultColumnContents.translation(for: ref, isImage: selection.selectedRow?.kind == .image,
                                                 in: derivedText, kept: keptTranslation)
@@ -1400,43 +2066,47 @@ final class QuickAccessState {
     /// a failure is tried again. Asked for while the column says a translation failed, it tries again. Nothing happens
     /// for a clip that can't be translated.
     func showTranslation() {
-        guard let row = selection.selectedRow, Self.isTranslatable(row.kind),
-              let derivedText = services()?.derivedText else { return }
+        guard let row = selection.selectedRow, Self.isTranslatable(row.kind), services()?.derivedText != nil else {
+            return
+        }
         if translationColumnRef == row.ref, translationColumn?.offersTryAgain == true {
             translate()
             return
         }
-        resultColumn = .translation
-        if !isPreviewExpanded {
-            isPreviewExpanded = true
-            loadPreview()
-        }
+        openResultColumn(.translation)
         readTranslationLanguages()
-        if row.kind == .image {
-            derivedText.translateImageUnlessMade(row.ref, to: translationTarget, keepingLineBreaks: keepsLineBreaks)
-        } else {
-            derivedText.translateUnlessMade(row.ref, to: translationTarget)
+        let translator = chosenEngine(for: .translate, of: row.ref)
+        let reader = row.kind == .image ? readingEngine(of: row.ref) : nil
+        askForThePerson(row.ref, .translate) {
+            if row.kind == .image {
+                $0.translateImageUnlessMade(row.ref, to: translationTarget, keepingLineBreaks: keepsLineBreaks,
+                                            recognizingWith: reader, translatingWith: translator)
+            } else {
+                $0.translateUnlessMade(row.ref, to: translationTarget, using: translator)
+            }
         }
     }
 
     /// Translates the text the column shows again: into `language` when given; else, where the text is in the
     /// language asked for already, into the one the column offers next; else into the language that failed or the one
-    /// shown, or the one translations are made in.
+    /// shown, or the one translations are made in. It goes to the engine chosen for the clip, or else the one Settings
+    /// chose for the task.
     func translate(into language: Locale.Language? = nil) {
-        guard let ref = translationColumnRef else { return }
-        let asked = translationColumn?.askedLanguage.map(Locale.Language.init(identifier:)) ?? translationTarget
-        var target = language ?? asked
-        if language == nil, case .failed(let error, _)? = translationColumn, error.kind == .alreadyInTargetLanguage,
-           let next = translationTarget(after: asked) {
-            target = next
-        }
+        guard let ref = translationColumnRef, let row = selection.selectedRow,
+              let derivedText = services()?.derivedText else { return }
         // A language the column names is kept without its region: it is made in the region the person wants it in.
-        target = translationLanguages.variant(of: target)
+        let target = requestedTarget(language, for: row, derivedText)
         // The text in an image is translated again as it was recognized, and recognized first only where it never was.
-        if selection.selectedRow?.kind == .image {
-            services()?.derivedText?.translateText(inImage: ref, to: target, keepingLineBreaks: keepsLineBreaks)
-        } else {
-            services()?.derivedText?.translate(ref, to: target)
+        let isImage = row.kind == .image
+        let translator = chosenEngine(for: .translate, of: ref)
+        let reader = isImage ? readingEngine(of: ref) : nil
+        askForThePerson(ref, .translate) {
+            if isImage {
+                $0.translateText(inImage: ref, to: target, keepingLineBreaks: keepsLineBreaks,
+                                 recognizingWith: reader, translatingWith: translator)
+            } else {
+                $0.translate(ref, to: target, using: translator)
+            }
         }
     }
 
@@ -1475,9 +2145,9 @@ final class QuickAccessState {
     /// The whole translation the column shows, made now or kept from before, whether or not the library could keep it.
     var translationColumnText: String? { translationColumn?.wholeText }
 
-    /// Copies the text beside an image, or the translation beside a text, or `part` of it as its own Copy hands it over,
-    /// as plain text that capture skips. The panel stays open, and says for a moment that it copied. Returns whether the clipboard was
-    /// written.
+    /// Copies the text beside an image, or the translation beside a text, or `part` of it as its own Copy hands it
+    /// over, as plain text that capture skips. The panel stays open, and says for a moment that it copied. Returns
+    /// whether the clipboard was written.
     @discardableResult
     func copyText(_ part: String? = nil) -> Bool {
         guard let ref = resultColumnRef, let column = resultColumn, let text = part ?? resultColumnText,
@@ -1552,14 +2222,25 @@ final class QuickAccessState {
         let column = textColumn
         keepsLineBreaks = !(column?.keepsLineBreaks ?? keepsLineBreaks)
         switch column {
-        case .text?, .unsaved?, .recognizing?, .failedAgain(.text, _)?, .failedAgain(.unsaved, _)?:
+        // A recognition asked about goes in the new layout, asked about again.
+        case .text?, .unsaved?, .recognizing?, .asking?, .failedAgain(.text, _)?, .failedAgain(.unsaved, _)?:
             extractText()
         case .loading?:
             if let ref = textColumnRef, let derivedText = services()?.derivedText,
                derivedText.isWaitingToStart(ref, operation: .extractText) {
-                derivedText.extractTextUnlessMade(from: ref, keepingLineBreaks: keepsLineBreaks)
+                derivedText.extractTextUnlessMade(from: ref, keepingLineBreaks: keepsLineBreaks,
+                                                  using: chosenEngine(for: .extractText, of: ref))
             }
-        case .notStarted?, .noText?, .failed?, .failedAgain?, nil:
+        case .notStarted?:
+            // A recognition made in the background for a copy, which the column doesn't show, is taken over in this
+            // layout, on this Mac as it was made: laying the text out isn't asking for a cloud model.
+            if let ref = textColumnRef, let derivedText = services()?.derivedText,
+               derivedText.job(for: ref, operation: .extractText)?.priority == .automatic {
+                askForThePerson(ref, .extractText) {
+                    $0.extractTextUnlessMade(from: ref, keepingLineBreaks: keepsLineBreaks)
+                }
+            }
+        case .noText?, .failed?, .failedAgain?, nil:
             break
         }
         return keepsLineBreaks
@@ -1578,6 +2259,7 @@ final class QuickAccessState {
             guard !Task.isCancelled, let self, selection.selection == ref else { return }
             keptText = KeptResult(source: ref, result: saved)
             readTranslationLanguages()
+            extractWhileViewed(ref, kept: saved)
         }
     }
 
@@ -1616,6 +2298,29 @@ final class QuickAccessState {
         }
     }
 
+    /// Asks for what the person wants of the text or the translation of the card the column shows. That is theirs
+    /// while the card shows: what was to be made of it in the background stops, and nothing more is, even once they
+    /// stop what they asked for.
+    private func askForThePerson(_ ref: ContentRef, _ operation: DerivedTextOperation,
+                                 _ ask: (DerivedTextCoordinator) -> Void) {
+        guard let derivedText = services()?.derivedText else { return }
+        switch operation {
+        case .extractText: handTextToThePerson(ref)
+        case .translate: handTranslationToThePerson(ref)
+        }
+        ask(derivedText)
+    }
+
+    /// The person asked for the translation of the card the column shows: what was to be made in the background for it
+    /// stops, and nothing more is, while it shows.
+    private func handTranslationToThePerson(_ ref: ContentRef) {
+        dropTranslationWhileViewed(keeping: ref)
+        viewedTranslationWait?.cancel()
+        viewedTranslationWait = nil
+        if viewedTranslation == ref { services()?.derivedText?.stopTranslationWhileViewed(ref) }
+        viewedTranslation = ref
+    }
+
     /// Stops what was translated in the background for a card the column no longer shows.
     private func dropTranslationWhileViewed(keeping ref: ContentRef? = nil) {
         guard let viewed = viewedTranslation, viewed != ref else { return }
@@ -1623,6 +2328,43 @@ final class QuickAccessState {
         viewedTranslationWait?.cancel()
         viewedTranslationWait = nil
         services()?.derivedText?.stopTranslationWhileViewed(viewed)
+    }
+
+    /// With Extract text automatically on, the image card the text column shows has its text recognized in the
+    /// background when nothing was kept of it, as `translateWhileViewed` translates a text card; leaving it stops that.
+    private func extractWhileViewed(_ ref: ContentRef, kept: DerivedText?) {
+        guard extractsTextAutomatically, kept == nil, textColumnRef == ref,
+              let derivedText = services()?.derivedText else { return }
+        dropTextWhileViewed(keeping: ref)
+        // Read again for the card it is already for, as a search's keystrokes read it again, it goes on as it was.
+        guard viewedText != ref else { return }
+        viewedText = ref
+        let delay = viewedTextDelay
+        viewedTextWait = Task { [weak self] in
+            if delay > .zero { try? await Task.sleep(for: delay) }
+            guard !Task.isCancelled, let self, viewedText == ref, textColumnRef == ref else { return }
+            // In the layout chosen as it starts.
+            derivedText.extractAutomatically(ref, keepingLineBreaks: keepsLineBreaks, whileViewed: true)
+        }
+    }
+
+    /// The person asked for the text of the image card the column shows, as `handTranslationToThePerson` says of a
+    /// translation.
+    private func handTextToThePerson(_ ref: ContentRef) {
+        dropTextWhileViewed(keeping: ref)
+        viewedTextWait?.cancel()
+        viewedTextWait = nil
+        if viewedText == ref { services()?.derivedText?.stopExtractionWhileViewed(ref) }
+        viewedText = ref
+    }
+
+    /// Stops what was recognized in the background for an image card the column no longer shows.
+    private func dropTextWhileViewed(keeping ref: ContentRef? = nil) {
+        guard let viewed = viewedText, viewed != ref else { return }
+        viewedText = nil
+        viewedTextWait?.cancel()
+        viewedTextWait = nil
+        services()?.derivedText?.stopExtractionWhileViewed(viewed)
     }
 
     func togglePreview() {
@@ -1804,6 +2546,11 @@ final class QuickAccessState {
     /// Whether Keeptide can paste directly now, for Settings to say; nil without a library.
     func directPasteAccessState() -> DirectPasteAccessState? {
         services()?.paste.accessState()
+    }
+
+    /// How System Settings lets the paste service send ⌘V on this Mac; nil without a library.
+    var directPasteSetup: DirectPasteSetup? {
+        services()?.paste.setup
     }
 
     /// Copies what was selected when the key was pressed, never a row selected later.
@@ -2240,6 +2987,7 @@ final class QuickAccessState {
             directPaste = nil
         }
         readFrequentWing()
+        readRecentUses()
         readCollections()
         reload()
     }
@@ -2262,6 +3010,28 @@ final class QuickAccessState {
                 return Self.frequentCandidates(uses, items)
             } catch {
                 return []
+            }
+        }
+    }
+
+    /// Starts the session's one read of the clips used from Keeptide last, by which every listing of the recent clips
+    /// in the session places them: uses recorded while the panel is open count the next time it opens, so that no card
+    /// moves under the pointer. A read that fails finds none, and the recent clips go by their copies alone. The clips'
+    /// summaries are the session's too: one placed only by its use that changes meanwhile, moved to Recently Deleted
+    /// or saved as a snippet, shows as it was until the panel opens again, as the wing's clips do.
+    private func readRecentUses() {
+        recentUseRead?.cancel()
+        recentUseRead = nil
+        guard let services = services(), let usage = services.usage else { return }
+        let repository = services.repository
+        recentUseRead = Task {
+            do {
+                let uses = try await usage.recentlyUsed(limit: Self.recentLimit)
+                try Task.checkCancellation()
+                guard !uses.isEmpty else { return RecentUses() }
+                return RecentUses(uses: uses, clips: try await repository.summaries(for: uses.map(\.itemID)))
+            } catch {
+                return RecentUses()
             }
         }
     }
@@ -2537,6 +3307,19 @@ final class QuickAccessState {
         return await read.value
     }
 
+    /// The clips used from Keeptide last, as the session read them; none without the read.
+    private func recentUses() async -> RecentUses {
+        guard let read = recentUseRead else { return RecentUses() }
+        return await read.value
+    }
+
+    /// The clips used from Keeptide last: their uses, the latest first, and the summaries of those that can still be
+    /// listed.
+    private struct RecentUses: Sendable {
+        var uses: [UsageSummary] = []
+        var clips: [ItemSummary] = []
+    }
+
     /// `rows` led by the frequent wing drawn from `candidates`. Without a filter the wing lists those of the first
     /// `frequentLimit` candidates that can show, and leaves a rank that cannot show empty; with one, the first
     /// `frequentLimit` of every candidate that match it. Either way it leaves out the clips among the first of `rows`
@@ -2578,8 +3361,8 @@ final class QuickAccessState {
         followSelection()
     }
 
-    /// `rows` without those moved to Recently Deleted from this showing, nor, in a collection's list, the snippets taken
-    /// out of it.
+    /// `rows` without those moved to Recently Deleted from this showing, nor, in a collection's list, the snippets
+    /// taken out of it.
     private func listable(_ rows: [QuickAccessRow]) -> [QuickAccessRow] {
         hiddenFacets.isEmpty && leftCollections.isEmpty ? rows : rows.filter(isListable)
     }
@@ -2636,9 +3419,10 @@ final class QuickAccessState {
     /// gone.
     private func followSelection() {
         if let reviewedAction, selection.selection != reviewedAction.target.ref { dropCommandReview() }
-        // A translation made in the background for a card the column no longer shows stops, however the card went: a
-        // list that leaves nothing selected loads no preview.
+        // What is made in the background for a card the column no longer shows stops, however the card went: a list
+        // that leaves nothing selected loads no preview.
         dropTranslationWhileViewed(keeping: translationColumnRef)
+        dropTextWhileViewed(keeping: textColumnRef)
         guard isPreviewExpanded else { return }
         if selection.selectionLost {
             isPreviewExpanded = false

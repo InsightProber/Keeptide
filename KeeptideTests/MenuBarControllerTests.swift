@@ -170,6 +170,9 @@ final class MenuBarControllerTests: XCTestCase {
 
         XCTAssertEqual(item.keyEquivalent, ",")
         XCTAssertEqual(item.keyEquivalentModifierMask, .command)
+        // AppKit gives Keeptide's own action no gear, and no item of the menu has an image.
+        XCTAssertNil(item.image)
+        XCTAssertEqual(controller.menu?.items.filter { $0.image != nil }.map(\.title), [])
         XCTAssertTrue(NSApplication.shared.sendAction(action, to: item.target, from: item))
 
         XCTAssertEqual(settingsOpened, 1)

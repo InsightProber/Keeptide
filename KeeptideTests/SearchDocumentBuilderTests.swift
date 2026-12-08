@@ -336,6 +336,7 @@ final class SearchDocumentBuilderTests: XCTestCase {
         types: [String]? = nil,
         includeHistory: Bool = true,
         collectionIDs: [CollectionID] = [],
+        itemCount: Int? = nil,
         memo: ((ItemID, UUID) -> MemoProjection)? = nil
     ) -> SearchProjectionInput {
         let itemID = ItemID()
@@ -349,7 +350,8 @@ final class SearchDocumentBuilderTests: XCTestCase {
             lastCopiedAt: Date(timeIntervalSince1970: 100), history: history,
             memo: memo?(itemID, captureID), captureID: captureID,
             representationTypes: types ?? representations.map(\.typeIdentifier),
-            hasLocalReference: false, textRepresentations: representations
+            hasLocalReference: false, itemCount: itemCount ?? Set(representations.map(\.itemIndex)).count,
+            textLinksSince: .distantPast, textRepresentations: representations
         )
     }
 }

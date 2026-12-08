@@ -61,6 +61,7 @@ private final class SyntheticHostView: NSView {
 
         let inspectButton = makeButton("Inspect Synthetic Pasteboard", action: #selector(inspectPasteboard))
         let alternateButton = makeButton("Write Alternate Text", action: #selector(writeAlternateText))
+        let keyButton = makeButton("Write Text With Key", action: #selector(writeTextWithKey))
         let dropReceiver = DropView { [weak self] urls in
             self?.harness.receiveDroppedFiles(urls)
             self?.refreshStatus()
@@ -96,7 +97,7 @@ private final class SyntheticHostView: NSView {
             arrangedViews = [title, explanation, physicalStatusLabel, pasteReceiver]
         } else {
             arrangedViews = [
-                title, explanation, input, buttonRow, alternateButton, inspectButton, dropContainer,
+                title, explanation, input, buttonRow, alternateButton, keyButton, inspectButton, dropContainer,
                 statusLabel, detailsLabel, receivedTextLabel, pasteReceiver,
             ]
         }
@@ -214,6 +215,7 @@ private final class SyntheticHostView: NSView {
 
     @objc private func writeText() { harness.writeText(); refreshStatus() }
     @objc private func writeAlternateText() { harness.writeAlternateText(); refreshStatus() }
+    @objc private func writeTextWithKey() { harness.writeTextWithKey(); refreshStatus() }
     @objc private func writeRichText() { harness.writeRichText(); refreshStatus() }
     @objc private func writeImage() { harness.writeImage(); refreshStatus() }
     @objc private func writeFileReference() { harness.writeFileReference(); refreshStatus() }

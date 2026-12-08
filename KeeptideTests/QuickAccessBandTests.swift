@@ -157,6 +157,46 @@ final class QuickAccessBandTests: XCTestCase {
         XCTAssertTrue(zip(steps, steps.dropFirst()).allSatisfy { $0 >= $1 })
     }
 
+    func testTheSameCardsLightSlidesWithItWhereSlidesAreShown() throws {
+        let tint = HeaderTint(background: HeaderTint.RGB(hex: 0x1F5FBF), usesDarkText: false)
+        let medium = StripLayout.metrics(for: .medium, visibleWidth: 1440)
+        let row = makeRow()
+        func glow(at x: CGFloat) throws -> QuickAccessGlow {
+            try XCTUnwrap(QuickAccessGlow.make(row: row, accent: .app(tint.background), cardMidX: x, metrics: medium))
+        }
+        let size = NSSize(width: medium.bandWidth, height: StripLayout.bandHeight(medium))
+        let window = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: [.borderless],
+                              backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        addTeardownBlock { window.close() }
+        let view = QuickAccessGlowView(frame: NSRect(origin: .zero, size: size))
+        view.reducesMotion = { false }
+        window.contentView = view
+        window.orderFront(nil)
+        view.show(try glow(at: 300))
+        let light = try XCTUnwrap(view.shownLight)
+        func moves() -> Int { light.layer?.animationKeys()?.filter { $0.hasPrefix("glow.move") }.count ?? 0 }
+
+        // As a click's hold on the strip ends and its card slides to where it rests, the light slides with it.
+        view.show(try glow(at: 620))
+        XCTAssertTrue(view.shownLight === light)
+        XCTAssertEqual(light.frame.midX, 620)
+        XCTAssertEqual(moves(), 1)
+        // With Reduce Motion it goes there at once.
+        view.reducesMotion = { true }
+        view.show(try glow(at: 300))
+        XCTAssertEqual(light.frame.midX, 300)
+        XCTAssertEqual(moves(), 1, "No new slide")
+        // Shown anew after another card's light, it carries no slide it ran before.
+        view.reducesMotion = { false }
+        let other = makeRow()
+        view.show(try XCTUnwrap(QuickAccessGlow.make(row: other, accent: .app(tint.background), cardMidX: 620,
+                                                     metrics: medium)))
+        view.show(try glow(at: 300))
+        XCTAssertTrue(view.shownLight === light)
+        XCTAssertEqual(moves(), 0)
+    }
+
     func testTheGlowViewCrossfadesToAnotherCardAndMovesWithTheSameOne() throws {
         let tint = HeaderTint(background: HeaderTint.RGB(hex: 0x1F5FBF), usesDarkText: false)
         let medium = StripLayout.metrics(for: .medium, visibleWidth: 1440)
@@ -838,7 +878,308 @@ final class QuickAccessBandTests: XCTestCase {
         let unavailable = TextColumnWords.failedAgain(leaving: made, because: .contentUnavailable)
         XCTAssertTrue(unavailable.hasPrefix(GenerationError.contentUnavailable.message), unavailable)
         XCTAssertNotEqual(unavailable, TextColumnWords.failedAgain(leaving: made, because: failure))
-        XCTAssertEqual(TextColumnWords.subtitle(for: .failedAgain(made, failure)), TextColumnWords.subtitle(for: made))
+        XCTAssertEqual(TextColumnWords.subtitle(for: .failedAgain(made, failure), engine: .onThisMac),
+                       TextColumnWords.subtitle(for: made, engine: .onThisMac))
+    }
+
+    func testARequestToACloudModelIsSaidToBeSendingUntilItsFirstText() {
+        let queued = GenerationSnapshot(phase: .queued)
+        let waiting = GenerationSnapshot(phase: .waiting)
+        let streaming = GenerationSnapshot(phase: .streaming, texts: [.main: "Plan"])
+        let claude = ColumnEngine.cloud("Claude Haiku 5.5")
+
+        XCTAssertEqual(TranslationColumnWords.subtitle(for: .translating(waiting, into: "fr"), engine: claude),
+                       "Sending to Claude Haiku 5.5…")
+        XCTAssertEqual(TextColumnWords.subtitle(for: .recognizing(waiting), engine: claude),
+                       "Sending to Claude Haiku 5.5…")
+        XCTAssertEqual(TextColumnWords.subtitle(for: .recognizing(waiting), engine: .cloud(nil)),
+                       "Sending to a cloud model…")
+        // Waiting its turn, it hasn't gone; once the provider has taken it, and as text comes, the model is at work.
+        XCTAssertEqual(TranslationColumnWords.subtitle(for: .translating(queued, into: "fr"), engine: claude),
+                       "Waiting to translate with Claude Haiku 5.5…")
+        let taken = GenerationSnapshot(phase: .waiting,
+                                       info: GenerationInfo(engine: "Claude Haiku 5.5", model: "claude-haiku-5-5"))
+        XCTAssertEqual(TranslationColumnWords.subtitle(for: .translating(taken, into: "fr"), engine: claude),
+                       "Translating with Claude Haiku 5.5…")
+        XCTAssertEqual(TextColumnWords.subtitle(for: .recognizing(taken), engine: claude),
+                       "Recognizing with Claude Haiku 5.5…")
+        XCTAssertEqual(TranslationColumnWords.subtitle(for: .translating(streaming, into: "fr"), engine: claude),
+                       "Translating with Claude Haiku 5.5…")
+        XCTAssertEqual(TextColumnWords.subtitle(for: .recognizing(streaming), engine: claude),
+                       "Recognizing with Claude Haiku 5.5…")
+        // Nothing is sent from this Mac, where the text comes whole once it is made.
+        XCTAssertEqual(TextColumnWords.subtitle(for: .recognizing(waiting), engine: .onThisMac),
+                       "Recognizing on this Mac…")
+        XCTAssertEqual(TranslationColumnWords.subtitle(for: .translating(waiting, into: "fr"), engine: .onThisMac),
+                       "Translating on this Mac…")
+    }
+
+    func testAWaitForTooManyRequestsCountsDownToWhenTryingAgainMayHelp() {
+        let end = Date(timeIntervalSinceReferenceDate: 800_000_020)
+        // Whole seconds, rounded up, until the time has come.
+        XCTAssertEqual(RetryCountdown.left(until: end, at: end.addingTimeInterval(-20)), .seconds(20))
+        XCTAssertEqual(RetryCountdown.left(until: end, at: end.addingTimeInterval(-0.2)), .seconds(1))
+        XCTAssertNil(RetryCountdown.left(until: end, at: end))
+        XCTAssertNil(RetryCountdown.left(until: end, at: end.addingTimeInterval(5)))
+        // However far off the end, no more than a day.
+        XCTAssertEqual(RetryCountdown.left(until: .distantFuture, at: end), .seconds(86_400))
+        // As a clock shows it, and as VoiceOver says it.
+        XCTAssertEqual(RetryCountdown.clock(.seconds(7)), "0:07")
+        XCTAssertEqual(RetryCountdown.clock(.seconds(125)), "2:05")
+        XCTAssertEqual(RetryCountdown.clock(.seconds(3_725)), "1:02:05")
+        XCTAssertEqual(RetryCountdown.spoken(.seconds(1)), "Try again in 1 second")
+        XCTAssertEqual(RetryCountdown.spoken(.seconds(125)), "Try again in 2 minutes, 5 seconds")
+        XCTAssertEqual(RetryCountdown.spoken(.seconds(3_600)), "Try again in 1 hour")
+        // Now, then each whole second before the end, as the count changes, then the end itself, and no more: the
+        // countdown says what `left` says, and stops once it is over.
+        let schedule = RetryCountdown.Schedule(end: end)
+        XCTAssertEqual(Array(schedule.entries(from: end.addingTimeInterval(-2.5), mode: .normal)),
+                       [-2.5, -2, -1, 0].map { end.addingTimeInterval($0) })
+        XCTAssertEqual(Array(schedule.entries(from: end.addingTimeInterval(3), mode: .normal)), [end])
+    }
+
+    func testAFailureThatSaysHowLongToWaitIsShownWithoutTheWaitWhichGoesStale() {
+        let limited = ProviderStream.rateLimited(retryAfter: .seconds(20), by: .anthropic)
+        let shortly = ProviderStream.rateLimited(retryAfter: nil, by: .anthropic)
+        XCTAssertEqual(limited.shownMessage, "Too many requests.", "A countdown says how long is left")
+        XCTAssertEqual(shortly.shownMessage, shortly.message, "Nothing to count down")
+
+        // Beside any failure, Try Again counts down to when the wait holding it ends, or doesn't.
+        let failed = TextColumn.failed(GenerationError(kind: .engineUnavailable, message: "Synthetic failure."))
+        let until = Date(timeIntervalSinceReferenceDate: 800_000_020)
+        guard case .failed(let held) = failed.waiting(until: { until }) else { return XCTFail("It still fails") }
+        XCTAssertEqual(held.notBefore, until)
+        guard case .failed(let free) = TextColumn.failed(limited).waiting(until: { nil }) else {
+            return XCTFail("It still fails")
+        }
+        XCTAssertNil(free.notBefore)
+        XCTAssertEqual(TextColumn.noText.waiting(until: { XCTFail("Asked only beside a failure"); return nil }), .noText)
+    }
+
+    func testACloudRequestThatFailedOffersWhatSetsItRight() {
+        func action(_ kind: GenerationError.Kind) -> FailureAction? {
+            FailureAction(GenerationError(kind: kind, message: "Synthetic failure."))
+        }
+
+        // Settings › AI is where a key is added again, and where another model is chosen.
+        for kind: GenerationError.Kind in [.keyRejected, .keyUnavailable, .accessDenied, .modelUnavailable,
+                                           .inputTooLarge] {
+            XCTAssertEqual(action(kind), .openAISettings, "\(kind)")
+        }
+        // Where the provider isn't available, or the image is too long for a cloud model, this Mac makes it instead.
+        XCTAssertEqual(action(.regionUnavailable), .useOnThisMac)
+        XCTAssertEqual(action(.imageTooLongForCloud), .useOnThisMac)
+        XCTAssertEqual(action(.declined), .useOnThisMac, "This Mac makes what a model declines")
+        XCTAssertEqual(action(.tooLargeForAccount), .useOnThisMac, "Waiting for the account's limit doesn't help")
+        // Otherwise trying again is all there is to do, as after a key changed, or nothing would make it: an image too
+        // large for any engine, a text too long for this Mac, and what this Mac couldn't do; languages not downloaded
+        // offer Download… only with the pair to download.
+        for kind: GenerationError.Kind in [.keyChanged, .network, .overloaded, .streamInterrupted, .rateLimited,
+                                           .contentUnavailable, .languageNotDownloaded, .engineUnavailable,
+                                           .imageTooLarge, .textTooLongForThisMac] {
+            XCTAssertNil(action(kind), "\(kind)")
+        }
+        XCTAssertEqual(FailureAction.openAISettings.title, "Open Settings › AI")
+        XCTAssertEqual(FailureAction.useOnThisMac.title, "Use on This Mac")
+        XCTAssertEqual(FailureAction.useOnThisMac.help, "Makes it on this Mac, without changing Settings › AI.")
+        XCTAssertEqual(FailureAction.openAISettings.command, .openAISettings)
+        XCTAssertEqual(FailureAction.useOnThisMac.command, .useOnThisMac)
+    }
+
+    func testATranslationWhoseLanguagesArentDownloadedOffersToDownloadThem() {
+        let pair = TranslationPair(source: Locale.Language(identifier: "en"), target: Locale.Language(identifier: "ja"))
+        let missing = GenerationError(kind: .languageNotDownloaded,
+                                      message: "To translate from English to Japanese on this Mac, download both languages.",
+                                      pair: pair)
+
+        let action = FailureAction(missing)
+        XCTAssertEqual(action, .downloadLanguages(pair))
+        XCTAssertEqual(action?.title, "Download…")
+        XCTAssertEqual(action?.help, "Asks macOS to download English and Japanese for translating on this Mac.")
+        XCTAssertEqual(action?.command, .downloadLanguages(pair))
+        // Without the languages to ask for, nothing is offered; nor for a pair this Mac can't translate between.
+        var unpaired = missing
+        unpaired.pair = nil
+        XCTAssertNil(FailureAction(unpaired))
+        XCTAssertNil(FailureAction(GenerationError(kind: .languagePairUnsupported,
+                                                   message: "This Mac can't translate from English to Japanese.",
+                                                   pair: pair)))
+        // The column says which languages its translation needs, whether or not it left what it had.
+        let made = TranslationColumn.translation("季度计划", into: "zh-Hans", status: .complete)
+        XCTAssertEqual(TranslationColumn.failed(missing, asked: "ja").languagesToDownload, pair)
+        XCTAssertEqual(TranslationColumn.failedAgain(made, missing, asked: "ja").languagesToDownload, pair)
+        XCTAssertNil(TranslationColumn.failed(unpaired, asked: "ja").languagesToDownload)
+        XCTAssertNil(TranslationColumn.failed(GenerationError(kind: .languagePairUnsupported,
+                                                              message: "This Mac can't translate from English to Japanese.",
+                                                              pair: pair), asked: "ja").languagesToDownload)
+        XCTAssertNil(TranslationColumn.failed(.contentUnavailable, asked: "ja").languagesToDownload)
+        XCTAssertNil(TranslationColumn.failedAgain(made, .contentUnavailable, asked: "ja").languagesToDownload)
+        XCTAssertNil(made.languagesToDownload)
+    }
+
+    func testAnAccountOutOfCreditOrAtItsLimitOffersThePageThatSetsItRight() {
+        let billing = AccountPage(provider: .anthropic, kind: .billing)
+        let limits = AccountPage(provider: .openAI, kind: .spendingLimits)
+        let noCredit = GenerationError(kind: .noCredit, message: "Your Anthropic account has no remaining credit.",
+                                       accountPage: billing)
+
+        XCTAssertEqual(FailureAction(noCredit), .openAccountPage(billing))
+        // Where the provider's documentation names no page for it, as for a project's limit, there is only trying
+        // again.
+        XCTAssertNil(FailureAction(GenerationError(kind: .noCredit,
+                                                   message: "Your OpenAI project reached its spending limit.")))
+        XCTAssertEqual(FailureAction.openAccountPage(billing).title, "Open Billing")
+        XCTAssertEqual(FailureAction.openAccountPage(limits).title, "Open Spending Limits")
+        XCTAssertEqual(FailureAction.openAccountPage(billing).help,
+                       "Opens your Anthropic account's billing page in your browser.")
+        XCTAssertEqual(FailureAction.openAccountPage(limits).help,
+                       "Opens your OpenAI account's spending limits in your browser.")
+        XCTAssertEqual(FailureAction.openAccountPage(limits).command, .openAccountPage(limits))
+        // Each page is where its provider's documentation says it is.
+        XCTAssertEqual(billing.url, URL(string: "https://platform.claude.com/settings/billing"))
+        XCTAssertEqual(AccountPage(provider: .anthropic, kind: .spendingLimits).url,
+                       URL(string: "https://platform.claude.com/settings/spend-limits"))
+        XCTAssertEqual(AccountPage(provider: .openAI, kind: .billing).url,
+                       URL(string: "https://platform.openai.com/settings/organization/billing"))
+        XCTAssertEqual(limits.url, URL(string: "https://platform.openai.com/settings/organization/limits"))
+    }
+
+    func testAFailureBesideWhatWasKeptOffersWhatSetsItRightOnItsNote() throws {
+        final class Sent { var commands: [QuickAccessCommand] = [] }
+        let sent = Sent()
+        let rejected = GenerationError(kind: .keyRejected, message: "Anthropic didn't accept your API key.")
+        let region = GenerationError(kind: .regionUnavailable, message: "Anthropic isn't available in your region.")
+        let ref = ContentRef(itemID: ItemID(), facet: .history, version: ContentVersion(), digest: Data())
+        let translated = TranslationColumn.translation("Le plan trimestriel est dû vendredi.", into: "fr",
+                                                       status: .complete)
+        let read = TextColumn.text("Quarterly plan", keepsLineBreaks: true, status: .complete)
+        let (hosting, window, status) = AccessibilityTree.host(VStack {
+            QuickAccessTranslationSplit(
+                original: .text("The quarterly plan is due on Friday.", isTruncated: false), applicationName: "Notes",
+                column: .failedAgain(translated, rejected, asked: "ja"), target: Locale.Language(identifier: "fr"),
+                nextTarget: nil, ref: ref, isJustMade: true, engine: .cloud("Claude Haiku 5.5"),
+                titleEngine: .cloud("Claude Haiku 5.5"), usage: nil, onCommand: { sent.commands.append($0) },
+                onCopy: { _ in })
+            QuickAccessSplitPreview(preview: nil, applicationName: nil, column: .failedAgain(read, region), ref: ref,
+                                    isJustMade: true, engine: .cloud("Claude Haiku 5.5"), usage: nil,
+                                    onCommand: { sent.commands.append($0) }, onCopy: { _ in })
+        }, size: NSSize(width: 1000, height: 800))
+        defer { window.close() }
+        func button(_ title: String) -> NSObject? {
+            AccessibilityTree.elements(in: hosting).first {
+                AccessibilityTree.role(of: $0) == .button && AccessibilityTree.name(of: $0) == title
+            }
+        }
+        let built = AccessibilityTree.waitUntil {
+            button("Open Settings › AI") != nil && button("Use on This Mac") != nil
+        }
+        if !built, status != .success {
+            throw XCTSkip("Accessibility is not available to the test host (AXError \(status.rawValue))")
+        }
+
+        XCTAssertTrue(built)
+        // Its help says this Mac makes it only this time.
+        XCTAssertEqual(AccessibilityTree.attribute(of: try XCTUnwrap(button("Use on This Mac")), "accessibilityHelp")
+                           as? String, FailureAction.useOnThisMac.help)
+        AccessibilityTree.press(try XCTUnwrap(button("Open Settings › AI")))
+        AccessibilityTree.press(try XCTUnwrap(button("Use on This Mac")))
+        XCTAssertEqual(sent.commands, [.openAISettings, .useOnThisMac])
+    }
+
+    func testTheQuestionsDefaultButtonSaysTheKeyThatAnswersIt() throws {
+        let haiku = CatalogModel(provider: .anthropic, id: "claude-haiku-5-5", displayName: "Claude Haiku 5.5",
+                                 outputLimit: 8_192)
+        let question = try XCTUnwrap(SendQuestion(sending: .text(characters: 1_240, suspectsSecret: false), to: haiku,
+                                                  asking: .firstTimeForEachProvider, answered: false, estimate: nil))
+        let (hosting, window, status) = AccessibilityTree.host(VStack {
+            SendQuestionView(question: question, keepsAnswer: true, identifierPrefix: "QuickAccess",
+                             onCommand: { _ in })
+            // The library's Return is the text's being edited: ⌘Return answers there.
+            SendQuestionView(question: question, keepsAnswer: true, identifierPrefix: "Library", onCommand: { _ in },
+                             defaultKey: .commandReturn)
+        }, size: NSSize(width: 600, height: 500))
+        defer { window.close() }
+        func button(_ identifier: String) -> NSObject? {
+            AccessibilityTree.elements(in: hosting).first {
+                AccessibilityTree.attribute(of: $0, "accessibilityIdentifier") as? String == identifier
+            }
+        }
+        let built = AccessibilityTree.waitUntil { button("QuickAccessSend") != nil && button("LibrarySend") != nil }
+        if !built, status != .success {
+            throw XCTSkip("Accessibility is not available to the test host (AXError \(status.rawValue))")
+        }
+
+        XCTAssertTrue(built)
+        XCTAssertEqual(AccessibilityTree.attribute(of: try XCTUnwrap(button("QuickAccessSend")), "accessibilityHelp")
+                           as? String, "Send (Return)")
+        XCTAssertEqual(AccessibilityTree.attribute(of: try XCTUnwrap(button("LibrarySend")), "accessibilityHelp")
+                           as? String, "Send (⌘Return)")
+        // The other answer is Don't Send, as the Library's Item menu says it, and Escape gives it.
+        for prefix in ["QuickAccess", "Library"] {
+            let dontSend = try XCTUnwrap(button("\(prefix)CancelSending"))
+            XCTAssertEqual(AccessibilityTree.attribute(of: dontSend, "accessibilityLabel") as? String, "Don't Send")
+            XCTAssertEqual(AccessibilityTree.attribute(of: dontSend, "accessibilityHelp") as? String,
+                           "Don't Send (Esc)")
+        }
+    }
+
+    func testAColumnStillReadingWhatWasKeptNamesNoEngine() {
+        // Until it has read what the store kept, nothing says what made what it will show.
+        XCTAssertEqual(TextColumnWords.subtitle(for: .loading, engine: .cloud("Claude Haiku 5.5")), "")
+        XCTAssertEqual(TranslationColumnWords.subtitle(for: .loading, engine: .onThisMac), "")
+        // Offering to start, it names where the request would go.
+        XCTAssertEqual(TextColumnWords.subtitle(for: .notStarted, engine: .cloud("Claude Haiku 5.5")),
+                       "With Claude Haiku 5.5")
+        XCTAssertEqual(TranslationColumnWords.subtitle(for: .notStarted, engine: .onThisMac), "On this Mac")
+        XCTAssertEqual(ColumnEngine(named: GenerationInfo.cloudModel), .cloud(nil),
+                       "A request no cloud model could be asked about is a cloud model's")
+    }
+
+    func testAColumnReadingWhatWasKeptHidesItsEmptySubtitleFromVoiceOver() throws {
+        let text = ContentRef(itemID: ItemID(), facet: .history, version: ContentVersion(), digest: Data())
+        let (hosting, window, status) = AccessibilityTree.host(QuickAccessTranslationSplit(
+            original: .text("The quarterly plan is due on Friday.", isTruncated: false), applicationName: "Notes",
+            column: .loading, target: Locale.Language(identifier: "fr"), nextTarget: nil, ref: text, isJustMade: false,
+            engine: .cloud("Claude Haiku 5.5"), titleEngine: .cloud("Claude Haiku 5.5"), usage: nil,
+            onCommand: { _ in }, onCopy: { _ in }), size: NSSize(width: 1000, height: 400))
+        defer { window.close() }
+        let titled = AccessibilityTree.reads("Translation, with Claude Haiku 5.5")
+        let built = AccessibilityTree.waitUntil { AccessibilityTree.elements(in: hosting).contains(where: titled) }
+        if !built, status != .success {
+            throw XCTSkip("Accessibility is not available to the test host (AXError \(status.rawValue))")
+        }
+
+        XCTAssertTrue(built)
+        let blank = AccessibilityTree.elements(in: hosting).filter { element in
+            ["accessibilityLabel", "accessibilityValue"].contains {
+                (AccessibilityTree.attribute(of: element, $0) as? String)?.trimmingCharacters(in: .whitespaces) == ""
+                    && AccessibilityTree.attribute(of: element, $0) as? String != ""
+            }
+        }
+        XCTAssertEqual(blank.count, 0, "VoiceOver reads no blank line")
+    }
+
+    func testWhatACloudModelsResultTookIsSaidAfterWhatMadeIt() {
+        let price = ModelPrice(input: 1, output: 5)
+
+        XCTAssertEqual(UsageWords.describe(GenerationUsage(inputTokens: 1_000, outputTokens: 180), price: price),
+                       "1,180 tokens, about $0.002")
+        XCTAssertEqual(UsageWords.describe(GenerationUsage(inputTokens: 1_000, outputTokens: 180), price: nil),
+                       "1,180 tokens", "Without a price, only how much")
+        XCTAssertEqual(UsageWords.describe(GenerationUsage(inputTokens: 1_000, outputTokens: nil), price: price),
+                       "1,000 tokens", "Priced only when both counts are known, as the month's estimate is")
+        XCTAssertEqual(UsageWords.describe(GenerationUsage(inputTokens: 1, outputTokens: nil), price: nil), "1 token")
+        XCTAssertNil(UsageWords.describe(GenerationUsage(inputTokens: nil, outputTokens: nil), price: price))
+        // After the engine that made it.
+        let made = TranslationColumn.translation("Plan trimestriel", into: "fr", status: .complete)
+        XCTAssertEqual(TranslationColumnWords.subtitle(for: made, engine: .cloud("Claude Haiku 5.5"),
+                                                       usage: "1,180 tokens, about $0.002"),
+                       "Translated with Claude Haiku 5.5, 1,180 tokens, about $0.002")
+        XCTAssertEqual(TranslationColumnWords.subtitle(for: made, engine: .onThisMac, usage: nil),
+                       "Translated on this Mac")
+        let text = TextColumn.text("Quarterly plan", keepsLineBreaks: true, status: .complete)
+        XCTAssertEqual(TextColumnWords.subtitle(for: text, engine: .cloud("Claude Haiku 5.5"), usage: "1,180 tokens"),
+                       TextColumnWords.subtitle(for: text, engine: .cloud("Claude Haiku 5.5")) + ", 1,180 tokens")
     }
 
     func testTheTranslationColumnSaysOnceWhyATranslationLeftNoNewTranslation() {
@@ -863,14 +1204,71 @@ final class QuickAccessBandTests: XCTestCase {
         // A clip that became unavailable says so; and the subtitle is the translation's that stays.
         XCTAssertEqual(TranslationColumnWords.failedAgain(leaving: made, because: .contentUnavailable, asked: "ja"),
                        "\(GenerationError.contentUnavailable.message) The Chinese (Simplified) translation is unchanged.")
-        XCTAssertEqual(TranslationColumnWords.subtitle(for: .failedAgain(made, failure, asked: "ja")),
-                       TranslationColumnWords.subtitle(for: made))
+        XCTAssertEqual(TranslationColumnWords.subtitle(for: .failedAgain(made, failure, asked: "ja"),
+                                                       engine: .onThisMac),
+                       TranslationColumnWords.subtitle(for: made, engine: .onThisMac))
         // Where nothing was found to translate before, no translation is said to stay.
         XCTAssertEqual(TranslationColumnWords.failedAgain(leaving: .nothingToTranslate(into: "en"), because: failure,
                                                           asked: "ja"),
                        "Couldn't translate to Japanese.")
         XCTAssertEqual(TranslationColumnWords.translate(into: Locale.Language(identifier: "zh-Hans-CN")),
                        "Translate to Chinese (Simplified)")
+    }
+
+    func testTheWithMenusFollowTheItemsTheyChooseForWhereACloudModelIsOffered() {
+        let actions = QuickAccessActions.make(target: nil, availability: nil, kind: .text, takesText: true,
+                                              resultName: "Translation")
+        let thisMac = RequestEngineOption(choice: .onThisMac, title: "On This Mac", isDefault: false)
+        let haiku = RequestEngineOption(choice: .cloud(.anthropic), title: "Claude Haiku 5.5", isDefault: true)
+        func menu(offered: Bool, _ engines: ActionMenu.Engines) -> NSMenu {
+            ActionMenu.make(actions: actions, row: nil, canAct: true, isPreviewExpanded: false,
+                            textInImage: ActionMenu.TextInImage(isOffered: offered, engines: engines),
+                            translation: ActionMenu.Translation(isOffered: offered, engines: engines)) { _ in }
+        }
+        func titles(_ menu: NSMenu) -> [String] {
+            Array(menu.items.map(\.title).drop { $0 != "Show Preview" }.dropFirst().prefix { !$0.isEmpty })
+        }
+        func item(_ title: String, in menu: NSMenu) -> NSMenuItem? { menu.items.first { $0.title == title } }
+        let toHaiku = ActionMenu.Engines(options: [thisMac, haiku], current: .cloud(.anthropic),
+                                         destination: RequestDestination(models: ["Claude Haiku 5.5"]))
+
+        let offered = menu(offered: true, toHaiku)
+        XCTAssertEqual(titles(offered), [
+            "Extract Text with Claude Haiku 5.5", "Extract Text With", "Translate with Claude Haiku 5.5",
+            "Translate With", "Translate To",
+        ])
+        // The engine the clip's requests go to is checked.
+        XCTAssertEqual(item("Translate With", in: offered)?.submenu?.items.map(\.state), [.off, .on])
+        // Where neither can be made, neither says where it would go.
+        XCTAssertEqual(titles(menu(offered: false, toHaiku)),
+                       ["Extract Text", "Extract Text With", "Translate", "Translate With", "Translate To"])
+        // With only this Mac, there is nothing to choose.
+        XCTAssertEqual(titles(menu(offered: true, ActionMenu.Engines(options: [thisMac], current: .onThisMac))),
+                       ["Extract Text", "Translate", "Translate To"])
+        // Every model the clip would go to is named, and an engine that can't be reached says why, on the item alone.
+        let twoModels = menu(offered: true, ActionMenu.Engines(
+            options: [thisMac, haiku], current: .cloud(.anthropic),
+            destination: RequestDestination(models: ["Claude Haiku 5.5", "GPT-6 Luna"],
+                                            unavailable: "Add an API key for OpenAI in Settings › AI.")))
+        let reason = "Add an API key for OpenAI in Settings › AI."
+        XCTAssertEqual(item("Translate with Claude Haiku 5.5 and GPT-6 Luna", in: twoModels)?.toolTip, reason)
+        XCTAssertEqual(item("Extract Text with Claude Haiku 5.5 and GPT-6 Luna", in: twoModels)?.toolTip, reason)
+        XCTAssertNil(item("Translate With", in: twoModels)?.toolTip)
+        XCTAssertNil(item("Extract Text With", in: twoModels)?.toolTip)
+        XCTAssertNil(item("Translate To", in: twoModels)?.toolTip)
+        // Beside a result, the item that makes it again says so too.
+        let toBoth = ActionMenu.Engines(options: [thisMac, haiku], current: .cloud(.anthropic),
+                                        destination: RequestDestination(models: ["Claude Haiku 5.5", "GPT-6 Luna"],
+                                                                        unavailable: reason))
+        let beside = ActionMenu.make(actions: actions, row: nil, canAct: true, isPreviewExpanded: true,
+                                     translation: ActionMenu.Translation(isOffered: true,
+                                                                         column: .init(canTranslate: true),
+                                                                         engines: toBoth)) { _ in }
+        XCTAssertEqual(item("Translate with Claude Haiku 5.5 and GPT-6 Luna", in: beside)?.toolTip, reason)
+        let text = ActionMenu.make(actions: actions, row: nil, canAct: true, isPreviewExpanded: true,
+                                   textInImage: ActionMenu.TextInImage(isOffered: true, column: .init(canExtract: true),
+                                                                       engines: toBoth)) { _ in }
+        XCTAssertEqual(item("Extract Text with Claude Haiku 5.5 and GPT-6 Luna", in: text)?.toolTip, reason)
     }
 
     func testTheTranslationsMenuItemsWaitForAReviewCardAndKeepCommandSForThemselves() {
@@ -900,7 +1298,8 @@ final class QuickAccessBandTests: XCTestCase {
         let whole = TranslationColumn.unsaved("季度计划", into: "zh-Hans", status: .complete)
         XCTAssertEqual(whole.wholeText, "季度计划")
         XCTAssertFalse(whole.offersTryAgain)
-        XCTAssertNotEqual(TranslationColumnWords.subtitle(for: part), TranslationColumnWords.subtitle(for: whole))
+        XCTAssertNotEqual(TranslationColumnWords.subtitle(for: part, engine: .onThisMac),
+                          TranslationColumnWords.subtitle(for: whole, engine: .onThisMac))
     }
 
     func testTheOriginalSaysWhyItCantBeShownAndWhenOnlyItsStartIs() {
@@ -924,7 +1323,8 @@ final class QuickAccessBandTests: XCTestCase {
         let hosting = NSHostingView(rootView: QuickAccessTranslationSplit(
             original: .text("The quarterly plan is due on Friday.", isTruncated: false), applicationName: "Notes",
             column: .failedAgain(made, failure, asked: "ja"), target: Locale.Language(identifier: "zh-Hans"),
-            nextTarget: nil, ref: text, isJustMade: true, onCommand: { _ in }, onCopy: { _ in }))
+            nextTarget: nil, ref: text, isJustMade: true, engine: .onThisMac, titleEngine: .onThisMac, usage: nil,
+            onCommand: { _ in }, onCopy: { _ in }))
         window.contentView = hosting
         settle(window)
 
@@ -944,7 +1344,7 @@ final class QuickAccessBandTests: XCTestCase {
         let made = TextColumn.text("A whole text", keepsLineBreaks: true, status: .complete)
         let hosting = NSHostingView(rootView: QuickAccessSplitPreview(
             preview: nil, applicationName: nil, column: .failedAgain(made, failure), ref: image, isJustMade: true,
-            onCommand: { _ in }, onCopy: { _ in }))
+            engine: .onThisMac, usage: nil, onCommand: { _ in }, onCopy: { _ in }))
         window.contentView = hosting
         settle(window)
 
@@ -964,9 +1364,8 @@ final class QuickAccessBandTests: XCTestCase {
             window.isReleasedWhenClosed = false
             addTeardownBlock { window.close() }
             let hosting = NSHostingView(rootView: QuickAccessSplitPreview(
-                preview: nil, applicationName: nil,
-                column: .text("A whole text", keepsLineBreaks: true, status: .complete), ref: image,
-                isJustMade: false, onCommand: { _ in }, onCopy: { _ in }))
+                preview: nil, applicationName: nil, column: .text("A whole text", keepsLineBreaks: true, status: .complete),
+                ref: image, isJustMade: false, engine: .onThisMac, usage: nil, onCommand: { _ in }, onCopy: { _ in }))
             window.contentView = hosting
             settle(window)
 
@@ -984,7 +1383,7 @@ final class QuickAccessBandTests: XCTestCase {
         let image = ContentRef(itemID: ItemID(), facet: .history, version: ContentVersion(), digest: Data())
         func split(_ column: TextColumn) -> QuickAccessSplitPreview {
             QuickAccessSplitPreview(preview: nil, applicationName: nil, column: column, ref: image, isJustMade: false,
-                                    onCommand: { _ in }, onCopy: { _ in })
+                                    engine: .onThisMac, usage: nil, onCommand: { _ in }, onCopy: { _ in })
         }
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1000, height: 400), styleMask: [.borderless],
                               backing: .buffered, defer: false)

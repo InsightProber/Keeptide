@@ -47,7 +47,7 @@ final class TextRecognitionSourceTests: XCTestCase {
             (PasteRefusal.contentUnavailable, .contentUnavailable, "This item changed or is no longer available."),
             (PreviewLoadError.couldNotDecodeImage, .contentUnavailable, "This image couldn't be read."),
             (PreviewLoadError.invalidImageDimensions, .contentUnavailable, "This image couldn't be read."),
-            (PreviewLoadError.originalImageTooLarge, .inputTooLarge, "This image is too large to recognize text in."),
+            (PreviewLoadError.originalImageTooLarge, .imageTooLarge, "This image is too large to recognize text in."),
             (CocoaError(.featureUnsupported), .engineUnavailable, "Text couldn't be recognized in this image."),
         ]
         for (error, kind, message) in cases {

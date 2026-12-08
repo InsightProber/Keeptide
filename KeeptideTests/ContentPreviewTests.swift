@@ -56,6 +56,20 @@ final class ContentPreviewTests: XCTestCase {
         XCTAssertEqual(preview, .url(title: "Local title", address: address))
     }
 
+    func testTextThatIsOneWebAddressPreviewsAsALinkWithoutATitle() async throws {
+        let ref = makeRef()
+        let representations = [
+            representation(ref, type: "public.utf8-plain-text", bytes: Data("  https://example.com/written\n".utf8),
+                           index: 0),
+        ]
+        let service = PreviewService(read: { _ in
+            ResolvedContent(ref: ref, integrity: .complete, representations: representations)
+        })
+
+        let preview = try await service.preview(for: ref, kind: .url, maximumImagePixels: 200)
+        XCTAssertEqual(preview, .url(title: nil, address: "https://example.com/written"))
+    }
+
     func testFilePreviewUsesLocalReferenceReaderWithoutPortableRead() async throws {
         let ref = makeRef()
         let reads = ReadCount()
@@ -182,6 +196,23 @@ final class ContentPreviewTests: XCTestCase {
         XCTAssertEqual(original.image.height, 32)
         let originalReads = await reads.value
         XCTAssertEqual(originalReads, 2)
+    }
+
+    func testAnOriginalImageCanBeScaledDownToAboutAPixelCountKeepingItsShape() async throws {
+        let ref = makeRef()
+        let bytes = try png(width: 100, height: 50)
+        let service = PreviewService(read: { _ in resolved(ref, type: "public.png", bytes: bytes) })
+
+        let loadedScaled = try await service.originalImage(for: ref, maximumPixelCount: { _ in 1_250 })
+        let scaled = try XCTUnwrap(loadedScaled)
+        XCTAssertLessThanOrEqual(scaled.image.width * scaled.image.height, 1_250)
+        XCTAssertEqual(Double(scaled.image.width) / Double(scaled.image.height), 2, accuracy: 0.1)
+        XCTAssertEqual(scaled.pixelSize, CGSize(width: 100, height: 50), "It says the size the image has")
+
+        let loadedWhole = try await service.originalImage(for: ref, maximumPixelCount: { _ in 5_000 })
+        XCTAssertEqual(try XCTUnwrap(loadedWhole).image.width, 100, "One no larger is read whole")
+        let loadedAsItIs = try await service.originalImage(for: ref, maximumPixelCount: { _ in nil })
+        XCTAssertEqual(try XCTUnwrap(loadedAsItIs).image.width, 100, "One the limit leaves out is read whole")
     }
 
     func testFittedPreviewBoundsAnImageWhoseStoredPayloadExceedsTwentyMiB() async throws {

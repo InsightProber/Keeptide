@@ -18,6 +18,16 @@ final class ModelCatalogTests: XCTestCase {
         XCTAssertEqual(ModelPrice(input: 2, output: 10).cost(input: 500, output: 250), 0.0035, accuracy: 1e-12)
     }
 
+    func testAModelNamedByAResultIsPricedAsTheListPricesIt() {
+        XCTAssertEqual(ModelCatalog.price(ofModel: "claude-haiku-5-5")?.input, 0.10)
+        XCTAssertEqual(ModelCatalog.price(ofModel: "claude-haiku-5-5-20261001")?.input, 0.10,
+                       "Anthropic's snapshots are its models")
+        XCTAssertEqual(ModelCatalog.price(ofModel: "gpt-6-luna")?.input, 0.10)
+        XCTAssertNil(ModelCatalog.price(ofModel: "gpt-6-luna-2026-10-01"), "OpenAI has priced a snapshot apart")
+        XCTAssertNil(ModelCatalog.price(ofModel: "claude-haiku-5-5-preview"), "A variant isn't the model")
+        XCTAssertNil(ModelCatalog.price(ofModel: "synthetic-model-for-tests"))
+    }
+
     func testClaudesModelsAreWhatTheListSaysWithTheCatalogsPricesAndShapedToThinkLittle() {
         let listed = [
             RemoteModel(id: "claude-haiku-5-5", displayName: "Claude Haiku 5.5", readsImages: true,

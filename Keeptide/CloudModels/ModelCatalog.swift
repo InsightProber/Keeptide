@@ -136,6 +136,14 @@ enum ModelCatalog {
         return models
     }
 
+    /// What the model named `id` costs, as the list prices it: its own price, or for an Anthropic snapshot that adds
+    /// only a date, its model's, as `models(listed:from:addedByHand:)` prices them. Nil for a model the list doesn't
+    /// price, as one added by hand, or an OpenAI snapshot, which OpenAI prices apart.
+    static func price(ofModel id: String) -> ModelPrice? {
+        guard let entry = entries.first(where: { $0.names(id) }) else { return nil }
+        return entry.id == id || entry.provider == .anthropic ? entry.price : nil
+    }
+
     private static func model(from listed: RemoteModel, provider: ProviderPreset.ID, catalog: [CatalogEntry],
                               addedByHand: Bool) -> CatalogModel {
         let entry = catalog.first { $0.names(listed.id) }

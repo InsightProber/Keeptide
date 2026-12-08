@@ -11,6 +11,9 @@ final class PersistenceController: @unchecked Sendable {
     let contentStore: NSPersistentStore
     let localStore: NSPersistentStore
     let runtime = StoreRuntime()
+    /// When text that is one web address began to count as a link in this library: a text link copied before it
+    /// stays text, so that no page is loaded for what the history already held. The distant past counts every one.
+    let textLinksSince: Date
 
     static func loadModel() throws -> NSManagedObjectModel {
         guard let url = Bundle(for: PersistenceController.self).url(forResource: "Keeptide", withExtension: "momd"),
@@ -18,7 +21,8 @@ final class PersistenceController: @unchecked Sendable {
         return model
     }
 
-    init(directory: URL, model: NSManagedObjectModel? = nil) throws {
+    init(directory: URL, model: NSManagedObjectModel? = nil, textLinksSince: Date = .distantPast) throws {
+        self.textLinksSince = textLinksSince
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
                                               attributes: [.posixPermissions: 0o700])
         directoryOwnership = try StoreDirectoryOwnership(directory: directory)

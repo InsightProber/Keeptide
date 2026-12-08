@@ -14,7 +14,7 @@ struct VisionTextRecognitionEngine: TextRecognitionEngine {
 
     func recognizeText(in image: @escaping @Sendable () async throws -> CGImage,
                        keepingLineBreaks: Bool) -> any GenerationSource {
-        TextRecognitionSource(info: GenerationInfo(engine: "On this Mac", model: Self.revision),
+        TextRecognitionSource(info: GenerationInfo(engine: GenerationInfo.onThisMac, model: Self.revision),
                               keepingLineBreaks: keepingLineBreaks) {
             try await recognizedText(in: image())
         }

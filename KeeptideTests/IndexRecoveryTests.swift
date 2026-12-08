@@ -31,7 +31,8 @@ final class IndexRecoveryTests: XCTestCase {
         let ids = try await harness.controller.perform { context in try StoredRecords.searchAllItemIDs(in: context) }
         let identity = try await harness.controller.identity()
         let inputs = try await harness.controller.perform { context in
-            try StoredRecords.searchProjection(itemIDs: ids, identity: identity, in: context)
+            try StoredRecords.searchProjection(itemIDs: ids, identity: identity, textLinksSince: .distantPast,
+                                               in: context)
         }
         let documents = Dictionary(grouping: inputs.flatMap(SearchDocumentBuilder.documents(for:)), by: \.ref.itemID.rawValue)
         try harness.index.apply(ids.map {
@@ -129,7 +130,8 @@ final class IndexRecoveryTests: XCTestCase {
         let half = Array(ids.prefix(10))
         let identity = try await harness.controller.identity()
         let inputs = try await harness.controller.perform { context in
-            try StoredRecords.searchProjection(itemIDs: half, identity: identity, in: context)
+            try StoredRecords.searchProjection(itemIDs: half, identity: identity, textLinksSince: .distantPast,
+                                               in: context)
         }
         try harness.index.apply(inputs.map {
             IndexedItemChange(itemID: $0.itemID, documents: SearchDocumentBuilder.documents(for: $0),

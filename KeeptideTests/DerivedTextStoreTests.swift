@@ -88,13 +88,13 @@ final class DerivedTextStoreTests: XCTestCase {
         XCTAssertEqual(thirdRows, 0)
     }
 
-    func testAWholeResultWithoutTextLeavesNoResultForTheContentTheItemHas() async throws {
+    func testARecognitionThatFindsNoTextKeepsThatAndATranslationWithNoneLeavesNone() async throws {
         let (controller, store) = try await makeStore()
         let source = try await insertClip("Screenshot", into: controller)
         let recognition = DerivedTextRequest(source: source, operation: .extractText)
+        let translation = DerivedTextRequest(source: source, operation: .translate, targetLanguage: "fr")
         _ = try await store.save(snapshot("Made before"), for: recognition)
-        _ = try await store.save(snapshot("Traduit"),
-                                 for: DerivedTextRequest(source: source, operation: .translate, targetLanguage: "fr"))
+        _ = try await store.save(snapshot("Traduit"), for: translation)
 
         // Nothing found under another store generation, or for content the item no longer has, and nothing made by a
         // job that failed or was stopped: the text made before stays.
@@ -113,17 +113,28 @@ final class DerivedTextStoreTests: XCTestCase {
         var kept = try await store.result(for: source, operation: .extractText)
         XCTAssertEqual(kept?.text, "Made before")
 
-        // Nothing found for the content the item has: the item has no text now, and keeps its translation.
-        let cleared = try await store.save(snapshot(""), for: recognition, expecting: current)
+        // Nothing found for the content the item has: that the image has no text is kept, in place of the text made
+        // before, so that it isn't read again; the item keeps its translation.
+        let noText = try await store.save(snapshot(""), for: recognition, expecting: current)
 
-        XCTAssertNil(cleared)
-        let clearedAgain = try await store.clear(source, operation: .extractText, expecting: current)
-        XCTAssertTrue(clearedAgain, "Nothing left to clear is cleared all the same")
+        XCTAssertEqual(noText?.text, "")
+        XCTAssertEqual(noText?.status, .complete)
         kept = try await store.result(for: source, operation: .extractText)
-        XCTAssertNil(kept)
-        let translation = try await store.result(for: source, operation: .translate)
-        XCTAssertEqual(translation?.text, "Traduit")
-        let rows = try await rowCount(for: source.itemID, in: controller)
+        XCTAssertEqual(kept, noText, "Read back as it was kept")
+        let recognized = try await store.summaries(of: [source], operation: .extractText)
+        XCTAssertEqual(recognized[source]?.hasText, false)
+        // Text a person stopped part way is more than none: it takes the place of that finding.
+        let partial = try await store.save(snapshot("Total", phase: .stopped(.person)), for: recognition,
+                                           expecting: current)
+        XCTAssertEqual(partial?.text, "Total")
+        var rows = try await rowCount(for: source.itemID, in: controller)
+        XCTAssertEqual(rows, 2)
+        // A translation with nothing in it leaves none.
+        let noTranslation = try await store.save(snapshot(""), for: translation, expecting: current)
+        XCTAssertNil(noTranslation)
+        let translated = try await store.result(for: source, operation: .translate)
+        XCTAssertNil(translated)
+        rows = try await rowCount(for: source.itemID, in: controller)
         XCTAssertEqual(rows, 1)
     }
 
@@ -437,9 +448,9 @@ final class DerivedTextStoreTests: XCTestCase {
                                                    unreadable], operation: .translate)
 
         // How whole each is, and the language it is in, for a card to say.
-        XCTAssertEqual(found, [whole: DerivedTextSummary(status: .complete, targetLanguage: "fr"),
-                               partial: DerivedTextSummary(status: .stopped, targetLanguage: "ja"),
-                               cutOff: DerivedTextSummary(status: .truncated, targetLanguage: "fr")],
+        XCTAssertEqual(found, [whole: DerivedTextSummary(status: .complete, targetLanguage: "fr", hasText: true),
+                               partial: DerivedTextSummary(status: .stopped, targetLanguage: "ja", hasText: true),
+                               cutOff: DerivedTextSummary(status: .truncated, targetLanguage: "fr", hasText: true)],
                        "Current, readable, and for exactly the content it was made from; one that isn't hides no other")
         let nothingAsked = try await store.summaries(of: [], operation: .translate)
         XCTAssertEqual(nothingAsked, [:])
@@ -573,7 +584,105 @@ final class DerivedTextStoreTests: XCTestCase {
         XCTAssertNotEqual(one, none)
     }
 
+    func testTheImagesWithNoTextAreListedNewestFirstFacetByFacet() async throws {
+        let (controller, store) = try await makeStore()
+        let older = try await insertImage("Older", into: controller, copiedAt: Date(timeIntervalSinceNow: -300))
+        _ = try await insertClip("Text", into: controller, copiedAt: Date(timeIntervalSinceNow: -250))
+        let both = try await insertImage("Clip and snippet", into: controller,
+                                         copiedAt: Date(timeIntervalSinceNow: -200))
+        guard case .created(let snippet) = try await LibraryService(controller: controller).saveAsMemo(both.itemID) else {
+            return XCTFail("The image was not saved as a snippet")
+        }
+        let withText = try await insertImage("With text", into: controller, copiedAt: Date(timeIntervalSinceNow: -150))
+        let noText = try await insertImage("No text", into: controller, copiedAt: Date(timeIntervalSinceNow: -100))
+        let deleted = try await insertImage("Deleted", into: controller, copiedAt: Date(timeIntervalSinceNow: -50))
+        let newer = try await insertImage("Newer", into: controller)
+        _ = try await store.save(snapshot("Plan"), for: DerivedTextRequest(source: withText, operation: .extractText))
+        _ = try await store.save(snapshot(""), for: DerivedTextRequest(source: noText, operation: .extractText))
+        let identity = try await controller.identity()
+        let permit = try await StoreSafetyGate(controller: controller).permit(.maintenance)
+        _ = try await LifecycleService(controller: controller).remove(ref: deleted, at: Date(), expecting: identity,
+                                                                      permit: permit)
+
+        // Read a few at a time, as it is.
+        let images = try await store.imagesWithoutText(batchSize: 2)
+
+        // Text clips, images with text or found to have none, and images in Recently Deleted are left out; a clip and
+        // the snippet saved from it each show the image, as their cards do, and each is listed.
+        XCTAssertEqual(images, [newer, both, snippet, older])
+        let atOnce = try await store.imagesWithoutText()
+        XCTAssertEqual(atOnce, images)
+    }
+
+    func testEachFacetIsListedUnlessItHasItsOwnTextAndTextOfAnotherGenerationIsNone() async throws {
+        let (controller, store) = try await makeStore()
+        let clip = try await insertImage("Clip", into: controller)
+        guard case .created(let snippet) = try await LibraryService(controller: controller).saveAsMemo(clip.itemID) else {
+            return XCTFail("The image was not saved as a snippet")
+        }
+        let other = try await insertImage("Other generation", into: controller,
+                                          copiedAt: Date(timeIntervalSinceNow: -60))
+        _ = try await store.save(snapshot("From the snippet"),
+                                 for: DerivedTextRequest(source: snippet, operation: .extractText))
+        _ = try await store.save(snapshot("Elsewhere"), for: DerivedTextRequest(source: other, operation: .extractText))
+        let otherItemID = other.itemID.rawValue
+        try await controller.perform { context in
+            let request = NSFetchRequest<NSManagedObject>(entityName: "DerivedText")
+            request.predicate = NSPredicate(format: "itemID == %@", otherItemID as NSUUID)
+            try context.fetch(request).forEach { $0.setValue(UUID(), forKey: "storeGeneration") }
+            try context.save()
+            context.reset()
+        }
+
+        let images = try await store.imagesWithoutText()
+
+        XCTAssertEqual(images, [clip, other],
+                       "The snippet has its text and the clip not yet; text kept in another generation is none")
+    }
+
+    func testAnImageWhoseClipIsInRecentlyDeletedIsListedAsItsSnippet() async throws {
+        let (controller, store) = try await makeStore()
+        let clip = try await insertImage("Clip", into: controller)
+        guard case .created(let snippet) = try await LibraryService(controller: controller).saveAsMemo(clip.itemID) else {
+            return XCTFail("The image was not saved as a snippet")
+        }
+        let identity = try await controller.identity()
+        let permit = try await StoreSafetyGate(controller: controller).permit(.maintenance)
+        _ = try await LifecycleService(controller: controller).remove(ref: clip, at: Date(), expecting: identity,
+                                                                      permit: permit)
+
+        let images = try await store.imagesWithoutText()
+
+        XCTAssertEqual(images, [snippet])
+    }
+
+    func testImagesCopiedAtTheSameMomentAreEachListedOnceWhateverThePage() async throws {
+        let (controller, store) = try await makeStore()
+        let moment = Date(timeIntervalSinceNow: -100)
+        var same: Set<ContentRef> = []
+        for index in 0..<5 {
+            same.insert(try await insertImage("Same \(index)", into: controller, copiedAt: moment))
+        }
+        let newer = try await insertImage("Newer", into: controller)
+
+        let images = try await store.imagesWithoutText(batchSize: 2)
+
+        XCTAssertEqual(images.first, newer)
+        XCTAssertEqual(Set(images.dropFirst()), same)
+        XCTAssertEqual(images.count, 6)
+    }
+
     // MARK: Helpers
+
+    /// A synthetic image clip: its kind is told from its type, not its bytes.
+    private func insertImage(_ title: String, into controller: PersistenceController,
+                             copiedAt: Date = Date()) async throws -> ContentRef {
+        let capture = try ContentStoreFixtures.capture([[("public.png", Data(title.utf8))]])
+        let item = ItemValue(title: title, captureID: capture.id, historyEligible: true, lastCopiedAt: copiedAt,
+                             copyCount: 1)
+        try await ContentStoreFixtures.insert(item, capture, into: controller)
+        return ContentStoreFixtures.ref(item, capture)
+    }
 
     private func makeStore() async throws -> (PersistenceController, DerivedTextStore) {
         let directory = SearchTestSupport.directory()

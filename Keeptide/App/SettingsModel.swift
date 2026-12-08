@@ -89,11 +89,16 @@ final class AISettingsModel {
     struct Row: Equatable, Identifiable, Sendable {
         let language: Language
         let note: TranslationLanguageMenu.Note?
+        /// The languages translated from and into, each in its region, as the note was read for them: what Download…
+        /// asks the system to download.
+        let pair: TranslationPair
         var id: String { language.code }
         var name: String { language.name }
         var status: String { note?.title ?? "Downloaded" }
         /// What VoiceOver reads, as in "Japanese, not downloaded".
         var spokenName: String { "\(name), \(note?.spoken ?? "downloaded")" }
+        /// Whether the row offers Download…: its languages can be downloaded, and aren't.
+        var offersDownload: Bool { note == .notDownloaded }
     }
 
     let preferences: QuickAccessPreferences
@@ -139,6 +144,25 @@ final class AISettingsModel {
         open(url)
     }
 
+    /// The system's request to download a row's languages, while it asks: the page runs it, so the system asks in a
+    /// sheet over the Settings window.
+    private(set) var languageDownload: LanguageDownload?
+
+    /// Asks the system to download `row`'s languages, as its Download… does. A request still under way gives way to it.
+    func download(_ row: Row) {
+        guard row.offersDownload else { return }
+        languageDownload = LanguageDownload(row.pair, after: languageDownload, asking: translator)
+    }
+
+    /// The person answered the system about `download`'s languages: the page reads it all again. The system says
+    /// nothing of whether the languages were downloaded, and languages still downloading in the background aren't
+    /// downloaded yet: the page shows them once Keeptide becomes active again after.
+    func languageDownloadEnded(_ download: LanguageDownload) async {
+        guard download === languageDownload else { return }
+        languageDownload = nil
+        await refresh()
+    }
+
     /// Reads it all again. A read that a newer one overtakes, or one cancelled, changes nothing.
     func refresh() async {
         reads += 1
@@ -156,7 +180,8 @@ final class AISettingsModel {
         var rows: [Row] = []
         for language in ordered.preferred where !language.isSameLanguage(as: target) && !Task.isCancelled {
             let status = await translator.status(of: TranslationPair(source: language, target: target))
-            rows.append(Row(language: Language(language), note: TranslationLanguageMenu.Note(status)))
+            rows.append(Row(language: Language(language), note: TranslationLanguageMenu.Note(status),
+                            pair: TranslationPair(source: language, target: target)))
         }
         guard read == reads, !Task.isCancelled else { return }
         self.target = Language(target)
@@ -175,12 +200,16 @@ enum CloudSettingsState: Equatable, Sendable {
 final class DirectPasteSettingsModel {
     /// nil without a library to paste from.
     private(set) var state: DirectPasteAccessState?
+    /// How System Settings lets Keeptide paste on this Mac, which what Keeptide says follows.
+    let setup: DirectPasteSetup
     /// Explains what turning direct paste on takes and asks the system for access, as Enable Direct Paste… does.
     let turnOn: @MainActor () -> Void
     @ObservationIgnored private let read: @MainActor () -> DirectPasteAccessState?
 
-    init(read: @escaping @MainActor () -> DirectPasteAccessState? = { nil },
+    init(setup: DirectPasteSetup = .current,
+         read: @escaping @MainActor () -> DirectPasteAccessState? = { nil },
          turnOn: @escaping @MainActor () -> Void = {}) {
+        self.setup = setup
         self.read = read
         self.turnOn = turnOn
     }
@@ -208,6 +237,12 @@ final class SettingsModel {
     let launchAtLogin: any LaunchAtLoginControlling
     let directPaste: DirectPasteSettingsModel
     let ai: AISettingsModel
+    /// Recognize Existing Images… for the library open now; nil without one.
+    private(set) var existingImages: ExistingImageRecognition?
+    /// Clear Saved Results… for the library open now; nil without one.
+    private(set) var savedResults: SavedResultsClearing?
+    /// The Cloud Models section of Settings › AI, when the app has cloud models to show.
+    let cloudModels: CloudModelsSettings?
     let cloud: CloudSettingsState
     let actions: SettingsActions
     @ObservationIgnored private let canExport: @MainActor () -> Bool
@@ -228,6 +263,9 @@ final class SettingsModel {
         launchAtLogin: any LaunchAtLoginControlling,
         directPaste: DirectPasteSettingsModel = DirectPasteSettingsModel(),
         ai: AISettingsModel? = nil,
+        existingImages: ExistingImageRecognition? = nil,
+        savedResults: SavedResultsClearing? = nil,
+        cloudModels: CloudModelsSettings? = nil,
         cloud: CloudSettingsState = .unavailableInThisBuild,
         actions: SettingsActions = .inert,
         canExport: @escaping @MainActor () -> Bool = { false }
@@ -240,9 +278,22 @@ final class SettingsModel {
         self.launchAtLogin = launchAtLogin
         self.directPaste = directPaste
         self.ai = ai ?? AISettingsModel(preferences: quickAccess, translator: OnDeviceTranslationEngine())
+        self.existingImages = existingImages
+        self.savedResults = savedResults
+        self.cloudModels = cloudModels
         self.cloud = cloud
         self.actions = actions
         self.canExport = canExport
+    }
+
+    func updateExistingImages(_ existingImages: ExistingImageRecognition?) {
+        guard self.existingImages !== existingImages else { return }
+        self.existingImages = existingImages
+    }
+
+    func updateSavedResults(_ savedResults: SavedResultsClearing?) {
+        guard self.savedResults !== savedResults else { return }
+        self.savedResults = savedResults
     }
 
     func updateLifecycle(_ lifecycle: LifecycleSettingsModel?) {
@@ -295,4 +346,39 @@ private final class UnavailableLaunchAtLoginController: LaunchAtLoginControlling
     let isBusy = false
     func refresh() {}
     func setEnabled(_ enabled: Bool) async {}
+}
+
+/// Settings › AI's Clear Saved Results…: removes every result of text recognition and translation that the library
+/// open now keeps on this Mac, as `clear` does, and says how it went. Clips and snippets stay as they are.
+@MainActor
+@Observable
+final class SavedResultsClearing {
+    enum Phase: Equatable {
+        case idle
+        case clearing
+        /// How many saved results went.
+        case cleared(Int)
+        case failed
+    }
+
+    private(set) var phase: Phase = .idle
+    @ObservationIgnored private let clear: @MainActor () async throws -> Int
+
+    init(clear: @escaping @MainActor () async throws -> Int) {
+        self.clear = clear
+    }
+
+    /// Clears them, once at a time.
+    func start() {
+        guard phase != .clearing else { return }
+        phase = .clearing
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                phase = .cleared(try await clear())
+            } catch {
+                phase = .failed
+            }
+        }
+    }
 }

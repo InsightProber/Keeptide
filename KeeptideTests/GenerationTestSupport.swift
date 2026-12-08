@@ -1,5 +1,6 @@
 import CoreGraphics
 import Foundation
+import Translation
 import XCTest
 @testable import Keeptide
 
@@ -222,6 +223,133 @@ final class ScriptedTranslator: TranslationEngine, @unchecked Sendable {
     func request(_ index: Int) -> Request? {
         lock.withLock { index < requests.count ? requests[index] : nil }
     }
+
+    /// The pairs it was asked to download languages for, from a view's translation task, in order. A stand-in: it
+    /// never reaches the system's sheet. What the person does when asked is scripted with `script`, as `asked` does.
+    var downloadsAsked: [TranslationPair] { lock.withLock { askedDownloads } }
+    private var askedDownloads: [TranslationPair] = []
+    /// Called as the person answers, before the ask returns: what they do, such as downloading the languages.
+    var asked: (@Sendable () -> Void)? {
+        get { lock.withLock { onAsked } }
+        set { lock.withLock { onAsked = newValue } }
+    }
+    private var onAsked: (@Sendable () -> Void)?
+    private var holdsAsks = false
+    private var heldAsks: [CheckedContinuation<Void, Never>] = []
+
+    /// From now on, an ask waits for its answer until `releaseAsks()` is called, as the system's sheet waits.
+    func holdAsks() {
+        lock.withLock { holdsAsks = true }
+    }
+
+    /// How many asks wait for their answer.
+    var waitingToAsk: Int { lock.withLock { heldAsks.count } }
+
+    func releaseAsks() {
+        let held = lock.withLock {
+            holdsAsks = false
+            defer { heldAsks = [] }
+            return heldAsks
+        }
+        held.forEach { $0.resume() }
+    }
+
+    func askToDownloadLanguages(in session: TranslationSession) async {
+        guard let source = session.sourceLanguage, let target = session.targetLanguage else { return }
+        lock.withLock { askedDownloads.append(TranslationPair(source: source, target: target)) }
+        await withCheckedContinuation { continuation in
+            let held = lock.withLock {
+                guard holdsAsks else { return false }
+                heldAsks.append(continuation)
+                return true
+            }
+            if !held { continuation.resume() }
+        }
+        lock.withLock { onAsked }?()
+    }
+}
+
+/// A stand-in for a cloud model that recognizes the text in images, translates text, and reads the text in an image
+/// and translates it in one request, whose sources a test drives by hand. It recognizes as `recognizer` does,
+/// translates text as `text` does, and records the images it was asked to read and translate. It doesn't say it sends
+/// anything anywhere, so a coordinator that asks nothing gives it requests as they come; `SendingImageTranslator`
+/// does.
+class ScriptedImageTranslator: TextRecognitionEngine, ImageTranslationEngine, @unchecked Sendable {
+    struct ImageRequest {
+        let image: @Sendable () async throws -> CGImage
+        let target: Locale.Language
+        let keepsLineBreaks: Bool
+        let generation: ControlledSource
+    }
+
+    let tier = EngineTier.cloud
+    let readsImages: Bool
+    let model: CatalogModel
+    /// What it recognizes in images.
+    let recognizer = ScriptedRecognizer(tier: .cloud)
+    /// What it translates of text.
+    let text = ScriptedTranslator(tier: .cloud)
+    private let lock = NSLock()
+    private var images: [ImageRequest] = []
+    private var estimated: CostEstimate?
+
+    init(readsImages: Bool = true, model: CatalogModel = CatalogModel(
+        provider: .anthropic, id: "claude-haiku-5-5", displayName: "Claude Haiku 5.5", outputLimit: 8_192)) {
+        self.readsImages = readsImages
+        self.model = model
+    }
+
+    /// From now on, what it says any translation is likely to cost.
+    func estimate(_ estimate: CostEstimate?) {
+        lock.withLock { estimated = estimate }
+    }
+
+    func estimate(translating text: String, from source: Locale.Language?, into target: Locale.Language)
+        -> CostEstimate? {
+        lock.withLock { estimated }
+    }
+
+    func recognizeText(in image: @escaping @Sendable () async throws -> CGImage,
+                       keepingLineBreaks: Bool) -> any GenerationSource {
+        recognizer.recognizeText(in: image, keepingLineBreaks: keepingLineBreaks)
+    }
+
+    func supportedLanguages() async -> [Locale.Language] { await text.supportedLanguages() }
+
+    func status(of pair: TranslationPair) async -> TranslationPairStatus { await text.status(of: pair) }
+
+    func translate(_ text: @escaping @Sendable () async throws -> String, from source: Locale.Language?,
+                   to target: Locale.Language) -> any GenerationSource {
+        self.text.translate(text, from: source, to: target)
+    }
+
+    func translateImage(_ image: @escaping @Sendable () async throws -> CGImage, to target: Locale.Language,
+                        keepingLineBreaks: Bool) -> any GenerationSource {
+        let generation = ControlledSource()
+        lock.withLock {
+            images.append(ImageRequest(image: image, target: target, keepsLineBreaks: keepingLineBreaks,
+                                       generation: generation))
+        }
+        return generation
+    }
+
+    func imageRequest(_ index: Int) -> ImageRequest? {
+        lock.withLock { index < images.count ? images[index] : nil }
+    }
+}
+
+/// A stand-in for a cloud model that says it sends what it is given to its `model`, as `CloudEngine` does: a person is
+/// asked before anything is given to it, and a coordinator that can't ask gives it nothing.
+final class SendingImageTranslator: ScriptedImageTranslator, SendingEngine, @unchecked Sendable {}
+
+/// The `index`th image the translator was asked to read, once its job has started reading it.
+@MainActor
+func startedImageTranslation(_ translator: ScriptedImageTranslator, _ index: Int, file: StaticString = #filePath,
+                             line: UInt = #line) async throws -> ControlledSource {
+    await waitUntil("image \(index) is read", file: file, line: line) {
+        (translator.imageRequest(index)?.generation.startCount ?? 0) > 0
+    }
+    return try XCTUnwrap(translator.imageRequest(index)?.generation, file: file, line: line)
 }
 
 /// The recognizer's `index`th source, once its job has started reading it.

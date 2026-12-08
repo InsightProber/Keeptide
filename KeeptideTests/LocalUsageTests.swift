@@ -351,6 +351,64 @@ final class LocalUsageTests: XCTestCase {
         XCTAssertEqual(frequent.map(\.facet), [.history])
     }
 
+    func testRecentlyUsedListsClipsByTheirLastUseThenByItem() async throws {
+        let (_, controller) = try makeStore()
+        let store = LocalUsageStore(controller: controller)
+        let id1 = ItemID(rawValue: try XCTUnwrap(UUID(uuidString: "00000000-0000-0000-0000-000000000001")))
+        let id2 = ItemID(rawValue: try XCTUnwrap(UUID(uuidString: "00000000-0000-0000-0000-000000000002")))
+        let id3 = ItemID(rawValue: try XCTUnwrap(UUID(uuidString: "00000000-0000-0000-0000-000000000003")))
+        // Used most but longest ago, id3 comes last: only the last use counts. The tied pair is written highest id
+        // first, so a missing item tie-break would hand it back in the order written.
+        try await use(try await makePersistedRef(in: controller, itemID: id3), times: 5, lastAt: 300, in: store)
+        try await use(try await makePersistedRef(in: controller, itemID: id2), times: 1, lastAt: 400, in: store)
+        try await use(try await makePersistedRef(in: controller, itemID: id1), times: 1, lastAt: 400, in: store)
+
+        let recent = try await store.recentlyUsed(limit: 20)
+
+        XCTAssertEqual(recent.map(\.itemID), [id1, id2, id3])
+        XCTAssertEqual(recent.map(\.lastUsedAt), [400, 400, 300].map { Date(timeIntervalSince1970: $0) })
+    }
+
+    func testRecentlyUsedLeavesOutMemoUses() async throws {
+        let (_, controller) = try makeStore()
+        let store = LocalUsageStore(controller: controller)
+        try await use(try await makePersistedRef(in: controller, facet: .memo), times: 1, lastAt: 500, in: store)
+        let clip = try await makePersistedRef(in: controller)
+        try await use(clip, times: 1, lastAt: 300, in: store)
+
+        let recent = try await store.recentlyUsed(limit: 20)
+
+        XCTAssertEqual(recent.map(\.itemID), [clip.itemID])
+        XCTAssertEqual(recent.map(\.facet), [.history])
+    }
+
+    func testRecentlyUsedStopsAtTheLimitAndRejectsBadArguments() async throws {
+        let (_, controller) = try makeStore()
+        let store = LocalUsageStore(controller: controller)
+        let a = try await makePersistedRef(in: controller)
+        let b = try await makePersistedRef(in: controller)
+        let c = try await makePersistedRef(in: controller)
+        try await use(a, times: 1, lastAt: 300, in: store)
+        try await use(b, times: 1, lastAt: 500, in: store)
+        try await use(c, times: 1, lastAt: 400, in: store)
+
+        let two = try await store.recentlyUsed(limit: 2)
+        let none = try await store.recentlyUsed(limit: 0)
+        let most = try await store.recentlyUsed(limit: 1_000)
+
+        XCTAssertEqual(two.map(\.itemID), [b.itemID, c.itemID])
+        XCTAssertEqual(none, [])
+        XCTAssertEqual(most.map(\.itemID), [b.itemID, c.itemID, a.itemID])
+        for limit in [-1, 1_001] {
+            do {
+                _ = try await store.recentlyUsed(limit: limit)
+                XCTFail("Accepted limit \(limit)")
+            } catch {
+                XCTAssertEqual(error as? StoreError, .invalidTransaction)
+            }
+        }
+    }
+
     func testFrequentReadsTheSameAfterReopening() async throws {
         let directory = try makeStoreDirectory()
         addTeardownBlock { try FileManager.default.removeItem(at: directory) }

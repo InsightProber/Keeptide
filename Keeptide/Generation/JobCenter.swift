@@ -16,10 +16,15 @@ enum JobLane: Hashable, Sendable {
     case cloud
 }
 
-/// Jobs a person started go ahead of automatic ones waiting in the same lane, one running there gives way to them, and
-/// their work runs at a higher priority.
+/// How much a job matters to the person, which decides its turn in its lane: it goes ahead of jobs that matter less
+/// waiting there, and one that matters less running there gives way to it. Work for the card a result column shows, and
+/// what a person asked for, runs at a higher task priority than work made for copies.
 enum JobPriority: Int, Comparable, Sendable {
+    /// Made in the background for an item just copied.
     case automatic
+    /// Made in the background for the card a result column shows, while it shows.
+    case viewed
+    /// Asked for by a person.
     case user
 
     static func < (lhs: JobPriority, rhs: JobPriority) -> Bool { lhs.rawValue < rhs.rawValue }
@@ -67,11 +72,12 @@ final class JobCenter {
         queue.insert(job, at: queue.firstIndex { $0.priority < priority } ?? queue.endIndex)
         waiting[lane] = queue
         previous?.stop(.superseded)
-        // A job a person asked for doesn't wait for one running in the background: that one gives way, and whoever
-        // started it may ask for it again.
-        if priority == .user, running[lane, default: []].count >= (limits[lane] ?? 1),
-           let background = running[lane]?.last(where: { $0.priority == .automatic && $0 !== previous }) {
-            background.stop(.yielded)
+        // A job doesn't wait for one of a lower priority running in its lane: the lowest of those, the last started of
+        // them, gives way, and whoever started it may ask for it again.
+        if running[lane, default: []].count >= (limits[lane] ?? 1),
+           let lower = running[lane]?.reversed().filter({ $0.priority < priority && $0 !== previous })
+               .min(by: { $0.priority < $1.priority }) {
+            lower.stop(.yielded)
         }
         startWaitingJobs(in: lane)
         return job

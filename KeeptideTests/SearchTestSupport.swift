@@ -73,9 +73,10 @@ struct SearchHarness {
     let consumer: HistoryConsumer
     let service: SearchService
 
-    static func make(in test: XCTestCase, directory: URL? = nil, cleanUp: Bool = true) throws -> SearchHarness {
+    static func make(in test: XCTestCase, directory: URL? = nil, cleanUp: Bool = true,
+                     textLinksSince: Date = .distantPast) throws -> SearchHarness {
         let directory = directory ?? SearchTestSupport.directory()
-        let controller = try PersistenceController(directory: directory)
+        let controller = try PersistenceController(directory: directory, textLinksSince: textLinksSince)
         let index = try SQLiteSearchIndex(directory: directory.appendingPathComponent("Search", isDirectory: true))
         let status = SearchIndexStatus()
         let consumer = HistoryConsumer(controller: controller, index: index, status: status, debounce: .milliseconds(20))
@@ -151,5 +152,19 @@ struct SearchHarness {
             }
             try await commit(mutations)
         }
+    }
+}
+
+/// A store's frequent clips and none used last, so that a test sees the frequent wing apart from the clips used last:
+/// the recent clips go by their copies alone.
+struct FrequentUsesOnly: QuickAccessUsage {
+    let store: LocalUsageStore
+
+    func frequent(minimumCount: Int64, since: Date, limit: Int) async throws -> [UsageSummary] {
+        try await store.frequent(minimumCount: minimumCount, since: since, limit: limit)
+    }
+
+    func recentlyUsed(limit: Int) async throws -> [UsageSummary] {
+        []
     }
 }

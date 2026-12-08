@@ -7,20 +7,54 @@ final class RecentSummaryTests: XCTestCase {
         let title: String
         let sourceApp: String
         let kind: ContentKind
+        /// The representations of a capture of text alone, by item; nil for the kind's usual capture.
+        var texts: [[(String, Data)]]? = nil
+        /// The stored bytes are changed after the capture is kept, so that they no longer match its manifest.
+        var damaged = false
     }
+
+    private static func utf8(_ text: String) -> Data { Data(text.utf8) }
 
     private let fixtures = [
         Fixture(title: "Synthetic text", sourceApp: "test.text", kind: .text),
         Fixture(title: "Synthetic link", sourceApp: "test.link", kind: .url),
         Fixture(title: "Synthetic image", sourceApp: "test.image", kind: .image),
         Fixture(title: "Synthetic file", sourceApp: "test.file", kind: .file),
+        // Text that is one web address, white space around it aside, is a link, in whichever text type it comes.
+        Fixture(title: "Synthetic written link", sourceApp: "test.written", kind: .url,
+                texts: [[("public.utf8-plain-text", utf8("  https://example.com/written\n"))]]),
+        Fixture(title: "Synthetic wide link", sourceApp: "test.wide", kind: .url,
+                texts: [[("public.utf16-plain-text", Data("https://example.com/wide".utf16.flatMap {
+                    [UInt8($0 & 0xFF), UInt8($0 >> 8)]
+                }))]]),
+        Fixture(title: "Synthetic rich link", sourceApp: "test.rich", kind: .url,
+                texts: [[("public.html", utf8("<a href=\"https://example.com/rich\">Rich</a>")),
+                         ("public.utf8-plain-text", utf8("https://example.com/rich"))]]),
+        // Anything more, or less, is text.
+        Fixture(title: "Synthetic sentence", sourceApp: "test.sentence", kind: .text,
+                texts: [[("public.utf8-plain-text", utf8("See https://example.com/written for the details"))]]),
+        Fixture(title: "Synthetic two lines", sourceApp: "test.lines", kind: .text,
+                texts: [[("public.utf8-plain-text", utf8("https://example.com/a\nhttps://example.com/b"))]]),
+        Fixture(title: "Synthetic other scheme", sourceApp: "test.scheme", kind: .text,
+                texts: [[("public.utf8-plain-text", utf8("ftp://example.com/file"))]]),
+        Fixture(title: "Synthetic hostless", sourceApp: "test.hostless", kind: .text,
+                texts: [[("public.utf8-plain-text", utf8("https:///path"))]]),
+        Fixture(title: "Synthetic two items", sourceApp: "test.items", kind: .text,
+                texts: [[("public.utf8-plain-text", utf8("https://example.com/one"))],
+                        [("public.utf8-plain-text", utf8("https://example.com/two"))]]),
+        Fixture(title: "Synthetic long", sourceApp: "test.long", kind: .text,
+                texts: [[("public.utf8-plain-text",
+                          utf8("https://example.com/" + String(repeating: "a", count: ContentKind.longestWebLink)))]]),
+        // A link whose stored bytes are no longer those its manifest describes is read by neither as a link.
+        Fixture(title: "Synthetic damaged link", sourceApp: "test.damaged", kind: .text,
+                texts: [[("public.utf8-plain-text", utf8("https://example.com/damaged"))]], damaged: true),
     ]
 
     func testRecentSummariesCarryKindAndSourceApp() async throws {
         let harness = try SearchHarness.make(in: self)
         try await insertFixtures(into: harness.controller)
 
-        let summaries = try await ContentRepository(controller: harness.controller).recent(limit: 10)
+        let summaries = try await ContentRepository(controller: harness.controller).recent(limit: 20)
 
         assertFixtures(summaries)
     }
@@ -31,7 +65,7 @@ final class RecentSummaryTests: XCTestCase {
         try await harness.close()
 
         let reopened = try PersistenceController(directory: harness.directory)
-        let summaries = try await ContentRepository(controller: reopened).recent(limit: 10)
+        let summaries = try await ContentRepository(controller: reopened).recent(limit: 20)
         try await reopened.close()
 
         assertFixtures(summaries)
@@ -45,7 +79,7 @@ final class RecentSummaryTests: XCTestCase {
         var last: SearchPage?
         for try await page in harness.service.search(SearchRequest(query: "", generation: 1)) { last = page }
         let indexed = Dictionary(uniqueKeysWithValues: try XCTUnwrap(last).results.map { ($0.ref.itemID, $0.kind) })
-        let summaries = try await ContentRepository(controller: harness.controller).recent(limit: 10)
+        let summaries = try await ContentRepository(controller: harness.controller).recent(limit: 20)
 
         XCTAssertEqual(summaries.count, fixtures.count)
         for summary in summaries {
@@ -137,6 +171,55 @@ final class RecentSummaryTests: XCTestCase {
         XCTAssertEqual(activity.map(\.item.itemID), [lowerID.id, higherID.id])
     }
 
+    func testATextLinkCopiedBeforeTheLibraryBeganToCountThemStaysText() async throws {
+        // The library began to count text links between these two copies.
+        let harness = try SearchHarness.make(in: self, textLinksSince: Date(timeIntervalSince1970: 2_000.5))
+        var items: [ItemValue] = []
+        for (offset, title) in ["Synthetic older link", "Synthetic newer link"].enumerated() {
+            let capture = try ContentStoreFixtures.capture([[("public.utf8-plain-text",
+                                                              Data("https://example.com/\(offset)".utf8))]])
+            let item = ItemValue(sourceApp: "test.link", title: title, captureID: capture.id, historyEligible: true,
+                                 lastCopiedAt: Date(timeIntervalSince1970: 2_000 + Double(offset)), copyCount: 1)
+            try await ContentStoreFixtures.insert(item, capture, into: harness.controller)
+            items.append(item)
+        }
+        let repository = ContentRepository(controller: harness.controller)
+        func kinds() async throws -> (recent: [String: ContentKind], asked: [ContentKind], indexed: [ContentKind?]) {
+            try await harness.consumer.synchronize()
+            let recent = try await repository.recent(limit: 10)
+            let asked = try await repository.summaries(for: recent.map(\.itemID))
+            var last: SearchPage?
+            for try await page in harness.service.search(SearchRequest(query: "", generation: 1)) { last = page }
+            let indexed = Dictionary(uniqueKeysWithValues: try XCTUnwrap(last).results.map { ($0.ref.itemID, $0.kind) })
+            return (Dictionary(uniqueKeysWithValues: recent.map { ($0.title, $0.kind) }), asked.map(\.kind),
+                    recent.map { indexed[$0.itemID] })
+        }
+
+        var read = try await kinds()
+        XCTAssertEqual(read.recent, ["Synthetic older link": .text, "Synthetic newer link": .url])
+        XCTAssertEqual(read.asked, [.url, .text])
+        XCTAssertEqual(read.indexed, [.url, .text])
+
+        // Pasting the old address can promote it into Quick Access without turning it into a link.
+        let oldSummary = try await repository.summaries(for: [items[0].id])
+        let ref = try XCTUnwrap(oldSummary.first?.history)
+        let usage = LocalUsageStore(controller: harness.controller)
+        let usedAt = Date(timeIntervalSince1970: 3_000)
+        try await usage.record(UseReceipt(ref: ref, occurredAt: usedAt, outcome: .success), now: usedAt)
+        let promoted = try await repository.recentActivity(limit: 1)
+        XCTAssertEqual(promoted.first?.item.itemID, items[0].id)
+        XCTAssertEqual(promoted.first?.item.kind, .text)
+
+        // Copied again after the start, the older one counts as well, in the store and in the index.
+        var older = items[0]
+        older.lastCopiedAt = Date(timeIntervalSince1970: 2_002)
+        try await harness.update(.item(older.id), to: .item(older))
+        read = try await kinds()
+        XCTAssertEqual(read.recent, ["Synthetic older link": .url, "Synthetic newer link": .url])
+        XCTAssertEqual(read.asked, [.url, .url])
+        XCTAssertEqual(read.indexed, [.url, .url])
+    }
+
     func testSummariesForItemIDsFollowTheAskedOrderAndLeaveOutWhatCannotShow() async throws {
         let harness = try SearchHarness.make(in: self)
         // A comes before C when the store is read in the order written, by recency or by id, so only the asked order
@@ -188,7 +271,7 @@ final class RecentSummaryTests: XCTestCase {
     func testSummariesForItemIDsReadTheSameAfterReopen() async throws {
         let harness = try SearchHarness.make(in: self)
         try await insertFixtures(into: harness.controller)
-        let recent = try await ContentRepository(controller: harness.controller).recent(limit: 10)
+        let recent = try await ContentRepository(controller: harness.controller).recent(limit: 20)
         try await harness.close()
 
         let reopened = try PersistenceController(directory: harness.directory)
@@ -214,22 +297,38 @@ final class RecentSummaryTests: XCTestCase {
     }
 
     private func insertFixtures(into controller: PersistenceController) async throws {
-        let link = Data("https://example.com/synthetic".utf8)
         for (offset, fixture) in fixtures.enumerated() {
-            let capture = switch fixture.kind {
-            case .text: try ContentStoreFixtures.capture([[("public.utf8-plain-text", Data("Synthetic text body".utf8))]])
-            case .url: try ContentStoreFixtures.capture([[("public.url", link), ("public.utf8-plain-text", link)]])
-            case .image: try ContentStoreFixtures.capture([[("public.png", Data([0x89, 0x50, 0x4E, 0x47]))]])
-            case .file, .other: try ContentStoreFixtures.localReferenceCapture()
-            }
+            let capture = try capture(for: fixture)
             let item = ItemValue(sourceApp: fixture.sourceApp, title: fixture.title, captureID: capture.id,
                                  historyEligible: true, lastCopiedAt: Date(timeIntervalSince1970: 2_000 + Double(offset)),
                                  copyCount: 1)
-            if fixture.kind == .file {
+            if fixture.kind == .file && fixture.texts == nil {
                 try await ContentStoreFixtures.insertLocalReference(item, capture, into: controller)
             } else {
                 try await ContentStoreFixtures.insert(item, capture, into: controller)
             }
+            if fixture.damaged {
+                let captureID = capture.id
+                try await controller.perform { context in
+                    let request = NSFetchRequest<NSManagedObject>(entityName: "CaptureRepresentation")
+                    request.predicate = NSPredicate(format: "snapshotID == %@", captureID as NSUUID)
+                    for representation in try context.fetch(request) {
+                        representation.setValue(Data("https://example.com/changed".utf8), forKey: "bytes")
+                    }
+                    try context.save()
+                }
+            }
+        }
+    }
+
+    private func capture(for fixture: Fixture) throws -> CaptureValue {
+        if let texts = fixture.texts { return try ContentStoreFixtures.capture(texts) }
+        let link = Data("https://example.com/synthetic".utf8)
+        return switch fixture.kind {
+        case .text: try ContentStoreFixtures.capture([[("public.utf8-plain-text", Data("Synthetic text body".utf8))]])
+        case .url: try ContentStoreFixtures.capture([[("public.url", link), ("public.utf8-plain-text", link)]])
+        case .image: try ContentStoreFixtures.capture([[("public.png", Data([0x89, 0x50, 0x4E, 0x47]))]])
+        case .file, .other: try ContentStoreFixtures.localReferenceCapture()
         }
     }
 

@@ -38,9 +38,10 @@ struct ContentRepository: Sendable {
 
     func recent(limit: Int) async throws -> [ItemSummary] {
         guard (0...1000).contains(limit) else { throw StoreError.invalidTransaction }
+        let textLinksSince = controller.textLinksSince
         return try await controller.perform { context in
             context.reset()
-            return try StoredRecords.summaries(limit: limit, in: context)
+            return try StoredRecords.summaries(limit: limit, textLinksSince: textLinksSince, in: context)
         }
     }
 
@@ -49,9 +50,10 @@ struct ContentRepository: Sendable {
     func recentActivity(limit: Int) async throws -> [RecentActivitySummary] {
         guard (0...1000).contains(limit) else { throw StoreError.invalidTransaction }
         guard limit > 0 else { return [] }
+        let textLinksSince = controller.textLinksSince
         return try await controller.perform { context in
             context.reset()
-            let copied = try StoredRecords.historySummaries(limit: limit, in: context)
+            let copied = try StoredRecords.historySummaries(limit: limit, textLinksSince: textLinksSince, in: context)
             let copiedCutoff = copied.count == limit ? copied.last?.lastCopiedAt : nil
             var validItemsByID = Dictionary(uniqueKeysWithValues: copied.map { ($0.itemID, $0) })
             let request = NSFetchRequest<NSDictionary>(entityName: "UsageSummary")
@@ -77,7 +79,7 @@ struct ContentRepository: Sendable {
                     pageUses.append((ItemID(rawValue: rawID), usedAt))
                 }
                 let unknownIDs = pageUses.map(\.itemID).filter { validItemsByID[$0] == nil }
-                for item in try StoredRecords.summaries(itemIDs: unknownIDs, in: context) where item.history != nil {
+                for item in try StoredRecords.summaries(itemIDs: unknownIDs, textLinksSince: textLinksSince, in: context) where item.history != nil {
                     validItemsByID[item.itemID] = item
                 }
                 for (itemID, usedAt) in pageUses {
@@ -102,9 +104,10 @@ struct ContentRepository: Sendable {
     /// The items asked for, in the order asked and each once. Unknown and deleted items, and items with neither a
     /// history nor a memo facet to show, are left out.
     func summaries(for itemIDs: [ItemID]) async throws -> [ItemSummary] {
-        try await controller.perform { context in
+        let textLinksSince = controller.textLinksSince
+        return try await controller.perform { context in
             context.reset()
-            return try StoredRecords.summaries(itemIDs: itemIDs, in: context)
+            return try StoredRecords.summaries(itemIDs: itemIDs, textLinksSince: textLinksSince, in: context)
         }
     }
 

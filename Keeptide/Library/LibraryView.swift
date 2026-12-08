@@ -86,22 +86,7 @@ struct LibraryView: View {
         _commands = Bindable(wrappedValue: commands)
         _resultMarks = State(initialValue: LibraryResultMarks(derivedText: { [weak session] in session?.derivedText }))
         _resultColumn = State(initialValue: LibraryResultColumn(services: { [weak session, weak commands] in
-            guard let session, let derivedText = session.derivedText, let paste = session.pasteService,
-                  let library = session.libraryService else { return nil }
-            return LibraryResultColumn.Services(
-                derivedText: derivedText,
-                copyText: { paste.copyText($0) },
-                saveSnippet: { [weak session] text in
-                    let identity = try await library.controller.identity()
-                    _ = try await library.create(MemoDraft(body: text), expecting: identity)
-                    // The lists and their counts show the new snippet.
-                    await session?.libraryWorkspace?.reload()
-                },
-                keepsLineBreaks: { preferences?.keepsLineBreaks ?? true },
-                announce: { commands?.announce($0) },
-                translationTargets: { (preferences?.fixedTranslationTarget, preferences?.translationTarget) },
-                keepLastUsed: { preferences?.translationTarget = $0 }
-            )
+            session?.libraryResultColumnServices(preferences: preferences, announce: { commands?.announce($0) })
         }))
     }
 
@@ -343,6 +328,14 @@ struct LibraryView: View {
         .onChange(of: commands.translationRequest) { _, request in
             if let request { translateSelection(into: request.code) }
         }
+        .onChange(of: commands.engineRequest) { _, request in
+            // For the item the menu listed the engines for: one selected since doesn't get it.
+            guard let request, request.isFor(selectionState) else { return }
+            switch request.operation {
+            case .extractText: extractTextFromSelection(with: request.choice)
+            case .translate: translateSelection(into: nil, with: request.choice)
+            }
+        }
         .onChange(of: commands.closeResultColumnRequest) { _, _ in resultColumn.close() }
         .onChange(of: commands.stopResultColumnRequest) { _, _ in resultColumn.stop() }
         .onChange(of: commands.copyResultTextRequest) { _, _ in resultColumn.copy() }
@@ -366,14 +359,28 @@ struct LibraryView: View {
             resultColumn.languages.showAgain(in: session.derivedText)
             readResultMarksAgain()
         }
+        // Settings cleared every saved result: the rows' marks, the column, and the languages told from an image's
+        // text read again.
+        .onChange(of: session.derivedText?.clearedResults) { _, _ in
+            resultColumn.languages.showAgain(in: session.derivedText)
+            readResultMarksAgain()
+            resultColumn.savedResultsCleared()
+        }
         .onAppear {
             let column = resultColumn
             commands.resultColumnHasText = { [weak column] in column?.text != nil }
             commands.resultColumnName = { [weak column] in column?.resultName ?? "Text" }
+            commands.resultColumnQuestion = { [weak column] in column?.menuQuestion }
+            commands.answerResultQuestion = { [weak column] in column?.answerQuestion(send: $0) }
+            commands.keepResultAnswer = { [weak column] in column?.setKeepsAnswer($0) }
             commands.languageMenuForSelection = { languageMenuForSelection() }
+            commands.engineMenuForSelection = { engineMenuForSelection($0) }
         }
-        // That closure holds the view, which holds the commands: let go of it with the view.
-        .onDisappear { commands.languageMenuForSelection = { nil } }
+        // Those closures hold the view, which holds the commands: let go of them with the view.
+        .onDisappear {
+            commands.languageMenuForSelection = { nil }
+            commands.engineMenuForSelection = { _ in nil }
+        }
         .background { LibraryResultColumnAnnouncer(resultColumn: resultColumn) }
     }
 
@@ -700,6 +707,8 @@ struct LibraryView: View {
                 resultColumn: resultColumn,
                 returnFocusToList: { listHasFocus = true },
                 openLanguageMenu: { openLanguageMenu(in: $0, at: $1) },
+                openEngineMenu: { openEngineMenu(in: $0, at: $1) },
+                copyLiveText: { copyLiveText($0) },
                 contentKind: editorContentKind(editor, in: workspace),
                 previewService: session.previewService,
                 linkPreviews: session.linkPreviews,
@@ -972,13 +981,6 @@ struct LibraryView: View {
         return kind == .url || kind == .file ? "Links and files can't be translated." : "This item can't be translated."
     }
 
-    /// A language in a row's Translate To, checked where it is the one chosen, said with what translating into it
-    /// needs.
-    private func languageToggle(_ language: TranslationLanguageMenu.Item, choose: @escaping () -> Void) -> some View {
-        Toggle(language.menuTitle, isOn: Binding(get: { language.isChosen }, set: { _ in choose() }))
-            .accessibilityLabel(language.spokenName)
-    }
-
     /// The collections and New Collection…, each collection checked when all of the selection is in it. Choosing
     /// one adds the selection to it, saving a clip not yet saved, or takes it out when all of it is in it already.
     @ViewBuilder
@@ -1210,20 +1212,23 @@ struct LibraryView: View {
         return true
     }
 
-    /// Item › Translate and Translate To: the selected item's translation beside it once it is open, into the
-    /// language with `code` where one is chosen.
-    private func translateSelection(into code: String?) {
+    /// Item › Translate, Translate To and Translate With: the selected item's translation beside it once it is open, into
+    /// the language with `code` where one is chosen, made with the engine `choice` where one is.
+    private func translateSelection(into code: String?, with choice: EngineChoice? = nil) {
         let state = selectionState
         guard canTranslate(state), let workspace = session.libraryWorkspace, let selected = state.refs.first,
               let entry = workspace.entries.first(where: { $0.id == selected.itemID }) else { return }
-        translate(entry, into: code, workspace: workspace)
+        translate(entry, into: code, workspace: workspace, with: choice)
     }
 
     /// Translate for a row: it opens in the detail unless it is open, and its translation shows beside it once the
-    /// detail shows it, into the language with `code` where one is chosen.
-    private func translate(_ entry: LibraryEntry, into code: String?, workspace: LibraryWorkspace) {
+    /// detail shows it, into the language with `code` where one is chosen, made with the engine `choice` where one is.
+    private func translate(_ entry: LibraryEntry, into code: String?, workspace: LibraryWorkspace,
+                           with choice: EngineChoice? = nil) {
         func open(_ ref: ContentRef, isImage: Bool, text: String?) {
-            if let code {
+            if let choice {
+                resultColumn.translate(with: choice, for: ref, isImage: isImage, itemText: text)
+            } else if let code {
                 resultColumn.chooseLanguage(code, for: ref, isImage: isImage, itemText: text)
             } else {
                 resultColumn.showTranslation(ref, isImage: isImage, itemText: text)
@@ -1276,6 +1281,12 @@ struct LibraryView: View {
         }
     }
 
+    /// The column's subtitle: the engines to make what it shows with, below the subtitle.
+    private func openEngineMenu(in view: NSView, at point: NSPoint) {
+        guard let chooser = resultColumn.engineChooser() else { return }
+        commands.showEngineMenu(chooser.engines, chooser.title, view, point, chooser.choose)
+    }
+
     /// The item the detail shows, while it shows one: not several, none, one that couldn't be read, or a deleted one.
     private var detailRef: ContentRef? {
         guard selectedScope != .recentlyDeleted, selectedEntryIDs.count <= 1, let workspace = session.libraryWorkspace,
@@ -1304,27 +1315,39 @@ struct LibraryView: View {
         return true
     }
 
-    /// Item › Extract Text: the text in the selected image, beside it once it is open.
-    private func extractTextFromSelection() {
+    /// Item › Extract Text and Extract Text With: the text in the selected image, beside it once it is open, made with
+    /// the engine `choice` where one is.
+    private func extractTextFromSelection(with choice: EngineChoice? = nil) {
         let state = selectionState
         guard canExtractText(state), let workspace = session.libraryWorkspace, let selected = state.refs.first,
               let entry = workspace.entries.first(where: { $0.id == selected.itemID }) else { return }
-        extractText(from: entry, workspace: workspace)
+        extractText(from: entry, workspace: workspace, with: choice)
     }
 
     /// Extract Text for a row: its image opens in the detail unless it is open, and its text shows beside it once the
-    /// detail shows the image.
-    private func extractText(from entry: LibraryEntry, workspace: LibraryWorkspace) {
+    /// detail shows the image, made with the engine `choice` where one is.
+    private func extractText(from entry: LibraryEntry, workspace: LibraryWorkspace, with choice: EngineChoice? = nil) {
+        func show(_ ref: ContentRef) {
+            if let choice { resultColumn.extractText(with: choice, for: ref) } else { resultColumn.showText(ref) }
+        }
         if let open = detailRef, open.itemID == entry.id {
-            if let ref = detailImageRef { resultColumn.showText(ref) }
+            if let ref = detailImageRef { show(ref) }
             return
         }
         selectedEntryIDs = [entry.id]
         Task {
             await workspace.select(entry.id)
             guard selectedEntryIDs == [entry.id], let ref = detailImageRef, ref.itemID == entry.id else { return }
-            resultColumn.showText(ref)
+            show(ref)
         }
+    }
+
+    /// What Item › Extract Text With and Translate With offer for the selected item, and where Extract Text and
+    /// Translate send it.
+    private func engineMenuForSelection(_ operation: DerivedTextOperation) -> ActionMenu.Engines? {
+        let selected = selectionState.refs.first
+        let entry = selected.flatMap { ref in session.libraryWorkspace?.entries.first { $0.id == ref.itemID } }
+        return resultColumn.engines(for: operation, of: entry, marks: resultMarks)
     }
 
     private func copySelection() {
@@ -1616,6 +1639,13 @@ struct LibraryView: View {
         }
     }
 
+    /// Copies text selected in an image's Live Text through Keeptide, as the result column's Copy does, so that it
+    /// doesn't come back as a clip. A failure beeps.
+    private func copyLiveText(_ text: String) {
+        guard session.pasteService?.copyText(text) == true else { return NSSound.beep() }
+        commands.announce("Copied")
+    }
+
     /// What the store kept of the items listed is read again, as the library changed.
     private func readResultMarksAgain() {
         resultMarks.forget()
@@ -1761,27 +1791,17 @@ struct LibraryView: View {
             Task { await workspace.setFavorite(of: refs, to: !state.isFavorite) }
         }
         .disabled(!state.canFavorite)
-        if session.derivedText != nil, let entry = entries.first, state.canExtractText || state.canTranslate {
+        let extracts = canExtractText(state), translates = canTranslate(state)
+        if let entry = entries.first, extracts || translates {
             Divider()
-            if state.canExtractText {
-                Button("Extract Text") { extractText(from: entry, workspace: workspace) }
-            }
-            if state.canTranslate {
-                Button("Translate") { translate(entry, into: nil, workspace: workspace) }
-                Menu("Translate To") {
-                    // The row's column, while it shows a translation, chooses its own language.
-                    let languages = entry.ref == resultColumn.ref && resultColumn.showing == .translation
-                        ? resultColumn.languageMenu
-                        : resultColumn.languages.menu(for: entry.ref, chosen: resultColumn.translationTarget)
-                    ForEach(languages.preferred, id: \.code) { language in
-                        languageToggle(language) { translate(entry, into: language.code, workspace: workspace) }
-                    }
-                    if !languages.preferred.isEmpty, !languages.others.isEmpty { Divider() }
-                    ForEach(languages.others, id: \.code) { language in
-                        languageToggle(language) { translate(entry, into: language.code, workspace: workspace) }
-                    }
-                }
-            }
+            // A view of its own: what it asks of the engines and languages is worked out as the menu opens, not each
+            // time the row is drawn.
+            LibraryRowResultItems(
+                entry: entry, canExtractText: extracts, canTranslate: translates, resultColumn: resultColumn,
+                resultMarks: resultMarks,
+                extractText: { extractText(from: entry, workspace: workspace, with: $0) },
+                translate: { translate(entry, into: $0, workspace: workspace, with: $1) }
+            )
         }
         if let linked = state.linked {
             Divider()
@@ -2050,6 +2070,29 @@ enum LibraryRowText {
     }
 }
 
+/// The open item's preview, with the line pointed at in the Extract Text column marked on its image. It reads the
+/// line itself, so that only the preview, not the whole editor, follows the pointer.
+private struct LibraryItemPreview: View {
+    let resultColumn: LibraryResultColumn
+    let ref: ContentRef
+    let kind: ContentKind
+    let service: PreviewService?
+    let fileAccessStore: FileAccessStore?
+    let fileAccessIdentity: StoreIdentity?
+    let applicationName: String?
+    let copyLiveText: @MainActor (String) -> Void
+    /// Shows a link's picture and title.
+    let linkPreviews: LinkPreviewCenter?
+
+    var body: some View {
+        let marksLine = resultColumn.ref == ref && resultColumn.showing == .text
+        LibraryContentPreview(ref: ref, kind: kind, service: service, fileAccessStore: fileAccessStore,
+                              fileAccessIdentity: fileAccessIdentity, applicationName: applicationName,
+                              copyLiveText: copyLiveText, liveTextLine: marksLine ? resultColumn.hoveredLine : nil,
+                              linkPreviews: linkPreviews)
+    }
+}
+
 private struct MemoEditorView: View {
     @Bindable var editor: MemoEditorSession
     @Bindable var workspace: LibraryWorkspace
@@ -2059,6 +2102,10 @@ private struct MemoEditorView: View {
     let returnFocusToList: () -> Void
     /// Opens the menu of languages to translate into at a point in a view.
     let openLanguageMenu: (NSView, NSPoint) -> Void
+    /// Opens the menu of engines to make the result column's text with at a point in a view.
+    let openEngineMenu: (NSView, NSPoint) -> Void
+    /// Copies text selected in an image's Live Text.
+    let copyLiveText: @MainActor (String) -> Void
     let contentKind: ContentKind
     let previewService: PreviewService?
     /// Shows a link's picture and title.
@@ -2105,18 +2152,20 @@ private struct MemoEditorView: View {
                 // The preview keeps its place as the column opens beside it, so it isn't read again.
                 // Whether a column shows, not what it shows: the preview isn't laid out again as the column changes.
                 LibraryResultSplit(showsColumn: resultColumn.ref == ref && resultColumn.showing != nil) {
-                    LibraryContentPreview(
+                    LibraryItemPreview(
+                        resultColumn: resultColumn,
                         ref: ref,
                         kind: contentKind,
                         service: previewService,
                         fileAccessStore: fileAccessStore,
                         fileAccessIdentity: fileAccessIdentity,
                         applicationName: editor.details?.sourceApp.flatMap { applicationNames.name(for: $0) },
+                        copyLiveText: copyLiveText,
                         linkPreviews: linkPreviews
                     )
                 } column: {
                     LibraryResultColumnView(resultColumn: resultColumn, returnFocusToList: returnFocusToList,
-                                            openLanguageMenu: openLanguageMenu)
+                                            openLanguageMenu: openLanguageMenu, openEngineMenu: openEngineMenu)
                 }
             } else if let body = editor.body {
                 if editor.kind == .markdown {
@@ -2158,7 +2207,7 @@ private struct MemoEditorView: View {
                     }
                 } column: {
                     LibraryResultColumnView(resultColumn: resultColumn, returnFocusToList: returnFocusToList,
-                                            openLanguageMenu: openLanguageMenu)
+                                            openLanguageMenu: openLanguageMenu, openEngineMenu: openEngineMenu)
                 }
             } else {
                 ContentUnavailableView(
@@ -3040,6 +3089,78 @@ private struct LibraryEmptyList {
         case .allSnippets, .recentlyDeleted:
             LibraryEmptyList(title: "No Snippets", message: "Save a clip with ⌘S, or write a new one.",
                              symbol: "bookmark", identifier: "SnippetsEmptyState", offersNewSnippet: true)
+        }
+    }
+}
+
+/// A row's Extract Text, Extract Text With, Translate, Translate With and Translate To: named for the cloud models a
+/// request would send the row's item to, and offering the engines and languages for it, as the Item menu does. A view of
+/// its own, so that SwiftUI works these out as the menu opens rather than each time the row is drawn.
+private struct LibraryRowResultItems: View {
+    let entry: LibraryEntry
+    let canExtractText: Bool
+    let canTranslate: Bool
+    let resultColumn: LibraryResultColumn
+    let resultMarks: LibraryResultMarks
+    /// Makes the item's text, with the engine given where one is chosen.
+    let extractText: (EngineChoice?) -> Void
+    /// Translates the item, into the language with the code given and with the engine given, where they are chosen.
+    let translate: (String?, EngineChoice?) -> Void
+
+    var body: some View {
+        if canExtractText {
+            let engines = resultColumn.engines(for: .extractText, of: entry, marks: resultMarks)
+            Button(ActionMenu.title("Extract Text", sendingTo: engines?.destination ?? RequestDestination())) {
+                extractText(nil)
+            }
+            .help(engines?.destination.unavailable ?? "")
+            engineMenu("Extract Text With", engines) { extractText($0) }
+        }
+        if canTranslate {
+            let engines = resultColumn.engines(for: .translate, of: entry, marks: resultMarks)
+            Button(ActionMenu.title("Translate", sendingTo: engines?.destination ?? RequestDestination())) {
+                translate(nil, nil)
+            }
+            .help(engines?.destination.unavailable ?? "")
+            engineMenu("Translate With", engines) { translate(nil, $0) }
+            Menu("Translate To") {
+                // The row's column, while it shows a translation, chooses its own language.
+                let languages = entry.ref == resultColumn.ref && resultColumn.showing == .translation
+                    ? resultColumn.languageMenu
+                    : resultColumn.languages.menu(for: entry.ref, chosen: resultColumn.translationTarget)
+                ForEach(languages.preferred, id: \.code) { language in
+                    languageToggle(language) { translate(language.code, nil) }
+                }
+                if !languages.preferred.isEmpty, !languages.others.isEmpty { Divider() }
+                ForEach(languages.others, id: \.code) { language in
+                    languageToggle(language) { translate(language.code, nil) }
+                }
+            }
+        }
+    }
+
+    /// A language in the row's Translate To, checked where it is the one chosen, said with what translating into it
+    /// needs.
+    private func languageToggle(_ language: TranslationLanguageMenu.Item, choose: @escaping () -> Void) -> some View {
+        Toggle(language.menuTitle, isOn: Binding(get: { language.isChosen }, set: { _ in choose() }))
+            .accessibilityLabel(language.spokenName)
+    }
+
+    /// Extract Text With or Translate With: the engines a person may choose for the row's item, the one its requests go
+    /// to checked and one a request can't reach off, saying why, as the Item menu lists them. Only where there is more
+    /// than this Mac's to choose.
+    @ViewBuilder
+    private func engineMenu(_ title: String, _ engines: ActionMenu.Engines?,
+                            choose: @escaping (EngineChoice) -> Void) -> some View {
+        if let engines, engines.offersChoice {
+            Menu(title) {
+                ForEach(engines.options, id: \.choice) { option in
+                    Toggle(option.title, isOn: Binding(get: { option.choice == engines.current },
+                                                       set: { _ in choose(option.choice) }))
+                        .disabled(option.help != nil)
+                        .help(option.help ?? "")
+                }
+            }
         }
     }
 }

@@ -119,8 +119,11 @@ been uploaded. Recovered references may require the user to locate a file again.
 Keeptide saves new copies whenever it is open, with no pause switch; ignored
 applications and privacy filters decide what is skipped. While new copies cannot
 be saved, quick access, the menu bar and the library say why. Direct paste uses
-the system's Accessibility (send keys) permission, which the user grants in
-System Settings. Without it, quick access copies. Quick access notes the app
+the system's permission to send keystrokes, which the user grants in System
+Settings (Accessibility up to macOS 26, then Device Control and Data Access,
+and System & App Protection Override from 27.3). Without it, quick access
+copies. Opening the setup guide or returning from System Settings triggers
+a fresh permission check. Quick access notes the app
 window it was opened from. It checks the front app and window before it sends a
 paste and again after the panel hides. If they changed, or anything is
 uncertain, it copies the clip instead and says so. Keeptide sends the paste and
@@ -137,12 +140,16 @@ commands: the paste is the only keystroke it sends.
 
 Text in an image is recognized on this Mac with Apple's Vision framework, from
 the image's full-size original rather than a card's thumbnail, and off the main
-thread. Engines are grouped in three tiers: Apple's frameworks on this Mac, and,
-planned, Apple Intelligence on Macs that have it and cloud models a person
-chooses. A tall image is read in strips, because Vision only finds text that is
-large enough against the region it reads; each paragraph comes whole from one
-strip. A shared streaming module runs each request as one job per item and
-action, which a newer request replaces, and saves its result once. Recognized
+thread. Engines are grouped in three tiers: Apple's frameworks on this Mac;
+cloud models a person chooses, which quick access and the library send the
+person's requests to; and, planned, Apple Intelligence on Macs that have it. A
+tall image is read in strips, because Vision only finds text that is large
+enough against the region it reads; each paragraph comes whole from one strip. A
+shared streaming module runs each request as one job per item and action, which
+a newer request replaces, and saves its result once. Work on this Mac runs one
+job at a time, in order: what a person asks for, then what is made for the card
+a result column shows, then what is made for new copies; a running job that
+comes later in that order gives way, and is asked for again behind. Recognized
 text is derived data, kept beside its item in the local store: it follows the
 item into Recently Deleted and back, is removed with it, is bound to the item's
 exact content, and is never mirrored to iCloud or exported.
@@ -152,18 +159,21 @@ Language tells each paragraph's language first, after code, links and numbers,
 which it misreads, are set aside; paragraphs already in the target language stay
 as they are. Every language pair is checked before any text is translated, so a
 language to download is named at the start, and the paragraphs in one language
-are translated in one session, each sent as it is done. A translation is kept as
-recognized text is, one per item whatever its language. A whole result replaces
-the one before, even one with nothing in it; a job that fails, or whose result
-the store turns away, leaves the earlier one, and so does a stopped one when the
-earlier one is whole.
+are translated in one session, each sent as it is done. Download… hands the pair
+to a SwiftUI translation task in the window that asks, where macOS asks the
+person in its own sheet and downloads the languages itself; its answer doesn't
+say whether they were downloaded, so the pair is checked again after. A
+translation is kept as recognized text is, one per item whatever its language. A
+whole result replaces the one before, even one with nothing in it; a job that
+fails, or whose result the store turns away, leaves the earlier one, and so does
+a stopped one when the earlier one is whole.
 
 ## Extension boundary
 
 Stable content identities, versions, change consumption and a shared search
 interface allow future semantic retrieval to be added as a derived capability.
 On-device model inference uses only Apple's frameworks, for text recognition,
-language identification and translation today. The first release does not include embeddings or background input
+Live Text on the library's images, language identification and translation today. The first release does not include embeddings or background input
 monitoring. Future suggestions must preserve the same permission and
 content-validation boundaries.
 
@@ -176,9 +186,15 @@ cloud-model module connects only over HTTPS, on HTTPS's port, to the hosts it is
 given, Anthropic's and OpenAI's APIs by default. It follows no redirect, so that
 a request and the key in its headers go nowhere else, keeps no cache, cookies or
 credentials, and logs nothing it sends or receives. An answer's body streams in
-as each line ends, and stopping reading it cancels the request. Cloud models a
-person chooses with their own API key, which are planned, will reach providers
-only through it; no feature uses it yet. The link preview module loads the page
+as each line ends, and stopping reading it cancels the request. Settings › AI
+uses it to check an API key a person adds, by listing the provider's models,
+and to list them again when the person checks the key again or opens Settings ›
+AI with a list a day old; the key is kept in the keychain. A person's request
+in quick access or the library, to read an image's text or translate a clip,
+goes through it too, to the model Settings › AI chose for the task or the one
+the person chose for the clip, once the person agrees as Settings says; work
+Keeptide does on its own stays on this Mac.
+The link preview module loads the page
 of a web link a person copied, to show its title and picture, through the
 system's LinkPresentation, and shows the page itself in quick access's preview
 in a WebKit view that keeps no data: each has a store of its own, and nothing is

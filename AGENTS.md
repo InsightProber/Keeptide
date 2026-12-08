@@ -24,13 +24,15 @@ and it includes exact deduplication, recent clips, and original-format
 copy-back. A rebuildable local full-text index consumes
 persistent history, and the quick-access panel is a
 centered band of large clip cards (small, medium or large, with trackpad ticks
-and a minimal Settings window) that browses recent clips, searches all content,
-previews text and images, and copies the selected item. Clips copied or pasted
+and a minimal Settings window) that browses recent clips, the latest copied or
+used from Keeptide first, searches all content, previews text and images, and
+copies the selected item. Clips copied or pasted
 from Keeptide more than once, and used in the last 90 days, form a frequent
-wing to the left of the newest card, the most used beside it; Settings can turn
+wing to the left of the latest card, the most used beside it; Settings can turn
 it off. With the Accessibility (send keys) permission it can paste the selected
 clip directly into the app window it was opened from, and it copies instead,
-saying so, when that window changed or anything is uncertain. Text pasted into
+saying so, when that window changed or anything is uncertain. The welcome window and
+Settings show how to grant access on the current version of macOS. Text pasted into
 a terminal is plain text without its trailing newline, and a multi-line command,
 or one with control or invisible characters, is confirmed first. Keeptide never
 runs commands, and it does not confirm that the app received a paste. The snippet
@@ -41,26 +43,44 @@ file authorization is local and explicit. ⇧⌘T shows the text recognized on t
 in a copied image beside its preview, and keeps it locally beside the image, where
 search finds the image by it; Return, ⌘C and ⌘S then paste, copy or save that text
 instead of the image. In the library, Item › Extract Text and Translate show the
-same text and translations beside the open item.
+same text and translations beside the open item, and an image carries Live Text:
+copying from it goes through Keeptide, apart from the system's own panels, such
+as Translate.
 ⌘T shows a translation of a text clip, or of the text in an image, recognized
 first when needed, beside its preview, made on this Mac with Apple's Translation
 into the language fixed in Settings › AI, or else the one last chosen from the
 menu its title and ⌥⌘T open, which marks the languages not downloaded, and kept
-locally; Return, ⌘C and ⌘S then take it in the same way; translating or
-recognizing again that fails leaves the earlier result. Settings › AI sets the
+locally; Return, ⌘C and ⌘S then take it in the same way; Download…
+beside a translation that needs languages, and in Settings › AI, asks macOS
+to download them in its own sheet; translating or recognizing again that
+fails leaves the earlier result. Settings › AI sets the
 line breaks and the language to translate into, Last Used or a fixed one, can
-translate new text in other languages automatically in the background on this
-Mac, and the text card moved to while the translation column is open, lists what
+recognize the text in new images automatically in the background on this Mac, and
+in the image card moved to while the text column is open, reads the library's
+existing images when asked, with progress, pause and stop, can translate new text
+in other languages automatically in the background on this Mac, and the text card
+moved to while the translation column is open, lists what
 each preferred language needs to be translated into it, and says whether Apple
 Intelligence is available; nothing uses Apple Intelligence yet.
+Settings › AI's Clear Saved Results… removes the text read from images and the
+translations kept on this Mac, leaving clips and snippets as they are.
 Lifecycle maintenance includes configurable retention, Recently Deleted, durable
-cleanup and disk-pressure recovery; cloud integration remains planned.
+cleanup and disk-pressure recovery; iCloud integration remains planned.
 A network boundary is in place: only two modules may connect.
-`Keeptide/CloudModels/` connects over HTTPS to the model providers' API hosts,
-and nothing uses it yet. `Keeptide/LinkPreviews/` loads the pages of copied web
-links through LinkPresentation for the titles and pictures their cards and the
-library show, and shows a link's page in quick access's preview in a web view
-that keeps nothing, unless Settings › Privacy's Load link previews is off.
+`Keeptide/CloudModels/` connects over HTTPS to the model providers' API hosts.
+`Keeptide/LinkPreviews/` loads the pages of copied web links through
+LinkPresentation for the titles and pictures their cards and the library show,
+and shows a link's page in quick access's preview in a web view that keeps
+nothing, unless Settings › Privacy's Load link previews is off.
+Settings › AI adds an
+Anthropic or OpenAI API key, kept in the keychain and checked by listing the
+provider's models, and records each task's model, whether to use that
+provider by default, the prompts the models will be given, kept on this Mac,
+and when to ask before sending. Quick access and the library send a clip a
+person asks them to read or translate to the model Settings › AI chose for the
+task, or to the one, or this Mac, chosen for the clip with Extract Text With,
+Translate With or the result column's subtitle, after asking as Settings says;
+what Keeptide does on its own stays on this Mac.
 Planned capabilities must stay labelled until implemented and verified.
 
 ## Start here
@@ -127,11 +147,11 @@ Planned capabilities must stay labelled until implemented and verified.
   adding Xcode files. Check API availability on the minimum supported macOS.
 - Prefer a small, clear implementation over speculative abstractions.
 - On-device model inference uses only Apple's frameworks: Vision for text
-  recognition, Natural Language to tell languages apart, and Translation. Also
-  planned: Apple Intelligence on Macs that have it, and cloud models a person
-  chooses explicitly with their own API key, reached only through
-  `Keeptide/CloudModels/`. The first release does not include embeddings,
-  vector storage or input monitoring.
+  recognition, VisionKit for Live Text on the library's images, Natural Language
+  to tell languages apart, and Translation; Apple Intelligence on Macs that have
+  it is planned. Cloud models a person chooses explicitly, with their own API
+  key, are reached only through `Keeptide/CloudModels/`. The first release does
+  not include embeddings, vector storage or input monitoring.
 
 ## Storage and privacy invariants
 

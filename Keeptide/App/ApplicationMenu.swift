@@ -59,7 +59,9 @@ enum ApplicationMenuBuilder {
         editMenu.addItem(undoSave)
         editMenu.addItem(.separator())
         editMenu.addItem(item(title: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x"))
-        editMenu.addItem(item(title: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c"))
+        // Live Text brings Copy up to date, so that text selected in an image is copied through Keeptide.
+        editMenu.addItem(item(title: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c",
+                              identifier: LiveTextEditMenu.copyIdentifier.rawValue))
         editMenu.addItem(item(title: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v"))
         editMenu.addItem(item(title: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a"))
         editMenu.addItem(.separator())
@@ -68,6 +70,8 @@ enum ApplicationMenuBuilder {
         editMenu.addItem(find)
         editMenu.addItem(item(title: "Search Library…", action: #selector(LibraryWindowController.searchLibrary(_:)), keyEquivalent: "f", modifierMask: [.command, .shift]))
         editMenu.addItem(item(title: "Copy Entire Item", action: #selector(LibraryWindowController.copyEntireItem(_:))))
+        editMenu.delegate = LiveTextEditMenu.shared
+        LiveTextEditMenu.shared.editMenu = editMenu
         mainMenu.addItem(menuItem(title: "Edit", submenu: editMenu))
 
         // The library's own sidebar and list commands; validation names Show or Hide Sidebar.
@@ -97,7 +101,9 @@ enum ApplicationMenuBuilder {
         // What this Mac makes of the item: the text in an image, beside it in the detail.
         itemMenu.addItem(.separator())
         itemMenu.addItem(item(title: "Extract Text", action: #selector(LibraryWindowController.extractText(_:)), keyEquivalent: "t", modifierMask: [.shift, .command], identifier: "ItemMenu-ExtractText"))
+        itemMenu.addItem(engineMenu(title: "Extract Text With", action: #selector(LibraryWindowController.chooseTextEngine(_:)), lister: LibraryEngineMenu.extractText, identifier: "ItemMenu-ExtractTextWith"))
         itemMenu.addItem(item(title: "Translate", action: #selector(LibraryWindowController.translateItem(_:)), keyEquivalent: "t", identifier: "ItemMenu-Translate"))
+        itemMenu.addItem(engineMenu(title: "Translate With", action: #selector(LibraryWindowController.chooseTranslationEngine(_:)), lister: LibraryEngineMenu.translate, identifier: "ItemMenu-TranslateWith"))
         let translateTo = menuItem(title: "Translate To", submenu: NSMenu(title: "Translate To"))
         translateTo.submenu?.delegate = LibraryTranslateToMenu.shared
         translateTo.identifier = NSUserInterfaceItemIdentifier("ItemMenu-TranslateTo")
@@ -105,6 +111,12 @@ enum ApplicationMenuBuilder {
         // What the result column's buttons do, for the keyboard too; named for the result it shows.
         itemMenu.addItem(item(title: "Copy Text", action: #selector(LibraryWindowController.copyResultText(_:)), identifier: "ItemMenu-CopyResultText"))
         itemMenu.addItem(item(title: "Save Text as Snippet", action: #selector(LibraryWindowController.saveResultTextAsSnippet(_:)), identifier: "ItemMenu-SaveResultText"))
+        // While the column asks before a request goes to a cloud model: its answers, for menu navigation and VoiceOver.
+        // They have no key. ⌘Return, the default answer's, is the library window's to take: on an answer it would be
+        // chosen from whichever window has the keys, and on one that is off, the menu bar would take it from them all.
+        itemMenu.addItem(item(title: "Send", action: #selector(LibraryWindowController.sendResultRequest(_:)), identifier: "ItemMenu-SendResultRequest"))
+        itemMenu.addItem(item(title: QuestionWords.dontSend, action: #selector(LibraryWindowController.cancelResultRequest(_:)), identifier: "ItemMenu-DontSendResultRequest"))
+        itemMenu.addItem(item(title: "Don't Ask Again", action: #selector(LibraryWindowController.toggleKeepResultAnswer(_:)), identifier: "ItemMenu-DontAskAgain"))
         itemMenu.addItem(.separator())
         itemMenu.addItem(item(title: "Show Snippet", action: #selector(LibraryWindowController.showLinkedItem(_:)), identifier: "ItemMenu-ShowLinked"))
         itemMenu.addItem(.separator())
@@ -131,6 +143,20 @@ enum ApplicationMenuBuilder {
         let menuItem = NSMenuItem(title: title, action: nil, keyEquivalent: "")
         menuItem.submenu = submenu
         return menuItem
+    }
+
+    /// Extract Text With or Translate With: `lister` lists its engines as it opens. Its `action` sends nothing, as an item
+    /// with a submenu, but is how the menu asks the library whether the item shows: AppKit keeps an action set on such an
+    /// item, finds the library for it through the responder chain, and validates it there.
+    private static func engineMenu(title: String, action: Selector, lister: LibraryEngineMenu,
+                                   identifier: String) -> NSMenuItem {
+        let engines = menuItem(title: title, submenu: NSMenu(title: title))
+        engines.submenu?.delegate = lister
+        engines.action = action
+        engines.identifier = NSUserInterfaceItemIdentifier(identifier)
+        // Until the library says what may be chosen, there is nothing to choose.
+        engines.isHidden = true
+        return engines
     }
 
     /// `identifier` names an item whose title a context menu repeats, so assistive apps and UI tests can tell the

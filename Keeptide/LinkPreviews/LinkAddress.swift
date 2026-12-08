@@ -24,8 +24,6 @@ enum LinkAddress {
         case mayHoldSecret
     }
 
-    /// The longest link loaded, in characters.
-    static let longestLink = 8_192
     /// How deep links inside links are read, and how many times escapes are undone to find a token.
     private static let deepest = 3
 
@@ -61,14 +59,9 @@ enum LinkAddress {
     /// The address to load for the link `text`, or why it isn't loaded. White space around the link is ignored; white
     /// space or a control character within it means it isn't one address.
     static func loadable(_ text: String) -> Result<URL, Refusal> {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, trimmed.count <= longestLink,
-              !trimmed.unicodeScalars.contains(where: {
-                  CharacterSet.whitespacesAndNewlines.contains($0) || CharacterSet.controlCharacters.contains($0)
-              }),
-              let components = webLink(trimmed), let url = components.url
-        else { return .failure(.notWebLink) }
-        if let refusal = refusal(of: components, text: trimmed, depth: 0) { return .failure(refusal) }
+        // Read as a copied text is told to be a link, so that every link card is one Keeptide may try to load.
+        guard let link = ContentKind.webLink(text), let url = link.components.url else { return .failure(.notWebLink) }
+        if let refusal = refusal(of: link.components, text: link.address, depth: 0) { return .failure(refusal) }
         return .success(url)
     }
 

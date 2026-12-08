@@ -135,14 +135,23 @@ final class PreviewService: Sendable {
 
     /// Decodes the selected image at its source dimensions only after an explicit
     /// user action. Header dimensions are checked before ImageIO allocates pixels.
-    func originalImage(for ref: ContentRef) async throws -> (image: CGImage, pixelSize: CGSize)? {
+    /// With `maximumPixelCount`, an image of more pixels than it gives for the
+    /// image's size is decoded scaled down to about that many, keeping its shape;
+    /// nil reads it whole. The size returned is the image's own.
+    func originalImage(
+        for ref: ContentRef, maximumPixelCount: (@Sendable (CGSize) -> Int?)? = nil
+    ) async throws -> (image: CGImage, pixelSize: CGSize)? {
         let representations = try await completeRepresentations(of: ref)
         guard let source = Self.imageSource(in: representations), let size = Self.pixelSize(of: source) else {
             return nil
         }
         try OriginalImagePolicy.validate(pixelSize: size, limit: Self.originalImagePixelLimit)
         try Task.checkCancellation()
-        let longEdge = Int(max(size.width, size.height))
+        var longEdge = Int(max(size.width, size.height))
+        if let maximumPixelCount = maximumPixelCount?(size), size.width * size.height > CGFloat(maximumPixelCount) {
+            let scale = (CGFloat(maximumPixelCount) / (size.width * size.height)).squareRoot()
+            longEdge = max(1, Int(CGFloat(longEdge) * scale))
+        }
         guard let image = Self.thumbnail(of: source, maximumPixels: longEdge) else {
             throw PreviewLoadError.couldNotDecodeImage
         }

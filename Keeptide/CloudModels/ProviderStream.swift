@@ -176,15 +176,19 @@ enum ProviderStream {
         return try decoder.decode(type, from: data)
     }
 
-    /// How long a `retry-after` header asks to wait, when it gives a number of seconds above zero.
+    /// How long a `retry-after` header asks to wait, when it gives a number of seconds above zero: at most a day, which
+    /// is all a countdown says, however many digits it has.
     static func retryAfter(in headers: [String: String]) -> Duration? {
-        headers["retry-after"].flatMap { Int($0) }.flatMap { $0 > 0 ? .seconds($0) : nil }
+        guard let value = headers["retry-after"], !value.isEmpty,
+              value.utf8.allSatisfy({ (48...57).contains($0) }) else { return nil }
+        let seconds = Int64(value) ?? GenerationError.longestWait
+        return seconds > 0 ? .seconds(min(seconds, GenerationError.longestWait)) : nil
     }
 
-    /// Too many requests, and when to try again.
-    static func rateLimited(retryAfter: Duration?) -> GenerationError {
-        GenerationError(kind: .rateLimited, message: "Too many requests. Try again \(wait(retryAfter)).",
-                        retryAfter: retryAfter)
+    /// Too many requests from `provider`, and when to try again.
+    static func rateLimited(retryAfter: Duration?, by provider: ProviderPreset.ID) -> GenerationError {
+        GenerationError(kind: .rateLimited, message: "\(GenerationError.tooManyRequests) Try again \(wait(retryAfter)).",
+                        retryAfter: retryAfter, provider: provider)
     }
 
     /// The text or image too large for the model.

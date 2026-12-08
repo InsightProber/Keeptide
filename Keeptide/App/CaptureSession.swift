@@ -10,6 +10,9 @@ final class CaptureSession {
     var automaticTranslation: (@MainActor () -> (fixed: String?, lastUsed: String?)?)?
     /// Loads the previews of links: a copied link's at once. Nil where the app gives none, as in tests.
     @ObservationIgnored var linkPreviews: LinkPreviewCenter?
+    /// Where Extract text automatically is on, whether the text recognized in a new image keeps its line breaks; nil
+    /// where it is off. The app gives it from quick access's preferences.
+    var automaticExtraction: (@MainActor () -> Bool?)?
     private(set) var isReady = false
     private(set) var libraryWorkspace: LibraryWorkspace?
     private(set) var maintenance: LibraryMaintenance?
@@ -35,9 +38,23 @@ final class CaptureSession {
     @ObservationIgnored private(set) var fileAccessStore: FileAccessStore?
     @ObservationIgnored private(set) var fileAccessIdentity: StoreIdentity?
     @ObservationIgnored private(set) var usageStore: LocalUsageStore?
-    /// Makes text recognized in images and keeps it beside its items, for the store generation opened by this
-    /// session; nil until the store opens. No UI uses it yet.
+    /// Makes text recognized in images and translations, and keeps them beside their items, for the store generation
+    /// opened by this session; nil until the store opens. The panel and the library show what it makes.
     @ObservationIgnored private(set) var derivedText: DerivedTextCoordinator?
+    /// Recognize Existing Images… for the library open now; nil without one.
+    @ObservationIgnored private(set) var existingImages: ExistingImageRecognition?
+    /// Clear Saved Results… for the library open now; nil without one.
+    @ObservationIgnored private(set) var savedResults: SavedResultsClearing?
+    /// Where the library open now keeps text recognized in images and translations.
+    @ObservationIgnored private var derivedTextStore: DerivedTextStore?
+    /// Quick access hears that every saved result was cleared, to read what it shows of them again.
+    @ObservationIgnored var onSavedResultsCleared: (@MainActor () -> Void)?
+    /// The engine each of a person's requests goes to, as Settings › AI chose it, for the library open now: made from
+    /// what the session asks with (`sendConsent`), so that a question and the request it asks about go by the same
+    /// key. Nil without a library, or without anything to ask with.
+    @ObservationIgnored private(set) var requestEngines: RequestEngines?
+    /// Whether recognized text keeps the image's line breaks, as Settings has it now.
+    @ObservationIgnored var keepsLineBreaks: @MainActor () -> Bool = { true }
     /// Local export is bound to the exact store identity opened by this session.
     private(set) var exportCoordinator: ExportCoordinator?
     /// Called when the store-backed services appear or go away.
@@ -61,6 +78,12 @@ final class CaptureSession {
     @ObservationIgnored private let sourceApplication: () -> String?
     /// What translates on this Mac; the system's own unless a test gives one.
     @ObservationIgnored private let translator: (any TranslationEngine)?
+    /// What recognizes text on this Mac; Vision unless a test gives one.
+    @ObservationIgnored private let recognizer: (any TextRecognitionEngine)?
+    /// What a person is asked before a request of theirs goes to a cloud model, given to each library's text and
+    /// translations as the library opens: set before `initialize` or `open`, as a library already open keeps what it
+    /// was given. Without it, nothing goes to a cloud model.
+    @ObservationIgnored var sendConsent: SendConsent?
     /// An app-level preference object is injected before asynchronous store initialization so Settings, onboarding,
     /// and the monitor keep one identity. Legacy tests that do not inject one still adopt the selected test/QA suite.
     @ObservationIgnored private var keepsPreferenceIdentity: Bool
@@ -85,6 +108,8 @@ final class CaptureSession {
     }
 
     var contentRepository: ContentRepository? { controller.map { ContentRepository(controller: $0) } }
+    /// How System Settings lets Keeptide paste on this Mac, known with or without a library.
+    var directPasteSetup: DirectPasteSetup { directPaste.setup }
     var libraryService: LibraryService? { controller.map { LibraryService(controller: $0) } }
     var collectionService: CollectionService? { controller.map { CollectionService(controller: $0) } }
 
@@ -95,7 +120,8 @@ final class CaptureSession {
          directPaste: DirectPasteSystem = .unavailable,
          clipboardReader: (any SnapshotReading)? = nil,
          sourceApplication: @escaping () -> String? = { NSWorkspace.shared.frontmostApplication?.bundleIdentifier },
-         translator: (any TranslationEngine)? = nil) {
+         translator: (any TranslationEngine)? = nil,
+         recognizer: (any TextRecognitionEngine)? = nil) {
         self.preferences = preferences ?? CapturePreferences()
         keepsPreferenceIdentity = preferences != nil
         self.pasteboard = pasteboard
@@ -103,6 +129,7 @@ final class CaptureSession {
         self.clipboardReader = clipboardReader
         self.sourceApplication = sourceApplication
         self.translator = translator
+        self.recognizer = recognizer
     }
 
     /// Once application-level UI observes this session, its preference reference must remain stable. Launch wiring
@@ -209,8 +236,9 @@ final class CaptureSession {
             case .user:
                 board = .general
             }
+            let textLinksSince = preferences.textLinksSince()
             let store = try await Task.detached(priority: .userInitiated) {
-                try PersistenceController(directory: directory)
+                try PersistenceController(directory: directory, textLinksSince: textLinksSince)
             }.value
             do { _ = try await StoreSafetyGate(controller: store).permit(.write) }
             catch {
@@ -377,22 +405,50 @@ final class CaptureSession {
             )
             previewService = preview
             // Text is recognized in the image at its full size, never in a card's thumbnail.
-            var recognizer: any TextRecognitionEngine = VisionTextRecognitionEngine()
+            var recognizer: any TextRecognitionEngine = self.recognizer ?? VisionTextRecognitionEngine()
             #if DEBUG
             // Only a UI test session's library, and only when asked for.
             if fakeTextRecognition, case .test = library { recognizer = FakeTextRecognitionEngine() }
             #endif
+            let onThisMac = translator ?? OnDeviceTranslationEngine()
+            // A cloud model translates into the languages the language menu lists, which are this Mac's.
+            requestEngines = sendConsent.map { consent in
+                RequestEngines(preferences: consent.preferences, connections: consent.connections,
+                               languages: { await onThisMac.supportedLanguages() })
+            }
             derivedText = DerivedTextCoordinator(
                 store: derivedTextStore, identity: storeIdentity, recognizer: recognizer,
-                translator: translator ?? OnDeviceTranslationEngine(),
+                translator: onThisMac,
                 image: { ref in
                     guard let original = try await preview.originalImage(for: ref) else {
                         throw PreviewLoadError.couldNotDecodeImage
                     }
                     return original.image
                 },
+                backgroundImage: { ref in
+                    guard let scaled = try await preview.originalImage(
+                        for: ref, maximumPixelCount: DerivedTextCoordinator.backgroundPixelLimit(for:)
+                    ) else { throw PreviewLoadError.couldNotDecodeImage }
+                    return scaled.image
+                },
                 // A clip's text is translated as it pastes as plain text.
-                text: { ref in try PasteboardWriter.plainText(try await read(ref)) })
+                text: { ref in try PasteboardWriter.plainText(try await read(ref)) }, consent: sendConsent)
+            self.derivedTextStore = derivedTextStore
+            savedResults = SavedResultsClearing { [weak self] in
+                guard let self else { throw CancellationError() }
+                return try await clearSavedResults()
+            }
+            if let coordinator = derivedText {
+                existingImages = ExistingImageRecognition(services: ExistingImageRecognition.Services(
+                    images: { try await derivedTextStore.imagesWithoutText() },
+                    read: { [weak coordinator] ref, keepsLineBreaks in
+                        await coordinator?.readExistingImage(ref, keepingLineBreaks: keepsLineBreaks) ?? .unavailable
+                    },
+                    stopReading: { [weak coordinator] in coordinator?.stopReadingExistingImages() },
+                    keepsLineBreaks: { [weak self] in self?.keepsLineBreaks() ?? true },
+                    powerHold: { BackgroundPower.current() }
+                ))
+            }
             await startSearch(store: store, directory: directory)
             let consumer = historyConsumer
             do {
@@ -473,13 +529,18 @@ final class CaptureSession {
     }
 
     /// A copy was kept. The recent clips are read again, and a link's page is loaded for its preview. Text copied, a
-    /// clip copied again as much as a new one, is translated in the background where Translate automatically is on. A
-    /// clip the recent clips don't list yet, as when another read of them overtook this one, is tried too: an image or
-    /// a file has no text of its own to translate.
+    /// clip copied again as much as a new one, is translated in the background where Translate automatically is on,
+    /// as an image's text is recognized where Extract text automatically is. A clip the recent clips don't list yet,
+    /// as when another read of them overtook this one, is tried for both: an image or a file has no text of its own
+    /// to translate, and a text no image to read, which fails unsaid.
     private func captured(_ result: CaptureResult) async {
         await refresh()
         let kind = recent.first(where: { $0.history == result.ref })?.kind
         if kind == .url { await requestLinkPreview(of: result.ref) }
+        // An image copied, again as much as new, is read in the background where Extract text automatically is on.
+        if let keepsLineBreaks = automaticExtraction?(), kind == nil || kind == .image {
+            derivedText?.extractAutomatically(result.ref, keepingLineBreaks: keepsLineBreaks)
+        }
         guard let languages = automaticTranslation?(), kind == nil || kind == .text else { return }
         derivedText?.translateAutomatically(result.ref, fixed: languages.fixed, lastUsed: languages.lastUsed)
     }
@@ -539,6 +600,11 @@ final class CaptureSession {
         linkPreviews.request(link)
     }
 
+    /// Stops what Extract text automatically started, as it is turned off.
+    func stopAutomaticExtraction() {
+        derivedText?.stopAutomaticExtraction()
+    }
+
     func refresh() async {
         guard let controller else { return }
         refreshGeneration += 1
@@ -555,6 +621,20 @@ final class CaptureSession {
         }
     }
 
+    /// Settings' Clear Saved Results…: removes every result of text recognition and translation the library open now
+    /// keeps, and has what showed them forget them; nothing under way stops. Returns how many went.
+    func clearSavedResults() async throws -> Int {
+        guard let derivedTextStore else { throw CancellationError() }
+        let removed = try await derivedTextStore.removeAll()
+        derivedText?.forgetSavedResults()
+        onSavedResultsCleared?()
+        // The library's rows say what search keeps of each item, recognized text included: brought up to date first.
+        await libraryWorkspace?.reload()
+        // The library's images without text are counted again, unless a run is reading them.
+        if existingImages?.phase == .idle { await existingImages?.recount() }
+        return removed
+    }
+
     func shutdown() async {
         // Revoke every queue-bound paste session before the first suspension point. A delayed validation, content
         // read, or template submission must not write to the pasteboard while the rest of shutdown drains services.
@@ -563,6 +643,11 @@ final class CaptureSession {
         pasteQueueCoordinator = nil
         templateUseCoordinator = nil
         pasteQueue = nil
+        // A run reading the library's images ends first, so that nothing more is read as the services close.
+        existingImages?.close()
+        existingImages = nil
+        savedResults = nil
+        derivedTextStore = nil
         // Export owns a pinned snapshot and a security-scoped destination. Drain it before any store service closes.
         await exportCoordinator?.stopAndDrain()
         exportCoordinator = nil
@@ -571,6 +656,7 @@ final class CaptureSession {
         // Recognition stops, and the results being saved are written, before the store closes.
         await derivedText?.stopAndDrain()
         derivedText = nil
+        requestEngines = nil
         // A run left part way resumes at the next launch.
         collectionsUpdate?.cancel()
         await collectionsUpdate?.value

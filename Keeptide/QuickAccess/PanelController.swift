@@ -96,6 +96,13 @@ final class PanelController: NSWindowController, NSWindowDelegate {
     }
     /// Where the translation's title is in the band, as SwiftUI last laid it out: the language menu opens below it.
     private var languageTitleFrame: CGRect?
+    /// Shows the engine menu below a result column's subtitle. Tests replace it, as they do the language menu.
+    var presentEngineMenu: (NSMenu, NSPoint, NSView) -> Void = { menu, point, view in
+        menu.popUp(positioning: nil, at: point, in: view)
+    }
+    /// Where the result column's subtitle is in the band, as SwiftUI last laid it out while it was the menu of engines:
+    /// the engine menu opens below it.
+    private var engineSubtitleFrame: CGRect?
     /// Shows the ⋯ menu. Tests replace it, as they do the actions menu.
     var presentMoreMenu: (NSMenu, NSPoint, NSView) -> Void = { menu, point, view in
         menu.popUp(positioning: nil, at: point, in: view)
@@ -103,6 +110,11 @@ final class PanelController: NSWindowController, NSWindowDelegate {
     /// The ⋯ menu's Open Library and Settings…, which the app points at its own commands.
     var onOpenLibrary: (() -> Void)?
     var onOpenSettings: (() -> Void)?
+    /// What a failed request to a cloud model offers: Settings › AI, which the app opens on that tab.
+    var onOpenAISettings: (() -> Void)?
+    /// What a request a provider turned away for the account's credit or spending limit offers: the page of the account
+    /// that sets it right, which the app opens in a browser.
+    var onOpenAccountPage: ((URL) -> Void)?
     /// Show in Library: the selected clip's exact content identity, and whether the library shows the snippet it was
     /// saved as rather than the clip, as it does for a snippet's card and a clip saved as one.
     var onOpenInLibrary: ((ContentRef, Bool) -> Void)?
@@ -125,6 +137,19 @@ final class PanelController: NSWindowController, NSWindowDelegate {
     private var translationColumnEndings = ResultColumnEndings()
     /// The image whose text VoiceOver last heard is recognized before it is translated, while the column says so.
     private var announcedRecognizingFirst: ContentRef?
+    /// The question a result column showed when the panel last followed the state, which VoiceOver heard as it showed.
+    private var announcedQuestion: AnnouncedQuestion?
+    /// A result column a person opened, which VoiceOver hears once it has read what it shows, named for what makes it.
+    private var columnToAnnounce: ResultColumn?
+    /// How long was left of the wait that held the request a person made as `column` opened on it: said with its name,
+    /// once, as it is announced.
+    private var openedOnWait: (column: ResultColumn, left: Duration)?
+
+    private struct AnnouncedQuestion: Equatable {
+        let ref: ContentRef
+        let operation: DerivedTextOperation
+        let question: SendQuestion
+    }
     /// Tells the input method that the search field's characters moved, as when the search folds or unfolds. Tests replace it
     /// to count the calls.
     var fieldCharactersMoved: (NSTextView) -> Void = { $0.inputContext?.invalidateCharacterCoordinates() }
@@ -173,10 +198,13 @@ final class PanelController: NSWindowController, NSWindowDelegate {
             guard let self else { return false }
             return !contentFrames.contains { $0.contains(point) }
         }
-        // Hidden for a paste, the panel stays open until the paste is done.
-        panel.onClickOutside = { [weak self] in
-            guard let self, !isHiddenForPaste else { return }
+        // While a sheet over the panel waits for an answer, a click beside the band goes to AppKit, which keeps the
+        // sheet. Hidden for a paste, the panel stays open until the paste is done.
+        panel.onClickOutside = { [weak self, weak panel] in
+            guard panel?.attachedSheet == nil else { return false }
+            guard let self, !isHiddenForPaste else { return true }
             close()
+            return true
         }
         panel.onKeyEvent = { [weak self] in self?.followReturnKey($0) }
         panel.onPreviewKeyDown = { [weak self] in self?.handlePreviewKeyDown($0) ?? false }
@@ -223,6 +251,7 @@ final class PanelController: NSWindowController, NSWindowDelegate {
             state.restoreKeepsLineBreaks(preferences.keepsLineBreaks)
             state.restoreTranslationTarget(preferences.translationTarget, fixed: preferences.fixedTranslationTarget)
             state.translatesAutomatically = preferences.translatesAutomatically
+            state.extractsTextAutomatically = preferences.extractsTextAutomatically
             // The app in front is recorded as the paste target before this panel shows (decision 1). How many of the
             // newest clips the band shows whole depends on how many frequent clips stand before them.
             let metrics = metrics
@@ -258,6 +287,9 @@ final class PanelController: NSWindowController, NSWindowDelegate {
         textColumnEndings.reset()
         translationColumnEndings.reset()
         announcedRecognizingFirst = nil
+        announcedQuestion = nil
+        columnToAnnounce = nil
+        openedOnWait = nil
         state.close()
         // The undo stack is the showing's: a move stays in Recently Deleted, where the library recovers it.
         window?.undoManager?.removeAllActions()
@@ -267,7 +299,13 @@ final class PanelController: NSWindowController, NSWindowDelegate {
         lastTyping = 0
     }
 
-    func toggle() { isSessionOpen || closingOnceReturnIsUp != nil ? close() : show() }
+    /// The shortcut. While a sheet over the shown panel waits for an answer, such as the system's question about
+    /// downloading languages, the panel stays, as it does when the sheet takes the keys, and a beep says so: closing
+    /// it would take the sheet off screen unanswered. A panel closed with a sheet over it shows again with the sheet.
+    func toggle() {
+        guard window?.isVisible != true || window?.attachedSheet == nil else { return NSSound.beep() }
+        isSessionOpen || closingOnceReturnIsUp != nil ? close() : show()
+    }
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
         close()
@@ -327,6 +365,7 @@ final class PanelController: NSWindowController, NSWindowDelegate {
             self?.state.select($0)
             self?.update()
         }
+        // As a click's hold ends, the light behind the card moves with it to where it rests.
         strip.onSelectionAnchorMoved = { [weak self] in
             guard let self else { return }
             glow.show(selectedCardGlow(collectionColors: collectionColors))
@@ -400,6 +439,8 @@ final class PanelController: NSWindowController, NSWindowDelegate {
         // only shown: it would be read each time the panel opens.
         if isSessionOpen, let notice, notice != toolbar.captureNotice { announce(notice) }
         toolbar.captureNotice = notice
+        // And a column a person opened, once it has read what it shows.
+        announceOpenedColumn()
         // And why a recognition that just ended left the text column without text.
         let textColumn = state.textColumnRef.flatMap { ref in
             state.textColumn.map { (ref: ref, ending: state.textColumnEnding, words: $0.endingWords, isRead: $0.isRead) }
@@ -421,6 +462,16 @@ final class PanelController: NSWindowController, NSWindowDelegate {
             announce(TranslationColumnWords.recognizingFirst)
         }
         announcedRecognizingFirst = recognizingFirst
+        // And, once as it shows, what a result column asks before a request goes to a cloud model, with its warning.
+        let question = state.shownQuestion.flatMap { question in
+            state.shownQuestionSubject.map {
+                AnnouncedQuestion(ref: $0.ref, operation: $0.operation, question: question)
+            }
+        }
+        if isSessionOpen, let question, question != announcedQuestion {
+            announce([question.question.title, question.question.warning].compactMap { $0 }.joined(separator: " "))
+        }
+        announcedQuestion = question
         // What the language menu marks follows the text quick access has of the selected clip, which can come with no
         // action of the panel's, as an image's text does when it is recognized.
         if isSessionOpen, state.isPreviewExpanded { state.readTranslationLanguages() }
@@ -542,7 +593,8 @@ final class PanelController: NSWindowController, NSWindowDelegate {
                                                  confirmCommand: { [weak self] in self?.confirmFromCard() },
                                                  cancelCommandReview: { [weak self] in self?.cancelFromCard() },
                                                  copyText: { [weak self] in self?.copyShownText($0) },
-                                                 languageTitleMoved: { [weak self] in self?.languageTitleFrame = $0 })
+                                                 languageTitleMoved: { [weak self] in self?.languageTitleFrame = $0 },
+                                                 engineSubtitleMoved: { [weak self] in self?.engineSubtitleFrame = $0 })
         )
     }
 
@@ -584,7 +636,19 @@ final class PanelController: NSWindowController, NSWindowDelegate {
         case .typeIntoSearch:
             typeIntoSearch()
         case .primary:
-            act(.original)
+            // A question in the result column takes Return: its default answer.
+            if state.shownQuestion != nil {
+                state.answerQuestionByDefault()
+                update()
+            } else {
+                act(.original)
+            }
+        case .answerQuestion(let send):
+            state.answerQuestion(send: send)
+            update()
+        case .keepAnswer(let keeps):
+            state.setKeepsAnswer(keeps)
+            update()
         case .plainText:
             act(.plainText)
         case .togglePreview:
@@ -592,20 +656,22 @@ final class PanelController: NSWindowController, NSWindowDelegate {
         case .escape:
             escape()
         case .showTextInImage:
-            let focus = currentFocus
-            let wasShowing = state.textColumnRef != nil
-            state.showTextInImage()
-            update()
-            keepFocus(focus)
-            // VoiceOver hears the column once, as it opens.
-            if !wasShowing, state.textColumnRef != nil { announce("\(TextColumnWords.title), on this Mac") }
+            // Shown and failed, it is tried again; not shown, the column opens on what it shows. A request the provider
+            // turned away waits: the library sends nothing, and the column shows why.
+            let left = state.textColumn?.offersTryAgain == true ? state.tooSoonToTryAgain(.extractText) : nil
+            requesting(left, showing: .text) { state.showTextInImage() }
+        case .extractTextWith(let choice):
+            // With the provider that turned the request away, it waits; another engine goes.
+            requesting(state.tooSoon(.extractText, choosing: choice), showing: .text) {
+                state.extractText(with: choice)
+            }
         case .closeResultColumn:
             let focus = currentFocus
             state.closeResultColumn()
             update()
             keepFocus(focus)
         case .extractText:
-            state.extractText()
+            requesting(state.tooSoonToTryAgain(.extractText), showing: .text) { state.extractText() }
         case .stopTextRecognition:
             state.stopTextRecognition()
         case .toggleKeepLineBreaks:
@@ -615,21 +681,63 @@ final class PanelController: NSWindowController, NSWindowDelegate {
         case .saveTextAsSnippet:
             saveShownText()
         case .showTranslation:
-            let focus = currentFocus
-            let wasShowing = state.translationColumnRef != nil
-            state.showTranslation()
-            update()
-            keepFocus(focus)
-            // VoiceOver hears the column once, as it opens.
-            if !wasShowing, state.translationColumnRef != nil {
-                announce("\(TranslationColumnWords.title), on this Mac")
+            let left = state.translationColumn?.offersTryAgain == true ? state.tooSoonToTranslate(into: nil) : nil
+            requesting(left, showing: .translation) { state.showTranslation() }
+        case .translateWith(let choice):
+            requesting(state.tooSoon(.translate, choosing: choice), showing: .translation) {
+                state.translate(with: choice)
             }
         case .translate(let language):
-            state.translate(into: language.map(Locale.Language.init(identifier:)))
+            // Try Again, or the language that failed, asks for the same request; another language is a new one.
+            let language = language.map(Locale.Language.init(identifier:))
+            requesting(state.tooSoonToTranslate(into: language), showing: .translation) {
+                state.translate(into: language)
+            }
         case .stopTranslation:
             state.stopTranslation()
         case .chooseTranslationLanguage:
             openLanguageMenu()
+        case .openAISettings:
+            onOpenAISettings?()
+        case .openAccountPage(let page):
+            onOpenAccountPage?(page.url)
+        case .downloadLanguages(let pair):
+            state.downloadLanguages(pair)
+        case .useOnThisMac:
+            state.useOnThisMac()
+        case .chooseEngine:
+            openEngineMenu()
+        }
+    }
+
+    /// Asks for what a person wants with `change`, which may open `column`. Where the request waits, `left` being how
+    /// long is left of the wait its provider asked for after too many requests, the library sends nothing and the
+    /// column shows why: a beep, and VoiceOver hears how long is left, with the column's name, once, where it opens.
+    private func requesting(_ left: Duration?, showing column: ResultColumn, _ change: () -> Void) {
+        let isShown = { (column == .text ? self.state.textColumnRef : self.state.translationColumnRef) != nil }
+        let opens = !isShown()
+        if let left {
+            NSSound.beep()
+            if opens { openedOnWait = (column, left) }
+        }
+        showing(column, change)
+        guard let left, !(opens && isShown()) else { return }
+        if openedOnWait?.column == column { openedOnWait = nil }
+        announce(RetryCountdown.spoken(left))
+    }
+
+    /// Does `change`, which may open `column` beside the preview, with the keys staying where they were. VoiceOver
+    /// hears a column it opened once, as it has read what it shows.
+    private func showing(_ column: ResultColumn, _ change: () -> Void) {
+        let shown = { column == .text ? self.state.textColumnRef : self.state.translationColumnRef }
+        let focus = currentFocus
+        let wasShowing = shown() != nil
+        change()
+        update()
+        keepFocus(focus)
+        if !wasShowing, shown() != nil {
+            columnToAnnounce = column
+            announceOpenedColumn()
         }
     }
 
@@ -642,6 +750,35 @@ final class PanelController: NSWindowController, NSWindowDelegate {
         update()
         keepFocus(focus)
     }
+
+    /// Says the column a person opened, once, as soon as it has read what it shows, named for what makes its text:
+    /// read sooner, it could only guess. A column closed meanwhile is said no more.
+    private func announceOpenedColumn() {
+        guard let column = columnToAnnounce else { return }
+        let ref = column == .text ? state.textColumnRef : state.translationColumnRef
+        let refused = openedOnWait?.column == column ? openedOnWait?.left : nil
+        guard ref != nil else {
+            columnToAnnounce = nil
+            if refused != nil { openedOnWait = nil }
+            return
+        }
+        let isRead = column == .text ? state.textColumn?.isRead : state.translationColumn?.isRead
+        guard isRead == true else { return }
+        columnToAnnounce = nil
+        if refused != nil { openedOnWait = nil }
+        guard isSessionOpen else { return }
+        let title = column == .text ? TextColumnWords.spokenTitle(engine: state.textColumnEngine)
+            : TranslationColumnWords.spokenTitle(engine: state.translationColumnTitleEngine)
+        // Opened on a request that waits, it says how long is left, once: the wait that held the request it opened on,
+        // else that of the Try Again it offers beside a failure, while nothing is under way or about to start for it.
+        let offersTryAgain = column == .text
+            ? state.textColumn?.offersTryAgain == true && !state.canStopTextRecognition
+            : state.translationColumn?.offersTryAgain == true && !state.canStopTranslation
+        let tryAgain = !offersTryAgain ? nil
+            : column == .text ? state.tooSoonToTryAgain(.extractText) : state.tooSoonToTranslate(into: nil)
+        announce((refused ?? tryAgain).map { "\(title). \(RetryCountdown.spoken($0))" } ?? title)
+    }
+
 
     /// A command's review appeared, was replaced or went: the card above the band follows, and VoiceOver reads the
     /// title of one that appears, after the notice of one that replaces a review that no longer applied.
@@ -1113,6 +1250,30 @@ final class PanelController: NSWindowController, NSWindowDelegate {
         presentLanguageMenu(menu, ActionMenu.anchor(beside: strip.selectionAnchorFrame ?? centre, in: strip), strip)
     }
 
+    /// A click on the result column's subtitle: the engines what it shows may be made with, below the subtitle, the one
+    /// the clip's requests go to checked. Choosing one makes it again with that engine, for the clip the menu opened
+    /// for, as a language chosen from the language menu is.
+    func openEngineMenu() {
+        guard let column = state.resultColumn, let ref = state.resultColumnRef, state.commandReview == nil,
+              let frame = engineSubtitleFrame, let hosting else { return }
+        let operation: DerivedTextOperation = column == .text ? .extractText : .translate
+        guard state.offersEngineChoice(for: operation) else { return }
+        let menu = NSMenu(title: column == .text ? "Extract Text With" : "Translate With")
+        menu.autoenablesItems = false
+        let id = state.selection.selectedID
+        ActionMenu.addEngineItems(state.engineOptions(for: operation),
+                                  current: state.currentEngine(for: operation, of: ref), to: menu) { [weak self] in
+            guard let self else { return }
+            if let id, id != state.selection.selectedID {
+                state.select(id)
+                update()
+                guard state.selection.selectedID == id else { return }
+            }
+            perform(column == .text ? .extractTextWith($0) : .translateWith($0))
+        }
+        presentEngineMenu(menu, NSPoint(x: frame.minX, y: frame.maxY + 4), hosting)
+    }
+
     /// A language chosen from a language menu, for the clip the menu opened for: that clip's translation is made in it,
     /// and it is kept as the last used language, which every translation after is made in, in this panel and the next,
     /// unless Settings fixes one. A clip that left the list while the menu was open gets no translation at all, never
@@ -1125,11 +1286,22 @@ final class PanelController: NSWindowController, NSWindowDelegate {
         }
         let focus = currentFocus
         let wasShowing = state.translationColumnRef != nil
+        // The language that failed for too many requests waits: the library sends nothing, and the column shows why. A
+        // beep, and VoiceOver hears how long is left, with the column's name, once, where it opens.
+        let left = state.tooSoonToChooseLanguage(code)
+        if let left {
+            NSSound.beep()
+            if !wasShowing { openedOnWait = (.translation, left) }
+        }
         if let kept = state.chooseTranslationLanguage(code) { preferences.translationTarget = kept }
         update()
         keepFocus(focus)
         if !wasShowing, state.translationColumnRef != nil {
-            announce("\(TranslationColumnWords.title), on this Mac")
+            columnToAnnounce = .translation
+            announceOpenedColumn()
+        } else if let left {
+            if openedOnWait?.column == .translation { openedOnWait = nil }
+            announce(RetryCountdown.spoken(left))
         }
     }
 
@@ -1156,17 +1328,30 @@ final class PanelController: NSWindowController, NSWindowDelegate {
         let isSelected = id != nil && id == state.selection.selectedID
         let showsText = isSelected && state.textColumnRef != nil
         var textInImage = ActionMenu.TextInImage(isOffered: row?.kind == .image && state.canRecognizeText)
+        textInImage.engines = ActionMenu.Engines(options: state.engineOptions(for: .extractText),
+                                                 current: state.currentEngine(for: .extractText, of: row?.ref),
+                                                 destination: state.requestDestination(for: .extractText, of: row))
+        let question = state.shownQuestion.map {
+            ActionMenu.Question(provider: $0.provider, content: $0.content, sendIsDefault: $0.sendIsDefault,
+                                offersDontAskAgain: $0.dontAskAgain != nil, keepsAnswer: state.keepsAnswer)
+        }
         if showsText, let column = state.textColumn {
             textInImage.column = ActionMenu.TextInImage.Column(
                 canTake: state.actionTarget != nil, hasText: state.textColumnText != nil,
                 keepsLineBreaks: state.isKeepLineBreaksOn, canStop: state.canStopTextRecognition,
-                canExtract: column == .notStarted || column.isFailed, failed: column.isFailed)
+                canExtract: column == .notStarted || column.offersTryAgain, failed: column.offersTryAgain,
+                tooSoon: state.tooSoonToTryAgain(.extractText),
+                failureAction: column.failure.flatMap(FailureAction.init),
+                question: question)
         }
         // And the translation beside the selected text, or the text in the selected image.
         let showsTranslation = isSelected && state.translationColumnRef != nil
         var translation = ActionMenu.Translation(
             isOffered: row.map { QuickAccessState.isTranslatable($0.kind) } == true && state.canRecognizeText,
             languages: state.translationLanguageMenu(for: row?.ref))
+        translation.engines = ActionMenu.Engines(options: state.engineOptions(for: .translate),
+                                                 current: state.currentEngine(for: .translate, of: row?.ref),
+                                                 destination: state.requestDestination(for: .translate, of: row))
         if isSelected { state.readTranslationLanguages() }
         // Translate To lists its languages again as it opens, with what was read since.
         let rowRef = row?.ref
@@ -1177,7 +1362,8 @@ final class PanelController: NSWindowController, NSWindowDelegate {
             translation.column = ActionMenu.Translation.Column(
                 canTake: state.actionTarget != nil, hasText: state.translationColumnText != nil,
                 canStop: state.canStopTranslation, canTranslate: column == .notStarted || column.offersTryAgain,
-                failed: column.offersTryAgain)
+                failed: column.offersTryAgain, tooSoon: state.tooSoonToTranslate(into: nil),
+                failureAction: column.failure.flatMap(FailureAction.init), question: question)
         }
         let showsResult = showsText || showsTranslation
         return ActionMenu.make(actions: showsResult ? state.actions : state.actions(for: id?.ref), row: row,
@@ -1225,8 +1411,16 @@ final class PanelController: NSWindowController, NSWindowDelegate {
             case .stopTextRecognition: perform(.stopTextRecognition)
             case .showTranslation: perform(.showTranslation)
             case .translate: perform(.translate(into: nil))
+            case .answerQuestion(let send): perform(.answerQuestion(send: send))
+            case .keepAnswer(let keeps): perform(.keepAnswer(keeps))
             case .stopTranslation: perform(.stopTranslation)
             case .translateInto(let code): chooseTranslationLanguage(code, for: nil)
+            case .openAISettings: perform(.openAISettings)
+            case .useOnThisMac: perform(.useOnThisMac)
+            case .openAccountPage(let page): perform(.openAccountPage(page))
+            case .downloadLanguages(let pair): perform(.downloadLanguages(pair))
+            case .extractTextWith(let choice): perform(.extractTextWith(choice))
+            case .translateWith(let choice): perform(.translateWith(choice))
             }
         }
     }
@@ -1541,6 +1735,7 @@ final class PanelController: NSWindowController, NSWindowDelegate {
     /// What Escape has to peel, the same for the search field and for the strip, the preview and the review card.
     private var escapeContext: QuickAccessEscapeContext {
         QuickAccessEscapeContext(hasCommandReview: state.commandReview != nil,
+                                 hasQuestion: state.shownQuestion != nil,
                                  hasResultColumn: state.isPreviewSplit,
                                  isPreviewExpanded: state.isPreviewExpanded,
                                  hasFilters: !state.kinds.isEmpty || state.favoritesOnly,
@@ -1554,6 +1749,7 @@ final class PanelController: NSWindowController, NSWindowDelegate {
         guard closingOnceReturnIsUp == nil else { return close() }
         let context = escapeContext
         let action = QuickAccessEscapePolicy.action(hasMarkedText: false, hasCommandReview: context.hasCommandReview,
+                                                    hasQuestion: context.hasQuestion,
                                                     hasResultColumn: context.hasResultColumn,
                                                     isPreviewExpanded: context.isPreviewExpanded,
                                                     hasQuery: !searchField.stringValue.isEmpty,
@@ -1565,7 +1761,8 @@ final class PanelController: NSWindowController, NSWindowDelegate {
         case .clearQuery:
             searchField.stringValue = ""
             applyEscape(action)
-        case .cancelComposition, .cancelCommandReview, .closeResultColumn, .collapsePreview, .foldSearch:
+        case .cancelComposition, .cancelCommandReview, .cancelQuestion, .closeResultColumn, .collapsePreview,
+             .foldSearch:
             applyEscape(action)
         }
     }
@@ -1575,6 +1772,8 @@ final class PanelController: NSWindowController, NSWindowDelegate {
         switch action {
         case .cancelCommandReview:
             cancelCommandReview()
+        case .cancelQuestion:
+            perform(.answerQuestion(send: false))
         case .closeResultColumn:
             perform(.closeResultColumn)
         case .collapsePreview:
@@ -1662,8 +1861,8 @@ final class PanelController: NSWindowController, NSWindowDelegate {
             }
             return true
         }
-        // ⇧⌘T shows the text in the selected image beside its preview. It never goes on to the menu bar; a composition
-        // keeps it, and held down it has acted already.
+        // ⇧⌘T shows the text in the selected image beside its preview. It never goes on to the menu bar: while an input
+        // method composes it does nothing, and held down it has acted already.
         if isShiftCommandT {
             if !isComposing, !event.isARepeat, state.offersTextInImage { perform(.showTextInImage) }
             return true
@@ -1880,7 +2079,8 @@ private final class QuickAccessPanel: NSPanel {
     var onFirstResponderChange: (() -> Void)?
     /// Whether a point in the window lies outside what the panel shows, in the room left for the band's shadow.
     var isOutsideContent: ((NSPoint) -> Bool)?
-    var onClickOutside: (() -> Void)?
+    /// A click beside the band; whether it was handled. One that isn't goes to AppKit.
+    var onClickOutside: (() -> Bool)?
     var onContentMouseDown: ((NSPoint) -> Bool)?
     var onPreviewKeyDown: ((NSEvent) -> Bool)?
 
@@ -1945,8 +2145,7 @@ private final class QuickAccessPanel: NSPanel {
         if [.leftMouseDown, .rightMouseDown, .otherMouseDown].contains(event.type),
            onContentMouseDown?(event.locationInWindow) == true { return }
         if [.leftMouseDown, .rightMouseDown, .otherMouseDown].contains(event.type),
-           isOutsideContent?(event.locationInWindow) == true {
-            onClickOutside?()
+           isOutsideContent?(event.locationInWindow) == true, onClickOutside?() == true {
             return
         }
         if event.type == .keyDown || event.type == .keyUp { onKeyEvent?(event) }

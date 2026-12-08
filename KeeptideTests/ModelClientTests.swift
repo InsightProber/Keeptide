@@ -126,6 +126,23 @@ final class ModelClientTests: XCTestCase {
                        "The key went nowhere else")
     }
 
+    func testARequestFromATaskAlreadyCancelledIsNeverSent() async throws {
+        let client = ModelClient(protocolClasses: [StubService.self])
+        let models = models
+
+        // The system starts some requests whose task is already cancelled, and not others; many such tasks show
+        // whether the client itself holds them back.
+        for _ in 0..<50 {
+            let sending = Task { try await client.send(CloudRequest(method: .get, url: models)) }
+            sending.cancel()
+            let result = await sending.result
+            XCTAssertThrowsError(try result.get()) { XCTAssertTrue($0 is CancellationError, "\($0)") }
+        }
+
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertEqual(StubService.requests.count, 0, "Nothing goes out once the task is cancelled")
+    }
+
     func testCancellingARequestBeforeItIsAnsweredStopsIt() async throws {
         StubService.answer(.hang)
         let client = ModelClient(protocolClasses: [StubService.self])

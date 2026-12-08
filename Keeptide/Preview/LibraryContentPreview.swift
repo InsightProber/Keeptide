@@ -46,6 +46,10 @@ struct LibraryContentPreview: View {
     var fileAccessIdentity: StoreIdentity? = nil
     var applicationName: String? = nil
     var maximumImagePixels = 2_048
+    /// Copies text selected in an image's Live Text.
+    var copyLiveText: (@MainActor (String) -> Void)? = nil
+    /// The line pointed at in the Extract Text column, marked on an image.
+    var liveTextLine: PointedLine? = nil
     /// Shows a link's picture and title, from what was loaded of its page.
     var linkPreviews: LinkPreviewCenter? = nil
 
@@ -75,6 +79,8 @@ struct LibraryContentPreview: View {
             isLoadingOriginal: isLoadingOriginal,
             previewMessage: previewMessage,
             onRequestOriginal: requestOriginalImage,
+            copyLiveText: copyLiveText,
+            liveTextLine: liveTextLine,
             linkPictures: linkPreviews
         )
         .accessibilityIdentifier("LibraryContentPreview")

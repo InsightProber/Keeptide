@@ -65,6 +65,11 @@ final class StreamingTextDisplay: NSView {
         set { textView.keyHandler = newValue }
     }
 
+    var onHoverLine: (@MainActor (PointedLine?) -> Void)? {
+        get { textView.hoverLineHandler }
+        set { textView.hoverLineHandler = newValue }
+    }
+
     var pacerTuning: TypewriterPacer.Tuning {
         get { pacer.tuning }
         set { pacer.tuning = newValue }
@@ -143,6 +148,8 @@ final class StreamingTextDisplay: NSView {
         render()
         announce(from: oldMode, to: newMode)
         refresh()
+        // The text under a pointer that stays put may be other text now.
+        textView.refreshHover()
     }
 
     /// Moves the typewriter to `time`. The display link calls this once a frame.
@@ -240,6 +247,7 @@ final class StreamingTextDisplay: NSView {
     }
 
     private func showAtOnce(_ text: String) {
+        textView.forgetPointedLine()
         target = text
         targetCount = text.count
         lastCharacterStart = Self.lastCharacterStart(of: text)
@@ -364,6 +372,8 @@ final class StreamingTextDisplay: NSView {
 
     /// Scrolling up stops following the end; scrolling back to the end follows it again.
     @objc private func contentDidScroll(_ notification: Notification) {
+        // The text moved under a pointer that stays put, and no move of it says so.
+        textView.refreshHover()
         let y = scrollView.contentView.bounds.minY
         defer { lastScrollY = y }
         guard !isScrollingProgrammatically else { return }
@@ -402,6 +412,13 @@ final class StreamingTextDisplay: NSView {
     }
 }
 
+/// A line of text under the pointer, and which of the lines with the same words it is, counted from the top, so that
+/// the same one can be found again elsewhere, as in an image's text.
+struct PointedLine: Equatable, Sendable {
+    let text: String
+    let occurrence: Int
+}
+
 /// The text view inside `StreamingTextDisplay`. Copying goes to `copyHandler`; without one there is no Copy. Keys go to
 /// `keyHandler` first.
 final class GeneratedTextView: NSTextView {
@@ -412,6 +429,157 @@ final class GeneratedTextView: NSTextView {
     var wholeText: (@MainActor () -> String)?
     /// Takes a key before the text does: true when it took it.
     var keyHandler: (@MainActor (NSEvent) -> Bool)?
+    /// Receives the line under the pointer as it moves over the text, and nil as it leaves. Only a surface that marks
+    /// the line elsewhere sets it, and only while one does the text follow the pointer.
+    var hoverLineHandler: (@MainActor (PointedLine?) -> Void)? {
+        didSet {
+            guard (hoverLineHandler == nil) != (oldValue == nil) else { return }
+            hoveredLine = nil
+            if let hoverArea { removeTrackingArea(hoverArea) }
+            hoverArea = nil
+            guard hoverLineHandler != nil else { return }
+            // It covers what the view shows, however that changes, so AppKit needn't have it made again.
+            let area = NSTrackingArea(rect: .zero, options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow,
+                                                             .inVisibleRect], owner: self, userInfo: nil)
+            addTrackingArea(area)
+            hoverArea = area
+        }
+    }
+    private var hoverArea: NSTrackingArea?
+    private var hoveredLine: PointedLine?
+    /// Counts what the listener was told, so that of lines told after an update only the latest reaches it.
+    private var deliveries = 0
+    /// The line last found, by where its paragraph starts and what it says: found again as the pointer moves over it,
+    /// so the text above it isn't read again with every move.
+    private var lastPointed: (start: Int, text: String, line: PointedLine)?
+    /// Where the pointer is in a window, and whether the window is key; tests set them.
+    var pointerLocation: @MainActor (NSWindow) -> NSPoint = { $0.mouseLocationOutsideOfEventStream }
+    var isKeyWindow: @MainActor (NSWindow) -> Bool = { $0.isKeyWindow }
+    private weak var observedWindow: NSWindow?
+
+    /// Tells the line under the pointer again, as what is under a pointer that stays put changes: the text scrolled,
+    /// other text was put in, or the window came to the front. Outside what the text shows, and while the window isn't
+    /// key, no line is under it.
+    func refreshHover() {
+        guard hoverLineHandler != nil else { return }
+        // Often called as SwiftUI updates the view, so the listener is told after the update.
+        guard let window, isKeyWindow(window) else { return say(nil, later: true) }
+        let point = convert(pointerLocation(window), from: nil)
+        say(visibleRect.contains(point) ? line(at: point) : nil, later: true)
+    }
+
+    /// Forgets the line last found, as other text is put in: the lines above it may be others.
+    func forgetPointedLine() {
+        lastPointed = nil
+    }
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        if let observedWindow {
+            let center = NotificationCenter.default
+            center.removeObserver(self, name: NSWindow.didResignKeyNotification, object: observedWindow)
+            center.removeObserver(self, name: NSWindow.didBecomeKeyNotification, object: observedWindow)
+        }
+        observedWindow = nil
+        super.viewWillMove(toWindow: newWindow)
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        guard let window else {
+            // The text went away under the pointer, as when a failure takes it: once SwiftUI's update is over, the
+            // listener hears that no line is under it.
+            say(nil, later: true)
+            return
+        }
+        observedWindow = window
+        let center = NotificationCenter.default
+        center.addObserver(self, selector: #selector(windowDidResignKey(_:)), name: NSWindow.didResignKeyNotification,
+                           object: window)
+        center.addObserver(self, selector: #selector(windowDidBecomeKey(_:)), name: NSWindow.didBecomeKeyNotification,
+                           object: window)
+    }
+
+    /// AppKit doesn't always say the pointer left as the window goes to the back.
+    @objc private func windowDidResignKey(_ notification: Notification) {
+        guard hoverLineHandler != nil else { return }
+        say(nil)
+    }
+
+    @objc private func windowDidBecomeKey(_ notification: Notification) {
+        refreshHover()
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        super.mouseMoved(with: event)
+        guard hoverLineHandler != nil else { return }
+        say(line(at: convert(event.locationInWindow, from: nil)))
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        super.mouseExited(with: event)
+        // The text view's own areas, as for links, say nothing of where the pointer is over the text.
+        if let area = event.trackingArea, area !== hoverArea { return }
+        guard hoverLineHandler != nil else { return }
+        say(nil)
+    }
+
+    /// The line at a point in the view: the paragraph laid out there, without the spaces around it, and which of the
+    /// paragraphs above with the same words it is. Nothing below the text, or for an empty line.
+    func line(at point: NSPoint) -> PointedLine? {
+        let origin = textContainerOrigin
+        guard let offset = paragraphOffset(at: CGPoint(x: point.x - origin.x, y: point.y - origin.y)) else { return nil }
+        let text = string as NSString
+        guard offset < text.length else { return nil }
+        let range = text.paragraphRange(for: NSRange(location: offset, length: 0))
+        let line = text.substring(with: range).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !line.isEmpty else { return nil }
+        if let last = lastPointed, last.start == range.location, last.text == line { return last.line }
+        let words = Self.wordsKey(line)
+        var occurrence = 0
+        text.enumerateSubstrings(in: NSRange(location: 0, length: range.location), options: .byParagraphs) {
+            paragraph, _, _, _ in
+            if Self.wordsKey(paragraph ?? "") == words { occurrence += 1 }
+        }
+        let pointed = PointedLine(text: line, occurrence: occurrence)
+        lastPointed = (range.location, line, pointed)
+        return pointed
+    }
+
+    /// Where the paragraph laid out at a point in the text container starts in the text, if one is there.
+    private func paragraphOffset(at point: CGPoint) -> Int? {
+        if let textLayoutManager {
+            guard let fragment = textLayoutManager.textLayoutFragment(for: point),
+                  let content = textLayoutManager.textContentManager else { return nil }
+            return content.offset(from: content.documentRange.location, to: fragment.rangeInElement.location)
+        }
+        // Text laid out the older way, should the view ever fall back to it.
+        guard let layoutManager, let textContainer, layoutManager.numberOfGlyphs > 0 else { return nil }
+        let glyph = layoutManager.glyphIndex(for: point, in: textContainer, fractionOfDistanceThroughGlyph: nil)
+        guard layoutManager.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil).contains(point) else { return nil }
+        return layoutManager.characterIndexForGlyph(at: glyph)
+    }
+
+    /// What lines with the same words have in common, whatever spaces, case and width of characters they are written
+    /// in.
+    static func wordsKey(_ line: String) -> String {
+        line.filter { !$0.isWhitespace }.folding(options: [.caseInsensitive, .widthInsensitive], locale: nil)
+    }
+
+    /// Tells the line under the pointer, once each time it changes.
+    /// Tells the line under the pointer, once each time it changes: now, or `later`, after the update under way, when
+    /// only the latest line told reaches the listener. A view gone meanwhile still tells it.
+    private func say(_ line: PointedLine?, later: Bool = false) {
+        guard line != hoveredLine else { return }
+        hoveredLine = line
+        guard let handler = hoverLineHandler else { return }
+        deliveries &+= 1
+        guard later else { return handler(line) }
+        let delivery = deliveries
+        Task { @MainActor [weak self] in
+            if let self, self.deliveries != delivery { return }
+            handler(line)
+        }
+    }
 
     override func keyDown(with event: NSEvent) {
         if keyHandler?(event) == true { return }
@@ -454,13 +622,15 @@ struct StreamingTextView: NSViewRepresentable {
     var allowsCopyingAll: Bool
     var onCopy: (@MainActor (String) -> Void)?
     var onKeyDown: (@MainActor (NSEvent) -> Bool)?
+    var onHoverLine: (@MainActor (PointedLine?) -> Void)?
 
     /// Shows `text`. Pass `allowsCopyingAll` only for a whole result, such as one saved earlier. `onKeyDown` takes keys
-    /// before the text does.
+    /// before the text does, and `onHoverLine` hears the line under the pointer.
     init(
         text: String, mode: StreamingTextDisplay.Mode, style: StreamingTextDisplay.Style = .init(),
         announcements: StreamingTextDisplay.Announcements = .init(), allowsCopyingAll: Bool = false,
-        onCopy: (@MainActor (String) -> Void)? = nil, onKeyDown: (@MainActor (NSEvent) -> Bool)? = nil
+        onCopy: (@MainActor (String) -> Void)? = nil, onKeyDown: (@MainActor (NSEvent) -> Bool)? = nil,
+        onHoverLine: (@MainActor (PointedLine?) -> Void)? = nil
     ) {
         self.text = text
         self.mode = mode
@@ -469,6 +639,7 @@ struct StreamingTextView: NSViewRepresentable {
         self.allowsCopyingAll = allowsCopyingAll
         self.onCopy = onCopy
         self.onKeyDown = onKeyDown
+        self.onHoverLine = onHoverLine
     }
 
     /// Shows one channel of a job's snapshot. Copying all of it, and the finish announcement, need a whole result.
@@ -494,6 +665,7 @@ struct StreamingTextView: NSViewRepresentable {
         display.allowsCopyingAll = allowsCopyingAll
         display.onCopy = onCopy
         display.onKeyDown = onKeyDown
+        display.onHoverLine = onHoverLine
         display.update(text: text, mode: mode)
     }
 }

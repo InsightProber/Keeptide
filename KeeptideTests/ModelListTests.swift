@@ -211,7 +211,8 @@ final class ModelListTests: XCTestCase {
 
         XCTAssertEqual(waits.all, [.seconds(5)])
         XCTAssertEqual(error, GenerationError(kind: .rateLimited, message: "Too many requests. Try again in 2 minutes.",
-                                              retryAfter: .seconds(120)), "Not asked for again before it may be")
+                                              retryAfter: .seconds(120),
+                                              provider: .anthropic), "Not asked for again before it may be")
         XCTAssertEqual(StubService.requests.count, 2)
     }
 
@@ -344,7 +345,8 @@ final class ModelListTests: XCTestCase {
              GenerationError(kind: .verificationRequired,
                              message: "OpenAI needs to verify your organization before you can use its models.")),
             (429, "insufficient_quota", "You exceeded your current quota",
-             GenerationError(kind: .noCredit, message: "Your OpenAI account has no remaining credit.")),
+             GenerationError(kind: .noCredit, message: "Your OpenAI account has no remaining credit.",
+                             accountPage: AccountPage(provider: .openAI, kind: .billing))),
             (404, nil, "",
              GenerationError(kind: .requestRejected, message: "OpenAI turned the request away.")),
         ]

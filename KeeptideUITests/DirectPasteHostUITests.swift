@@ -18,7 +18,8 @@ import XCTest
 final class DirectPasteHostUITests: XCTestCase {
     private static let hostBundleIdentifier = "io.github.insightprober.Keeptide.SystemTestHost"
     private static let notAuthorized = "Direct paste is not authorized for this build. Grant Keeptide in System "
-        + "Settings › Privacy & Security using the permission pane macOS opens, then run again."
+        + "Settings › Privacy & Security › Accessibility (Device Control and Data Access on macOS 27.0 to 27.2, "
+        + "System & App Protection Override with Override System Protections from 27.3), then run again."
     private static let authorized = "Direct paste is authorized on this Mac; this test covers builds without it."
     /// Whether this build may paste directly, as the first test to open the panel found it; nil until one has.
     private static var directPasteAuthorized: Bool?

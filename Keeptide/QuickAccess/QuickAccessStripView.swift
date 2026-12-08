@@ -268,7 +268,8 @@ final class QuickAccessStripView: NSView {
         // springs add up, so the step stays smooth.
         var displacement: CGFloat = 0
         var slides = false
-        if let rest, let start, index >= 0, slidesAreShown, !(fingersDown && showingScrollStep) || previousIndex < 0 {
+        if let rest, let start, index >= 0, slidesAreShown,
+                  !(fingersDown && showingScrollStep) || previousIndex < 0 {
             slides = true
             displacement = start - pushed - frameRect(origin: origin(of: index, metrics, in: rest), metrics).midX
         }

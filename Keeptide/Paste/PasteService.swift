@@ -265,8 +265,11 @@ final class PasteService {
         return .paste(target)
     }
 
-    /// Asks the system for access, and opens Accessibility settings when it is not granted: once the user has
-    /// denied it, the system no longer asks.
+    /// How System Settings lets Keeptide paste on this Mac, for what Keeptide says about it.
+    var setup: DirectPasteSetup { system.setup }
+
+    /// Asks the system for access, and opens its settings pane when it is not granted. The request API's answer is not
+    /// a permission read; only a later `canPostEvents` preflight may turn direct paste on.
     func requestDirectPasteAccess() {
         if !system.requestPostEventAccess() { system.openAccessibilitySettings() }
     }

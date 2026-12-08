@@ -4,6 +4,8 @@ import SwiftUI
 @MainActor
 final class OnboardingWindowController: NSWindowController, NSWindowDelegate {
     private let actions: OnboardingActions
+    /// What the welcome says of direct paste and offers for it, read again as it shows.
+    let directPaste: DirectPasteSettingsModel?
     private let setActivationPolicy: (NSApplication.ActivationPolicy) -> Void
     var shouldRestoreAccessory: () -> Bool
     private var didFinish = false
@@ -11,10 +13,12 @@ final class OnboardingWindowController: NSWindowController, NSWindowDelegate {
 
     init(
         actions: OnboardingActions,
+        directPaste: DirectPasteSettingsModel? = nil,
         setActivationPolicy: @escaping (NSApplication.ActivationPolicy) -> Void = { NSApp.setActivationPolicy($0) },
         shouldRestoreAccessory: @escaping () -> Bool = { true }
     ) {
         self.actions = actions
+        self.directPaste = directPaste
         self.setActivationPolicy = setActivationPolicy
         self.shouldRestoreAccessory = shouldRestoreAccessory
         let window = OnboardingWindow(
@@ -29,11 +33,15 @@ final class OnboardingWindowController: NSWindowController, NSWindowDelegate {
         window.identifier = NSUserInterfaceItemIdentifier("KeeptideOnboardingWindow")
         window.setAccessibilityIdentifier("KeeptideOnboardingWindow")
         window.isReleasedWhenClosed = false
-        window.contentViewController = NSHostingController(rootView: OnboardingView(actions: .init(
+        let host = NSHostingController(rootView: OnboardingView(actions: .init(
             done: { [weak self] in self?.finish(with: .done) },
             openLibrary: { [weak self] in self?.finish(with: .openLibrary) }
-        )))
-        window.setContentSize(window.contentViewController?.view.fittingSize ?? NSSize(width: 560, height: 400))
+        ), directPaste: directPaste))
+        // What the guide offers changes while the welcome is open, and the window takes the height of what it says,
+        // its top staying where it is.
+        host.sizingOptions = [.preferredContentSize]
+        window.contentViewController = host
+        window.setContentSize(host.view.fittingSize)
         window.center()
         window.delegate = self
     }
@@ -42,6 +50,7 @@ final class OnboardingWindowController: NSWindowController, NSWindowDelegate {
 
     func show() {
         guard let window else { return }
+        directPaste?.refresh()
         if !isOpen {
             isOpen = true
             didFinish = false

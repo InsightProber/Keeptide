@@ -68,8 +68,12 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
             isOpen = true
             setActivationPolicy(.regular)
             // Opened again while Keeptide is active, nothing else tells the AI page that anything changed.
-            let ai = model.ai
-            Task { await ai.refresh() }
+            refreshAIPage()
+            // Nor that a provider's list of models is a day old by now, which is listed again only while the page
+            // that says so shows, so that the keychain asks for a key only then.
+            if model.selectedTab == .ai, let cloudModels = model.cloudModels {
+                Task { await cloudModels.refreshStale() }
+            }
         }
         NSApplication.shared.activate()
         window.makeKeyAndOrderFront(nil)
@@ -85,8 +89,18 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     /// Settings; a closed window reads nothing, and reads it all as it opens again.
     func refreshIfOpen() {
         guard isOpen else { return }
+        refreshAIPage()
+    }
+
+    /// Reads Settings › AI again. The library's images without text are counted again only while the page shows, which
+    /// counts them itself as it appears; a count asked for while one is under way is that one.
+    private func refreshAIPage() {
         let ai = model.ai
-        Task { await ai.refresh() }
+        let existingImages = model.selectedTab == .ai ? model.existingImages : nil
+        Task {
+            await ai.refresh()
+            await existingImages?.refreshCount()
+        }
     }
 
     func windowWillClose(_ notification: Notification) {

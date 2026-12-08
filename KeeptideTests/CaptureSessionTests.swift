@@ -418,6 +418,7 @@ final class CaptureSessionTests: XCTestCase {
         XCTAssertNotNil(session.contentRepository)
         XCTAssertNotNil(session.usageStore)
         XCTAssertNotNil(session.derivedText)
+        XCTAssertNotNil(session.existingImages)
         XCTAssertEqual(changes.count, 1)
 
         await session.shutdown()
@@ -426,6 +427,7 @@ final class CaptureSessionTests: XCTestCase {
         XCTAssertNil(session.contentRepository)
         XCTAssertNil(session.usageStore)
         XCTAssertNil(session.derivedText)
+        XCTAssertNil(session.existingImages)
         XCTAssertEqual(changes.count, 2)
     }
 
@@ -595,6 +597,224 @@ final class CaptureSessionTests: XCTestCase {
         await session.shutdown()
     }
 
+    func testRecognizeExistingImagesReadsTheLibrarysImagesInTheLayoutSettingsGives() async throws {
+        let (session, recognizer, image) = try await makeSessionWithAnImage()
+        let recognition = try XCTUnwrap(session.existingImages)
+        let derivedText = try XCTUnwrap(session.derivedText)
+        session.keepsLineBreaks = { false }
+        await recognition.refreshCount()
+        XCTAssertEqual(recognition.count, .counted(1))
+
+        recognition.start()
+
+        let source = try await started(recognizer, 0)
+        XCTAssertEqual(recognizer.layouts, [false], "In the layout Settings gives as it is read")
+        source.send(.started(GenerationInfo(engine: "On this Mac", model: "test")), .delta("Synthetic notes"),
+                    .finished(.completed))
+        await waitUntil("the run ends") { recognition.phase == .idle }
+        let kept = await derivedText.savedResult(for: image, operation: .extractText)
+        XCTAssertEqual(kept?.text, "Synthetic notes")
+        XCTAssertEqual(kept?.keepsLineBreaks, false)
+        await waitUntil("counted again") { recognition.count == .counted(0) }
+        await session.shutdown()
+    }
+
+    func testShuttingDownStopsARunReadingTheLibrarysImagesAndNothingMoreIsRead() async throws {
+        let (session, recognizer, _) = try await makeSessionWithAnImage()
+        let recognition = try XCTUnwrap(session.existingImages)
+        recognition.start()
+        let source = try await started(recognizer, 0)
+
+        await session.shutdown()
+
+        XCTAssertTrue(source.wasCancelled)
+        XCTAssertNil(session.existingImages)
+        await waitUntil("the run ends") { recognition.phase == .idle }
+        recognition.start()
+        XCTAssertEqual(recognition.phase, .idle, "Nothing more is read once the library closes")
+        XCTAssertNil(recognizer.source(1))
+    }
+
+    func testALibraryTheAppsSessionOpensAsksBeforeARequestGoesToACloudModel() async throws {
+        let configuration = try makeIsolatedSession()
+        let clipboard = SessionClipboard()
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: configuration.preferencesSuite))
+        let session = CaptureSession(preferences: CapturePreferences(defaults: defaults), clipboardReader: clipboard)
+        addTeardownBlock { await session.shutdown() }
+        let connections = ProviderConnections(defaults: defaults,
+                                              keys: KeychainCredentialStore(keychain: KeychainStandIn()),
+                                              list: ProvidersStandIn().list)
+        _ = try await connections.keep(ProviderListing(key: APIKey("sk-ant-api03-synthetic-key-for-tests-only-AbCd"),
+                                                       provider: .anthropic, models: [], listed: Date()))
+        // The app's environment gives its session what Settings › AI says before the session opens its library.
+        let environment = AppEnvironment(captureSession: session, cloudConnections: connections)
+        await session.initialize(testSessionID: configuration.id)
+        clipboard.copies = [[CapturedRepresentation(typeIdentifier: "public.utf8-plain-text",
+                                                    bytes: Data("Quarterly plan".utf8))]]
+        clipboard.changeCount += 1
+        try await SearchTestSupport.waitUntil { session.recent.count == 1 }
+        let ref = try XCTUnwrap(session.recent.first?.history)
+        let derivedText = try XCTUnwrap(session.derivedText)
+        let cloud = SendingImageTranslator()
+
+        XCTAssertNil(derivedText.translate(ref, to: Locale.Language(identifier: "fr"), using: cloud))
+
+        await waitUntil("the person is asked") { derivedText.question(for: ref, operation: .translate) != nil }
+        XCTAssertNil(derivedText.job(for: ref, operation: .translate), "Nothing starts before the person answers")
+        XCTAssertNil(cloud.text.request(0))
+        withExtendedLifetime(environment) {}
+    }
+
+    func testQuickAccessTranslatesWithTheCloudModelSettingsChoseOnceThePersonSendsIt() async throws {
+        let configuration = try makeIsolatedSession()
+        let clipboard = SessionClipboard()
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: configuration.preferencesSuite))
+        let session = CaptureSession(preferences: CapturePreferences(defaults: defaults), clipboardReader: clipboard)
+        addTeardownBlock { await session.shutdown() }
+        // Synthetic providers answer on this Mac; the key is synthetic and kept in memory.
+        let connections = ProviderConnections(defaults: defaults, services: .inMemory(syntheticProviders: true))
+        _ = try await connections.keep(try await connections.connect(
+            APIKey("sk-ant-api03-synthetic-key-for-tests-only-AbCd"), to: .anthropic))
+        let choices = CloudModelPreferences(defaults: defaults)
+        choices.setEngine(.cloud(.anthropic), for: .translate)
+        XCTAssertTrue(choices.setModel("claude-haiku-5-5", for: .translate, from: .anthropic))
+        let environment = AppEnvironment(captureSession: session, cloudConnections: connections, cloudChoices: choices)
+        await session.initialize(testSessionID: configuration.id)
+        // The engines go by the same choices and keys the question does.
+        XCTAssertTrue(session.requestEngines?.preferences === choices)
+        XCTAssertTrue(session.requestEngines?.connections === connections)
+        clipboard.copies = [[CapturedRepresentation(typeIdentifier: "public.utf8-plain-text",
+                                                    bytes: Data("Quarterly plan".utf8))]]
+        clipboard.changeCount += 1
+        try await SearchTestSupport.waitUntil { session.recent.count == 1 }
+        let state = QuickAccessState(services: { session.quickAccessServices })
+        state.open()
+        try await SearchTestSupport.waitUntil { state.selection.rows.count == 1 }
+
+        state.chooseTranslationLanguage("fr")
+
+        await waitUntil("the person is asked") { state.shownQuestion != nil }
+        XCTAssertEqual(state.shownQuestion?.title, "Send this text to Anthropic?")
+        state.answerQuestionByDefault()
+        await waitUntil("the translation is kept") {
+            state.translationColumnResult?.text == "Synthetic translation: Quarterly plan"
+        }
+        await waitUntil("the request is counted") { choices.usage(asOf: Date()).requests == 1 }
+        XCTAssertFalse(choices.needsAsking(before: .text, to: .anthropic), "Don't ask again was on")
+        // Named for the model that made it, whatever Settings chooses next.
+        choices.setEngine(.onThisMac, for: .translate)
+        XCTAssertEqual(state.translationColumnEngine, .cloud("Claude Haiku 5.5"))
+        // With menus offer the same engines, and a provider chosen there gives the model chosen for the task.
+        let services = try XCTUnwrap(session.quickAccessServices)
+        XCTAssertEqual(services.engineChoices?(.translate).map(\.title), ["On This Mac", "Claude Haiku 5.5"])
+        XCTAssertEqual(services.offersEngineChoice?(.translate), true)
+        // The Library's column makes its own requests with the same engines.
+        let library = try XCTUnwrap(session.libraryResultColumnServices(preferences: nil, announce: { _ in }))
+        let requestEngine = try XCTUnwrap(library.requestEngine, "The library's requests go where Settings says")
+        XCTAssertNil(try requestEngine(.translate).get(), "Settings now chooses this Mac")
+        let libraryChosen = try XCTUnwrap(try library.providerEngine?(.translate, .anthropic).get()
+                                              as? any SendingEngine)
+        XCTAssertEqual(libraryChosen.model.id, "claude-haiku-5-5")
+        // Its With menus offer the same engines.
+        XCTAssertEqual(library.engineChoices?(.translate).map(\.title), ["On This Mac", "Claude Haiku 5.5"])
+        XCTAssertEqual(library.offersEngineChoice?(.translate), true)
+        let chosen = try XCTUnwrap(try services.providerEngine?(.translate, .anthropic).get() as? any SendingEngine)
+        XCTAssertEqual(chosen.model.id, "claude-haiku-5-5")
+
+        await session.shutdown()
+
+        XCTAssertNil(session.requestEngines, "Gone with the library")
+        withExtendedLifetime(environment) {}
+    }
+
+    func testASessionOpenedBeforeItIsGivenWhatToAskWithSendsNothingToACloudModel() async throws {
+        let configuration = try makeIsolatedSession()
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: configuration.preferencesSuite))
+        let session = CaptureSession(preferences: CapturePreferences(defaults: defaults),
+                                     clipboardReader: SessionClipboard())
+        addTeardownBlock { await session.shutdown() }
+        await session.initialize(testSessionID: configuration.id)
+
+        // Wrapped once its library is open: the library opened with nothing to ask with.
+        let environment = AppEnvironment(captureSession: session)
+
+        XCTAssertNil(session.requestEngines)
+        let services = try XCTUnwrap(session.quickAccessServices, "The library is open")
+        XCTAssertNil(services.requestEngine, "Every request is made on this Mac")
+        XCTAssertNil(services.engineChoices, "No With menu is offered")
+        XCTAssertNil(services.offersEngineChoice)
+        let library = try XCTUnwrap(session.libraryResultColumnServices(preferences: nil, announce: { _ in }))
+        XCTAssertNil(library.requestEngine, "The library makes every request on this Mac too")
+        XCTAssertNil(library.providerEngine)
+        XCTAssertNil(library.engineChoices, "Nor does it offer a With menu")
+        XCTAssertNil(library.offersEngineChoice)
+        XCTAssertNil(services.providerEngine)
+        withExtendedLifetime(environment) {}
+    }
+
+    func testClearingSavedResultsRemovesThemAndHasWhatShowedThemForgetThem() async throws {
+        let (session, recognizer, image) = try await makeSessionWithAnImage()
+        let derivedText = try XCTUnwrap(session.derivedText)
+        let clearing = try XCTUnwrap(session.savedResults)
+        var heard = 0
+        session.onSavedResultsCleared = { heard += 1 }
+        derivedText.extractText(from: image, keepingLineBreaks: true)
+        try await started(recognizer, 0).send(.started(GenerationInfo(engine: "On this Mac", model: "test")),
+                                              .delta("Quarterly plan due Friday"), .finished(.completed))
+        await waitUntil("the text is saved") {
+            if case .saved? = derivedText.outcome(for: image, operation: .extractText) { true } else { false }
+        }
+        await session.existingImages?.refreshCount()
+        XCTAssertEqual(session.existingImages?.remaining, 0, "Its text is kept")
+        // The library's row says the image's text, as search keeps it.
+        func rowText() throws -> String {
+            let row = try XCTUnwrap(session.libraryWorkspace?.entries.first { $0.ref.itemID == image.itemID },
+                                    "The image's row is there")
+            return row.snippet ?? ""
+        }
+        await session.libraryWorkspace?.reload()
+        let shown = try rowText()
+        XCTAssertTrue(shown.contains("Quarterly plan"), shown)
+
+        clearing.start()
+
+        await waitUntil("it cleared") { clearing.phase == .cleared(1) }
+        XCTAssertNil(derivedText.outcome(for: image, operation: .extractText), "What it made doesn't show")
+        let kept = await derivedText.savedResult(for: image, operation: .extractText)
+        XCTAssertNil(kept)
+        XCTAssertEqual(derivedText.clearedResults, 1)
+        XCTAssertEqual(heard, 1, "Quick access hears it")
+        XCTAssertEqual(session.existingImages?.remaining, 1, "Counted again, the image has no text kept")
+        let row = try rowText()
+        XCTAssertFalse(row.contains("Quarterly plan"), "Nor does its row say it: \(row)")
+        // Asked for again, the image is read again.
+        derivedText.extractTextUnlessMade(from: image, keepingLineBreaks: true)
+        _ = try await started(recognizer, 1)
+    }
+
+    /// A session whose library recognizes text with a recognizer the test drives, holding one image just copied.
+    private func makeSessionWithAnImage() async throws -> (CaptureSession, ScriptedRecognizer, ContentRef) {
+        let configuration = try makeIsolatedSession()
+        let clipboard = SessionClipboard()
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: configuration.preferencesSuite))
+        let recognizer = ScriptedRecognizer()
+        let session = CaptureSession(preferences: CapturePreferences(defaults: defaults), clipboardReader: clipboard,
+                                     recognizer: recognizer)
+        addTeardownBlock { await session.shutdown() }
+        await session.initialize(testSessionID: configuration.id)
+        clipboard.copies = [[CapturedRepresentation(typeIdentifier: "public.png",
+                                                    bytes: try Self.screenshot(["Synthetic notes"]))]]
+        clipboard.changeCount += 1
+        try await SearchTestSupport.waitUntil { session.recent.count == 1 }
+        return (session, recognizer, try XCTUnwrap(session.recent.first?.history))
+    }
+
+    /// The recognizer's `index`th source, once its job has started reading it.
+    private func started(_ recognizer: ScriptedRecognizer, _ index: Int) async throws -> ControlledSource {
+        await waitUntil("source \(index) is read") { (recognizer.source(index)?.startCount ?? 0) > 0 }
+        return try XCTUnwrap(recognizer.source(index))
+    }
+
     /// A PNG of `lines` in dark grey on white, drawn with Core Text.
     private static func screenshot(_ lines: [String]) throws -> Data {
         let context = try XCTUnwrap(CGContext(data: nil, width: 1400, height: 700, bitsPerComponent: 8, bytesPerRow: 0,
@@ -617,6 +837,45 @@ final class CaptureSessionTests: XCTestCase {
         CGImageDestinationAddImage(destination, image, nil)
         XCTAssertTrue(CGImageDestinationFinalize(destination))
         return data as Data
+    }
+
+    func testANewImageIsRecognizedWhereExtractTextAutomaticallyIsOnUntilItIsTurnedOff() async throws {
+        let configuration = try makeIsolatedSession()
+        let clipboard = SessionClipboard()
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: configuration.preferencesSuite))
+        let recognizer = ScriptedRecognizer()
+        let session = CaptureSession(preferences: CapturePreferences(defaults: defaults), clipboardReader: clipboard,
+                                     recognizer: recognizer)
+        let preferences = QuickAccessPreferences(defaults: defaults)
+        let environment = AppEnvironment(captureSession: session, quickAccessPreferences: preferences)
+        await session.initialize(testSessionID: configuration.id)
+        func copy(_ type: String, _ bytes: Data) async throws {
+            let count = session.recent.count
+            clipboard.copies.append([CapturedRepresentation(typeIdentifier: type, bytes: bytes)])
+            clipboard.changeCount += 1
+            try await SearchTestSupport.waitUntil { session.recent.count == count + 1 }
+        }
+
+        // While Extract text automatically is off, an image's text is recognized only when asked.
+        try await copy("public.png", Data([1, 2, 3]))
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertNil(recognizer.source(0))
+        // Turned on, an image copied is read in the background, in the layout Settings gives; a text isn't.
+        preferences.keepsLineBreaks = false
+        preferences.extractsTextAutomatically = true
+        try await copy("public.utf8-plain-text", Data("Plain note".utf8))
+        try await copy("public.png", Data([1, 2, 4]))
+        try await SearchTestSupport.waitUntil { (recognizer.source(0)?.startCount ?? 0) > 0 }
+        let background = try XCTUnwrap(recognizer.source(0))
+        XCTAssertEqual(recognizer.layouts, [false])
+        let image = try XCTUnwrap(session.recent.first?.history)
+        XCTAssertEqual(session.derivedText?.job(for: image, operation: .extractText)?.priority, .automatic)
+
+        // Turned off, what it started stops.
+        preferences.extractsTextAutomatically = false
+
+        XCTAssertTrue(background.wasCancelled)
+        withExtendedLifetime(environment) {}
     }
 
     func testTextCopiedInAnotherLanguageIsTranslatedWhereTranslateAutomaticallyIsOn() async throws {
@@ -693,8 +952,8 @@ final class CaptureSessionTests: XCTestCase {
             clipboard.changeCount += 1
         }
 
-        // Text, even text that reads as a link, isn't a link to load.
-        copy([("public.utf8-plain-text", "https://example.com/written")])
+        // Text with a link among other words isn't a link to load.
+        copy([("public.utf8-plain-text", "See https://example.com/written for the details")])
         try await SearchTestSupport.waitUntil { session.recent.count == 1 }
         try await Task.sleep(for: .milliseconds(200))
         var requested = await loader.requested
@@ -703,8 +962,40 @@ final class CaptureSessionTests: XCTestCase {
         let address = "https://example.com/copied"
         copy([("public.url", address), ("public.utf8-plain-text", address)])
         try await SearchTestSupport.waitUntil { await loader.requested == [address] }
+        // So is text that is one web address and nothing else, as a web page's copy button gives a link.
+        let written = "https://example.com/written"
+        copy([("public.utf8-plain-text", "  \(written)\n")])
+        try await SearchTestSupport.waitUntil { await loader.requested == [address, written] }
         requested = await loader.requested
-        XCTAssertEqual(requested, [address])
+        XCTAssertEqual(requested, [address, written])
+        XCTAssertEqual(session.recent.first?.kind, .url)
+        await session.shutdown()
+    }
+
+    func testATextLinkCopiedBeforeTheLibraryCountsThemStaysTextAndLoadsNothing() async throws {
+        let configuration = try makeIsolatedSession()
+        let clipboard = SessionClipboard()
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: configuration.preferencesSuite))
+        // As if the library began to count text links after this copy.
+        defaults.set(Date(timeIntervalSinceNow: 3_600), forKey: CapturePreferences.textLinksSinceKey)
+        let session = CaptureSession(preferences: CapturePreferences(defaults: defaults), clipboardReader: clipboard)
+        let loader = FakeLinkLoader()
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("Keeptide-earlier-links-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        session.linkPreviews = LinkPreviewCenter(loader: loader, store: LinkPreviewStore(directory: directory),
+                                                 isEnabled: { true })
+        await session.initialize(testSessionID: configuration.id)
+
+        clipboard.copies.append([CapturedRepresentation(typeIdentifier: "public.utf8-plain-text",
+                                                        bytes: Data("https://example.com/earlier".utf8))])
+        clipboard.changeCount += 1
+        try await SearchTestSupport.waitUntil { session.recent.count == 1 }
+        try await Task.sleep(for: .milliseconds(200))
+
+        XCTAssertEqual(session.recent.first?.kind, .text)
+        let requested = await loader.requested
+        XCTAssertEqual(requested, [])
         await session.shutdown()
     }
 

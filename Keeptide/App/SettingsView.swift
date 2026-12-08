@@ -228,7 +228,16 @@ struct SettingsView: View {
             }
 
             Section("Text Recognition") {
-                engine("TextRecognitionEngine", named: "Text recognition engine")
+                Toggle(isOn: $preferences.extractsTextAutomatically) {
+                    Text("Extract text automatically")
+                    Text("Recognizes text in new images on this Mac, so it's ready and searchable. When off, text is "
+                        + "extracted only when you ask.")
+                }
+                .accessibilityIdentifier("ExtractTextAutomaticallyToggle")
+                if let existingImages = model.existingImages {
+                    ExistingImagesRow(recognition: existingImages)
+                }
+                engine(.extractText, identifier: "TextRecognitionEngine", named: "Text recognition engine")
                 Picker("Line breaks", selection: $preferences.keepsLineBreaks) {
                     Text("Keep Line Breaks").tag(true)
                     Text("Join Lines into Paragraphs").tag(false)
@@ -260,7 +269,11 @@ struct SettingsView: View {
                         + "text is translated only when you ask.")
                 }
                 .accessibilityIdentifier("TranslateAutomaticallyToggle")
-                engine("TranslationEngine", named: "Translation engine")
+                if translationEngineIsCloudModel {
+                    Text("Automatic translation runs on this Mac. Cloud models are used only when you ask.")
+                        .foregroundStyle(.secondary)
+                }
+                engine(.translate, identifier: "TranslationEngine", named: "Translation engine")
                 LabeledContent {
                     Button("Manage in System Settings…") { ai.manageLanguages() }
                         .help("Opens Language & Region, where Translation Languages… downloads and removes languages.")
@@ -274,30 +287,79 @@ struct SettingsView: View {
                         .foregroundStyle(.secondary)
                 } else {
                     ForEach(ai.languages) { row in
-                        LabeledContent(row.name, value: row.status)
-                            .accessibilityElement(children: .ignore)
-                            .accessibilityAddTraits(.isStaticText)
-                            .accessibilityLabel(row.spokenName)
+                        if row.offersDownload {
+                            // The name says what the row needs, as a row without Download… does; the button is its
+                            // own element, which says whose languages it downloads.
+                            LabeledContent {
+                                HStack(spacing: 8) {
+                                    Text(row.status).accessibilityHidden(true)
+                                    let download = FailureAction.downloadLanguages(row.pair)
+                                    Button(download.title) { ai.download(row) }
+                                        .help(download.help)
+                                        .accessibilityLabel("Download \(row.name)")
+                                        .accessibilityInputLabels(["Download", "Download \(row.name)"])
+                                }
+                            } label: {
+                                Text(row.name).accessibilityLabel(row.spokenName)
+                            }
+                        } else {
+                            LabeledContent(row.name, value: row.status)
+                                .accessibilityElement(children: .ignore)
+                                .accessibilityAddTraits(.isStaticText)
+                                .accessibilityLabel(row.spokenName)
+                        }
                     }
                 }
             } header: {
                 Text("Translation")
             }
+
+            if let cloudModels = model.cloudModels {
+                CloudModelsSection(model: cloudModels,
+                                   translationTarget: ai.target.map { Locale.Language(identifier: $0.code) },
+                                   keepsLineBreaks: preferences.keepsLineBreaks)
+                CloudPrivacySection(model: cloudModels)
+            }
+
+            if let savedResults = model.savedResults {
+                Section {
+                    SavedResultsRow(clearing: savedResults)
+                } header: {
+                    Text("Saved Results")
+                } footer: {
+                    Text(SavedResultsWords.footer)
+                        .foregroundStyle(.secondary)
+                }
+            }
         }
         .formStyle(.grouped)
+        .cloudModelsPage(model.cloudModels)
         .task { await ai.refresh() }
+        // Over the Settings window, the system asks to download a row's languages.
+        .languageDownload(ai.languageDownload) { [ai] download in Task { await ai.languageDownloadEnded(download) } }
+        .task(id: model.existingImages.map(ObjectIdentifier.init)) { await model.existingImages?.refreshCount() }
         .onChange(of: preferences.fixedTranslationTarget) { Task { await ai.refresh() } }
         .onChange(of: preferences.translationTarget) { Task { await ai.refresh() } }
     }
 
-    /// The engine a capability uses: this Mac's own, the only one for now. VoiceOver reads it as the language rows
-    /// read, what it is and then which.
-    private func engine(_ identifier: String, named name: String) -> some View {
-        LabeledContent("Engine", value: "On This Mac")
-            .accessibilityElement(children: .ignore)
-            .accessibilityAddTraits(.isStaticText)
-            .accessibilityLabel("\(name), On This Mac")
-            .accessibilityIdentifier(identifier)
+    /// Whether Translation's Engine menu names a cloud model. Automatic translation doesn't use one.
+    private var translationEngineIsCloudModel: Bool {
+        if case .cloud? = model.cloudModels?.engine(for: .translate).choice { true } else { false }
+    }
+
+    /// The engine a capability uses: a menu of this Mac and the cloud models set up, once a provider has a key, and
+    /// until then this Mac's own, which VoiceOver reads as the language rows read, what it is and then which.
+    @ViewBuilder
+    private func engine(_ task: DerivedTextOperation, identifier: String, named name: String) -> some View {
+        if let cloudModels = model.cloudModels, let menu = cloudModels.engineMenu(for: task) {
+            EngineMenu(task: task, spokenName: name, content: menu) { cloudModels.setEngine($0, for: task) }
+        } else {
+            LabeledContent("Engine", value: "On This Mac")
+                .accessibilityElement(children: .ignore)
+                .accessibilityAddTraits(.isStaticText)
+                .accessibilityLabel("\(name), On This Mac")
+                .accessibilityIdentifier(identifier)
+        }
     }
 
     private var cloudPage: some View {
@@ -345,21 +407,24 @@ struct SettingsView: View {
         )
     }
 
-    /// Shows this process's current permission to send the paste keystroke.
+    /// Whether the current process is verified to send the paste keystroke, and how to open the system setup when not.
     private func directPasteSection(_ state: DirectPasteAccessState) -> some View {
         Section {
             LabeledContent("Paste into the app you were using") {
                 Text(Self.directPasteStatus(state))
                     .accessibilityIdentifier("DirectPasteStatus")
             }
-            if state == .off {
+            switch state {
+            case .off:
                 Button("Turn On Direct Paste…", action: model.directPaste.turnOn)
                     .accessibilityIdentifier("TurnOnDirectPasteButton")
+            case .on:
+                EmptyView()
             }
         } header: {
             Text("Direct Paste")
         } footer: {
-            Text("Return and a double click paste the selected clip into the app you were using. \(DirectPasteSettingsLocation.setupInstructions())")
+            Text(Self.directPasteFooter(model.directPaste.setup))
         }
     }
 
@@ -367,6 +432,25 @@ struct SettingsView: View {
         switch state {
         case .on: "On"
         case .off: "Off"
+        }
+    }
+
+    /// Where to allow Keeptide on this macOS, what the access is for, and what to do when a grant made for an earlier
+    /// build of Keeptide still shows but no longer applies.
+    static func directPasteFooter(_ setup: DirectPasteSetup) -> String {
+        let use = "Keeptide uses this access only to press ⌘C when you ask to copy a selection into Paste Queue, "
+            + "or ⌘V after you choose what to paste."
+        return switch setup {
+        case .accessibility, .deviceControl:
+            "Return and a double click paste the selected clip into the app you were using. This needs Keeptide "
+                + "turned on in \(setup.path), and takes effect once Keeptide reopens. \(use) If Keeptide is already on "
+                + "there but direct paste stays off, remove it from the list with −, add it again with +, and reopen "
+                + "Keeptide."
+        case .appProtectionOverride:
+            "Return and a double click paste the selected clip into the app you were using. Choose Turn On Direct "
+                + "Paste…, then in \(setup.path) add Keeptide with + and click Override System Protections. \(use) "
+                + "Keeptide stays in copy mode until macOS verifies this permission. If direct paste stays off, remove "
+                + "Keeptide from the list with −, add it again with +, and reopen Keeptide."
         }
     }
 
@@ -637,5 +721,124 @@ private struct StripPreview: View {
         return EllipticalGradient(stops: stops, center: .center, startRadiusFraction: 0, endRadiusFraction: 0.5)
             .frame(width: Self.light.width, height: Self.light.height)
             .position(x: Self.inset + Self.card.width / 2, y: Self.band.height / 2)
+    }
+}
+
+/// Settings › AI's line for the results the library keeps: Clear Saved Results…, which asks first, and what clearing
+/// came to.
+private struct SavedResultsRow: View {
+    let clearing: SavedResultsClearing
+    @State private var confirms = false
+
+    var body: some View {
+        // Side by side rather than labelled, so that VoiceOver names the button by what it does.
+        HStack {
+            Text(SavedResultsWords.status(clearing.phase))
+                .foregroundStyle(.secondary)
+                .accessibilityIdentifier("SavedResultsStatus")
+            Spacer()
+            Button(SavedResultsWords.clear) { confirms = true }
+                .disabled(clearing.phase == .clearing)
+                .accessibilityIdentifier("ClearSavedResultsButton")
+        }
+        .confirmationDialog(SavedResultsWords.confirmTitle, isPresented: $confirms) {
+            Button(SavedResultsWords.confirm, role: .destructive) { clearing.start() }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text(SavedResultsWords.confirmMessage)
+        }
+        // VoiceOver hears how it went.
+        .onChange(of: clearing.phase) { _, phase in
+            switch phase {
+            case .cleared, .failed: AccessibilityNotification.Announcement(SavedResultsWords.status(phase)).post()
+            case .idle, .clearing: break
+            }
+        }
+    }
+}
+
+/// What Settings › AI says of the results the library keeps, and of clearing them.
+enum SavedResultsWords {
+    static let clear = "Clear Saved Results…"
+    static let confirm = "Clear Saved Results"
+    static let confirmTitle = "Clear all saved results?"
+    static let confirmMessage = "The text read from images and the translations kept on this Mac are removed, and "
+        + "images can't be found by their text until it's read again. Clips and snippets aren't changed. This can't "
+        + "be undone."
+    static let footer = "Text read from images, and translations, are kept on this Mac beside the clips they were "
+        + "made from, so that they show at once and images can be found by their text."
+
+    static func status(_ phase: SavedResultsClearing.Phase) -> String {
+        switch phase {
+        case .idle: "Text read from images, and translations"
+        case .clearing: "Clearing…"
+        case .cleared(0): "There were no saved results."
+        case .cleared(1): "Cleared 1 saved result."
+        case .cleared(let count): "Cleared \(count.formatted()) saved results."
+        case .failed: "Saved results couldn't be cleared. Try again."
+        }
+    }
+}
+
+/// Settings › AI's line for the library's images without text: how many there are, and Recognize Existing Images…;
+/// or how far a run has got, with Pause or Resume, and Stop.
+private struct ExistingImagesRow: View {
+    let recognition: ExistingImageRecognition
+    @State private var confirms = false
+
+    var body: some View {
+        switch recognition.phase {
+        case .idle:
+            LabeledContent {
+                Button(ExistingImagesWords.recognize) { confirms = true }
+                    // Nothing is confirmed until they are counted, and nothing is read without any.
+                    .disabled((recognition.remaining ?? 0) == 0)
+                    .accessibilityIdentifier("RecognizeExistingImagesButton")
+            } label: {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(ExistingImagesWords.count(recognition.count))
+                    if recognition.stoppedEarly { Text(ExistingImagesWords.stoppedEarly) }
+                }
+                .foregroundStyle(.secondary)
+            }
+            .confirmationDialog(ExistingImagesWords.confirmTitle(recognition.remaining ?? 0),
+                                isPresented: $confirms) {
+                Button("Recognize") { recognition.start() }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text(ExistingImagesWords.confirmMessage)
+            }
+        case .running, .paused:
+            let progress = ExistingImagesWords.progress(recognition.phase, done: recognition.done,
+                                                        total: recognition.total)
+            let isPaused = recognition.phase == .paused(.person)
+            VStack(alignment: .leading, spacing: 6) {
+                Group {
+                    // Until the run has listed the images, it can't say how far it has got.
+                    if recognition.total == 0 {
+                        ProgressView()
+                    } else {
+                        ProgressView(value: Double(recognition.done), total: Double(recognition.total))
+                    }
+                }
+                .progressViewStyle(.linear)
+                .accessibilityLabel(ExistingImagesWords.progressLabel)
+                .accessibilityValue(progress)
+                HStack {
+                    // VoiceOver reads it as the bar's value.
+                    Text(progress)
+                        .foregroundStyle(.secondary)
+                        .accessibilityHidden(true)
+                    Spacer()
+                    // One button, so that the focus stays on it as it pauses and resumes.
+                    Button(isPaused ? "Resume" : "Pause") {
+                        if isPaused { recognition.resume() } else { recognition.pause() }
+                    }
+                    .help(isPaused ? ExistingImagesWords.resumeHelp : ExistingImagesWords.pauseHelp)
+                    Button("Stop") { recognition.stop() }
+                        .help(ExistingImagesWords.stopHelp)
+                }
+            }
+        }
     }
 }

@@ -289,34 +289,62 @@ final class PasteGuardTests: XCTestCase {
         XCTAssertEqual(granting.sent, [], "Reading the state sends nothing")
     }
 
-    func testSettingsLocationNamesTheListThisMacOSShows() {
-        XCTAssertEqual(DirectPasteSettingsLocation.path(macOSVersion: .init(majorVersion: 26, minorVersion: 9,
-                                                                            patchVersion: 0)),
-                       "System Settings › Privacy & Security › Accessibility")
-        XCTAssertEqual(DirectPasteSettingsLocation.path(macOSVersion: .init(majorVersion: 27, minorVersion: 2,
-                                                                            patchVersion: 0)),
-                       "System Settings › Privacy & Security › Device Control and Data Access")
-        XCTAssertEqual(DirectPasteSettingsLocation.path(macOSVersion: .init(majorVersion: 27, minorVersion: 3,
-                                                                            patchVersion: 0)),
-                       "System Settings › Privacy & Security › System & App Protection Override")
-        XCTAssertEqual(DirectPasteSettingsLocation.path(macOSVersion: .init(majorVersion: 28, minorVersion: 0,
-                                                                            patchVersion: 0)),
-                       "System Settings › Privacy & Security › System & App Protection Override")
+    func testSetupNamesTheListThisMacOSShows() {
+        func setup(_ major: Int, _ minor: Int) -> DirectPasteSetup {
+            DirectPasteSetup(OperatingSystemVersion(majorVersion: major, minorVersion: minor, patchVersion: 0))
+        }
+        XCTAssertEqual(setup(26, 4).path, "System Settings › Privacy & Security › Accessibility")
+        // macOS 27 renamed the same list Device Control and Data Access, and 27.3 System & App Protection Override.
+        XCTAssertEqual(setup(27, 0).path, "System Settings › Privacy & Security › Device Control and Data Access")
+        XCTAssertEqual(setup(27, 2).path, "System Settings › Privacy & Security › Device Control and Data Access")
+        XCTAssertEqual(setup(27, 3).path, "System Settings › Privacy & Security › System & App Protection Override")
+        XCTAssertEqual(setup(28, 0), .appProtectionOverride)
     }
 
-    func testSettingsGuidanceLimitsModernAccessWithoutRemovingAnExistingGrant() {
-        let modern = OperatingSystemVersion(majorVersion: 27, minorVersion: 3, patchVersion: 0)
-        XCTAssertEqual(DirectPasteSettingsLocation.setupInstructions(macOSVersion: modern), """
-            In System Settings › Privacy & Security › System & App Protection Override, select Keeptide when \
-            macOS asks, and choose only the apps you want Keeptide to paste into. If you have allowed Keeptide and \
-            Direct Paste still shows Off, quit and reopen Keeptide.
-            """)
+    func testTheStepsUseWhatThisMacOSShowsAndLeadToEveryApp() {
+        for setup in [DirectPasteSetup.accessibility, .deviceControl, .appProtectionOverride] {
+            // The list is named as System Settings names it, and every step list ends where a grant is seen.
+            XCTAssertTrue(setup.steps.contains { $0.contains("Privacy & Security › \(setup.listName)") }, "\(setup)")
+            XCTAssertEqual(setup.steps.last, "Quit and reopen Keeptide.")
+            // Against macOS's warnings: what the access is for.
+            XCTAssertTrue(setup.reassurance.contains("only to press ⌘C when you ask to copy a selection"), "\(setup)")
+            XCTAssertTrue(setup.reassurance.contains("⌘V after you choose what to paste"), "\(setup)")
+        }
+        // From 27.3 Keeptide is added with + and the verified system override is named exactly.
+        let override = DirectPasteSetup.appProtectionOverride
+        XCTAssertTrue(override.steps.contains { $0.contains("click + and choose Keeptide") })
+        XCTAssertTrue(override.steps.contains { $0.contains("Click Override System Protections") })
+    }
 
-        let legacy = OperatingSystemVersion(majorVersion: 27, minorVersion: 2, patchVersion: 0)
-        XCTAssertEqual(DirectPasteSettingsLocation.setupInstructions(macOSVersion: legacy), """
-            Allow Keeptide in System Settings › Privacy & Security › Device Control and Data Access. If you have \
-            allowed Keeptide and Direct Paste still shows Off, quit and reopen Keeptide.
-            """)
+    func testARequestNeverSubstitutesForVerifiedPermissionInThisOrANewService() async throws {
+        let (fixture, ref) = try await makeFixture()
+        let fake = FakeDirectPasteSystem()
+        fake.setup = .appProtectionOverride
+        fake.permitted = false
+        let paste = fixture.service(system: fake.system)
+
+        XCTAssertEqual(paste.accessState(), .off)
+        paste.requestDirectPasteAccess()
+        XCTAssertEqual(fake.accessRequests, 1)
+        XCTAssertEqual(paste.accessState(), .off)
+        let asked = await paste.execute(request(ref, paste.beginSession()))
+        XCTAssertEqual(asked, .copiedInstead(.notPermitted))
+        XCTAssertEqual(fixture.board.string(forType: .string), clip)
+        XCTAssertEqual(fake.sent, [])
+
+        // A newly constructed service over the same system state, as after reopening, still has no verified access.
+        let reopened = fixture.service(system: fake.system)
+        XCTAssertEqual(reopened.accessState(), .off)
+        XCTAssertEqual(reopened.availability(for: reopened.beginSession()), .copy(.notPermitted))
+        XCTAssertEqual(reopened.queueShortcutFallback(for: .textEdit), .notPermitted)
+        let afterReopen = await reopened.execute(request(ref, reopened.beginSession()))
+        XCTAssertEqual(afterReopen, .copiedInstead(.notPermitted))
+        XCTAssertEqual(fake.sent, [])
+        XCTAssertEqual(fake.accessRequests, 1, "Reading the state asks nothing")
+
+        // Only a fresh verified preflight turns it on.
+        fake.permitted = true
+        XCTAssertEqual(reopened.accessState(), .on)
     }
 
     func testUnresolvedKeyCopiesInstead() async throws {

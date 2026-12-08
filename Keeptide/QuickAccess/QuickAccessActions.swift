@@ -21,9 +21,10 @@ struct QuickAccessActions: Equatable {
     var hint: String?
 
     /// `availability` is what the session's checks found as the panel opened, nil without a library; `kind` is the
-    /// selected row's, nil with nothing selected. `takesText` says that Return takes text made of the clip, such as the text
-    /// recognized in an image, rather than the clip: that text is plain, so ⇧Return takes it the same way and has no
-    /// item of its own, and copying it is an item of its own. `resultName` names that text: "Text", or "Translation".
+    /// selected row's, nil with nothing selected. `takesText` says that Return takes text made of the clip, such as
+    /// the text recognized in an image, rather than the clip: that text is plain, so ⇧Return takes it the same way and
+    /// has no item of its own, and copying it is an item of its own. `resultName` names that text: "Text", or
+    /// "Translation".
     static func make(target: PasteTarget?, availability: DirectPasteAvailability?, kind: ContentKind?,
                      takesText: Bool = false, resultName: String = "Text") -> QuickAccessActions {
         var actions = QuickAccessActions(primaryTitle: takesText ? "Copy \(resultName)" : "Copy",

@@ -155,7 +155,7 @@ final class QuickAccessUITests: XCTestCase {
     }
 
     func testPreviewOverlaysTheStationaryStripAndItsCloseButtonDismissesOnlyThePreview() throws {
-        let app = launchKeeptide()
+        let (app, host) = openPanelWithHostInFront()
         _ = try openPanel(app)
         let panel = app.dialogs["KeeptideQuickAccessPanel"]
         let strip = stripElement(in: app)
@@ -163,8 +163,8 @@ final class QuickAccessUITests: XCTestCase {
         let preview = app.descendants(matching: .any)["QuickAccessPreview"]
         let closePreview = app.buttons["CloseQuickAccessPreview"]
 
-        app.searchFields["Quick access query"].typeKey(.downArrow, modifierFlags: [])
-        app.typeKey(.space, modifierFlags: [])
+        host.typeKey(.downArrow, modifierFlags: [])
+        host.typeKey(.space, modifierFlags: [])
 
         XCTAssertTrue(preview.waitForExistence(timeout: 5), app.debugDescription)
         XCTAssertTrue(closePreview.waitForExistence(timeout: 5), app.debugDescription)
@@ -176,7 +176,7 @@ final class QuickAccessUITests: XCTestCase {
         XCTAssertEqual(preview.frame.midX, strip.frame.midX, accuracy: 2, app.debugDescription)
         XCTAssertTrue(preview.frame.intersects(strip.frame), app.debugDescription)
 
-        closePreview.click()
+        clickInPanel(closePreview.frame, through: host)
 
         XCTAssertTrue(preview.waitForNonExistence(timeout: 5), app.debugDescription)
         XCTAssertTrue(panel.exists, app.debugDescription)
@@ -185,21 +185,21 @@ final class QuickAccessUITests: XCTestCase {
     }
 
     func testTranslationStaysInThePlainPreviewPositionOverTheSameSelectedCard() throws {
-        let app = launchKeeptide()
+        let (app, host) = openPanelWithHostInFront()
         let frames = try openPanel(app)
         let clip = clip("Synthetic alpha note", in: frames)
         XCTAssertTrue(clip.waitForExistence(timeout: 8))
         let strip = stripElement(in: app)
         let originalStrip = strip.frame
-        app.searchFields["Quick access query"].typeKey(.downArrow, modifierFlags: [])
+        host.typeKey(.downArrow, modifierFlags: [])
         let originalCard = clip.frame
         let originalSelection = selectedClip(in: frames)?.label
-        app.typeKey(.space, modifierFlags: [])
+        host.typeKey(.space, modifierFlags: [])
         let close = app.buttons["CloseQuickAccessPreview"]
         XCTAssertTrue(waitUntilHittable(close))
         let previewCorner = close.frame.origin
 
-        app.typeKey("t", modifierFlags: [.command])
+        host.typeKey("t", modifierFlags: [.command])
         let translation = app.descendants(matching: .any)["QuickAccessTranslation"].firstMatch
         XCTAssertTrue(translation.waitForExistence(timeout: 8), app.debugDescription)
         XCTAssertEqual(strip.frame, originalStrip)
@@ -211,10 +211,10 @@ final class QuickAccessUITests: XCTestCase {
         screenshot.lifetime = .keepAlways
         add(screenshot)
 
-        app.typeKey(.escape, modifierFlags: [])
+        host.typeKey(.escape, modifierFlags: [])
         XCTAssertTrue(translation.waitForNonExistence(timeout: 5))
         XCTAssertTrue(close.exists)
-        close.click()
+        clickInPanel(close.frame, through: host)
         XCTAssertTrue(close.waitForNonExistence(timeout: 5))
         XCTAssertEqual(strip.frame, originalStrip)
         XCTAssertEqual(clip.frame, originalCard)
@@ -224,7 +224,7 @@ final class QuickAccessUITests: XCTestCase {
     }
 
     func testClickingTheBandDismissesPreviewWithoutActivatingTheControlBeneathIt() throws {
-        let app = launchKeeptide()
+        let (app, host) = openPanelWithHostInFront()
         let frames = try openPanel(app)
         let panel = app.dialogs["KeeptideQuickAccessPanel"]
         let preview = app.descendants(matching: .any)["QuickAccessPreview"]
@@ -232,8 +232,8 @@ final class QuickAccessUITests: XCTestCase {
         let query = app.searchFields["Quick access query"]
         let selectedBeforePreview = selectedClip(in: frames)?.label
 
-        query.typeKey(.downArrow, modifierFlags: [])
-        app.typeKey(.space, modifierFlags: [])
+        host.typeKey(.downArrow, modifierFlags: [])
+        host.typeKey(.space, modifierFlags: [])
         XCTAssertTrue(preview.waitForExistence(timeout: 5), app.debugDescription)
 
         // The list switch at the band's top left is exposed beside the preview. The first click belongs to the preview
@@ -241,9 +241,7 @@ final class QuickAccessUITests: XCTestCase {
         let exposedMaxX = min(snippets.frame.maxX, preview.frame.minX)
         XCTAssertGreaterThan(exposedMaxX, snippets.frame.minX, app.debugDescription)
         let exposedX = (snippets.frame.minX + exposedMaxX) / 2
-        snippets.coordinate(withNormalizedOffset: CGVector(dx: 0, dy: 0))
-            .withOffset(CGVector(dx: exposedX - snippets.frame.minX, dy: snippets.frame.height / 2))
-            .click()
+        clickInPanel(CGRect(x: exposedX, y: snippets.frame.midY, width: 0, height: 0), through: host)
 
         XCTAssertTrue(preview.waitForNonExistence(timeout: 5), app.debugDescription)
         XCTAssertTrue(panel.exists, app.debugDescription)
@@ -410,20 +408,20 @@ final class QuickAccessUITests: XCTestCase {
     }
 
     func testShiftCommandTShowsTheTextInTheImageBesideItsPreview() throws {
-        let app = launchKeeptide(fakesTextRecognition: true)
+        let (app, host) = openPanelWithHostInFront(fakesTextRecognition: true)
         let frames = try openPanel(app)
         XCTAssertTrue(clip("Synthetic alpha note", in: frames).waitForExistence(timeout: 5), app.debugDescription)
         // Images only: the seeded picture is the one clip listed, and it is selected.
-        app.descendants(matching: .any)["QuickAccessFilterButton"].click()
+        clickInPanel(app.descendants(matching: .any)["QuickAccessFilterButton"].frame, through: host)
         let images = app.menuItems["Images"]
         XCTAssertTrue(images.waitForExistence(timeout: 5), app.debugDescription)
-        images.click()
+        clickInPanel(images.frame, through: host)
         XCTAssertTrue(clip("Synthetic alpha note", in: frames).waitForNonExistence(timeout: 5), app.debugDescription)
 
         let strip = stripElement(in: app)
         let originalStrip = strip.frame
         // To the panel, wherever its keys are after the filter menu.
-        app.typeKey("t", modifierFlags: [.command, .shift])
+        host.typeKey("t", modifierFlags: [.command, .shift])
 
         let column = app.descendants(matching: .any)["QuickAccessTextInImage"]
         XCTAssertTrue(column.waitForExistence(timeout: 8), app.debugDescription)
@@ -436,7 +434,7 @@ final class QuickAccessUITests: XCTestCase {
         XCTAssertTrue(app.buttons["QuickAccessKeepLineBreaks"].exists, app.debugDescription)
 
         // Escape closes the column first, and the preview stays.
-        app.typeKey(.escape, modifierFlags: [])
+        host.typeKey(.escape, modifierFlags: [])
         XCTAssertTrue(column.waitForNonExistence(timeout: 5), app.debugDescription)
         XCTAssertTrue(app.descendants(matching: .any)["QuickAccessPreview"].exists, app.debugDescription)
     }
@@ -625,12 +623,33 @@ final class QuickAccessUITests: XCTestCase {
         return (launchKeeptide(sessionID: sessionID), host)
     }
 
+    /// The floating panel takes keystrokes while the source app remains active. Sending a key to
+    /// Keeptide directly would first activate it and could dismiss the panel before the key arrives.
+    private func openPanelWithHostInFront(fakesTextRecognition: Bool = false) -> (XCUIApplication, XCUIApplication) {
+        let id = UUID()
+        let host = launchSystemTestHost(sessionID: id)
+        let app = launchKeeptide(sessionID: id, fakesTextRecognition: fakesTextRecognition, opensWithShortcut: true)
+        host.activate()
+        host.textFields["Synthetic input"].click()
+        XCTAssertEqual(NSWorkspace.shared.frontmostApplication?.bundleIdentifier, "io.github.insightprober.Keeptide.SystemTestHost")
+        host.typeKey("9", modifierFlags: [.command, .control, .option, .shift])
+        return (app, host)
+    }
+
+    private func clickInPanel(_ frame: CGRect, through host: XCUIApplication) {
+        let window = host.windows.firstMatch
+        window.coordinate(withNormalizedOffset: .zero)
+            .withOffset(CGVector(dx: frame.midX - window.frame.minX, dy: frame.midY - window.frame.minY))
+            .click()
+    }
+
     private func launchKeeptide(sessionID: UUID = UUID(), seedsSnippets: Bool = false,
-                                fakesTextRecognition: Bool = false, fakesLinkPreviews: Bool = false) -> XCUIApplication {
+                                fakesTextRecognition: Bool = false, fakesLinkPreviews: Bool = false,
+                                opensWithShortcut: Bool = false) -> XCUIApplication {
         continueAfterFailure = false
         let app = XCUIApplication()
-        app.launchArguments = ["--ui-testing", "--disable-global-hotkey", "--show-quick-access",
-                               "--capture-test-session", sessionID.uuidString, "--seed-synthetic-clips"]
+        app.launchArguments = ["--ui-testing", "--capture-test-session", sessionID.uuidString, "--seed-synthetic-clips"]
+            + (opensWithShortcut ? ["--synthetic-hotkey"] : ["--disable-global-hotkey", "--show-quick-access"])
             + (seedsSnippets ? ["--seed-synthetic-snippets"] : [])
             + (fakesTextRecognition ? ["--fake-text-recognition"] : [])
             + (fakesLinkPreviews ? ["--fake-link-previews"] : [])

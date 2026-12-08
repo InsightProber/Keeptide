@@ -34,4 +34,14 @@ final class CapturePreferences {
     func removeExclusion(_ bundleIdentifier: String) {
         excludedApplications.removeAll { $0 == Self.normalized(bundleIdentifier) }
     }
+
+    static let textLinksSinceKey = "links.textLinksSince"
+
+    /// When text that is one web address began to count as a link here: the first launch that asked, kept from then
+    /// on. A text link copied before it stays text, so that no page is loaded for what the history already held.
+    func textLinksSince(now: Date = Date()) -> Date {
+        if let since = defaults.object(forKey: Self.textLinksSinceKey) as? Date { return since }
+        defaults.set(now, forKey: Self.textLinksSinceKey)
+        return now
+    }
 }

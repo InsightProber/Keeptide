@@ -77,10 +77,24 @@ struct AnthropicMessagesSource: GenerationSource {
             return GenerationError(kind: .keyRejected, message: "Anthropic didn't accept your API key.")
         }
         if status == 402 || type == "billing_error" || (invalid && said.contains("credit balance")) {
-            return GenerationError(kind: .noCredit, message: "Your Anthropic account has no remaining credit.")
+            return GenerationError(kind: .noCredit, message: "Your Anthropic account has no remaining credit.",
+                                   accountPage: AccountPage(provider: .anthropic, kind: .billing))
         }
         if (invalid || limited) && said.contains("usage limit") {
-            return GenerationError(kind: .noCredit, message: "Your Anthropic account reached its spending limit.")
+            // Each limit says which it is. Only the one a person set for the organization is raised on its spend-limits
+            // page, as Anthropic's documentation says: a workspace's limit, and the tier's monthly cap, which a tier
+            // increase lifts, have no page here.
+            if said.contains("workspace") {
+                return GenerationError(kind: .noCredit, message: "Your Anthropic workspace reached its spending limit.")
+            }
+            if said.contains("monthly api usage threshold") {
+                return GenerationError(kind: .noCredit,
+                                       message: "Your Anthropic account reached its tier's monthly spending cap.")
+            }
+            let ownLimit = invalid && said.contains("specified api usage limit")
+            return GenerationError(kind: .noCredit, message: "Your Anthropic account reached its spending limit.",
+                                   accountPage: ownLimit ? AccountPage(provider: .anthropic, kind: .spendingLimits)
+                                       : nil)
         }
         if type == "permission_error" {
             let what = switch subject {
@@ -100,7 +114,7 @@ struct AnthropicMessagesSource: GenerationSource {
             return ProviderStream.tooLarge(request)
         }
         if limited {
-            return ProviderStream.rateLimited(retryAfter: retryAfter)
+            return ProviderStream.rateLimited(retryAfter: retryAfter, by: .anthropic)
         }
         if status == 529 || type == "overloaded_error" {
             return GenerationError(kind: .overloaded, message: "Claude is busy right now. Try again.")

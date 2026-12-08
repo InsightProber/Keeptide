@@ -1196,9 +1196,9 @@ enum QuickAccessRowContent {
         [applicationName, time(of: row.date)].compactMap { $0 }.joined(separator: " · ")
     }
 
-    /// How long before `now` the clip was copied, as a card says it: "Just now" under a minute (and for a clip
-    /// from a clock that ran ahead), then "2 min. ago", "Yesterday" and so on. Spoken, the units are whole words:
-    /// "2 minutes ago".
+    /// How long before `now` the clip was copied, or used from Keeptide where that came later, as a card says it:
+    /// "Just now" under a minute (and for a clip from a clock that ran ahead), then "2 min. ago", "Yesterday" and so
+    /// on. Spoken, the units are whole words: "2 minutes ago".
     nonisolated static func time(of date: Date, relativeTo now: Date = Date(), spoken: Bool = false,
                                  locale: Locale = WorkflowText.locale) -> String {
         guard now.timeIntervalSince(date) >= 60 else {

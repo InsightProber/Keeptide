@@ -6,6 +6,47 @@ import XCTest
 
 @MainActor
 final class CaptureClassificationTests: XCTestCase {
+    func testOnlyTextThatIsOneWebAddressIsALink() {
+        let longest = "https://example.com/" + String(repeating: "a", count: ContentKind.longestWebLink - 20)
+        for link in ["https://example.com", "HTTP://Example.com/a?b=c#d", "\nhttps://例子.测试/路径\t", longest] {
+            XCTAssertTrue(ContentKind.isWebLink(link), link)
+        }
+        for text in ["", "example.com", "https://", "mailto:someone@example.com", "https://example.com/a b",
+                     "https://example.com/a\u{7}", "https://example.com\nmore", "See https://example.com",
+                     longest + "a", "https://" + String(repeating: "é", count: ContentKind.longestWebLink)] {
+            XCTAssertFalse(ContentKind.isWebLink(text), String(text.prefix(40)))
+        }
+        // The text read is the first plain-text representation of a capture of one item that can hold a link.
+        typealias Entry = (place: Int, type: String, size: Int64)
+        func candidate(_ entries: [Entry], items: Int = 1) -> Entry? {
+            ContentKind.linkTextCandidate(entries, itemCount: items, place: \.place, type: \.type, byteCount: \.size)
+        }
+        let first = candidate([(2, "public.utf8-plain-text", 30), (0, "public.html", 30),
+                               (1, "public.utf16-plain-text", 60)])
+        XCTAssertEqual(first?.place, 1)
+        XCTAssertNil(candidate([(0, "public.utf8-plain-text", 30)], items: 2))
+        XCTAssertNil(candidate([(0, "public.utf8-plain-text", Int64(ContentKind.linkTextByteLimit) + 1)]))
+        XCTAssertNil(candidate([(0, "public.html", 30)]))
+        // Only the bytes the manifest describes are read.
+        let bytes = Data("https://example.com/kept".utf8)
+        let digest = ContentDigest.sha256(bytes)
+        XCTAssertEqual(ContentKind.linkText(bytes, typeIdentifier: "public.utf8-plain-text",
+                                            byteCount: Int64(bytes.count), digest: digest), "https://example.com/kept")
+        XCTAssertNil(ContentKind.linkText(bytes, typeIdentifier: "public.utf8-plain-text",
+                                          byteCount: Int64(bytes.count), digest: ContentDigest.sha256(Data())))
+        XCTAssertNil(ContentKind.linkText(bytes, typeIdentifier: "public.utf8-plain-text",
+                                          byteCount: Int64(bytes.count) + 1, digest: digest))
+        // A link's own type, an image or a file comes first; text alone is a link only by what it says.
+        let text = ["public.utf8-plain-text"]
+        XCTAssertEqual(ContentKind.classify(typeIdentifiers: text, hasLocalReference: false,
+                                            linkText: "https://example.com"), .url)
+        XCTAssertEqual(ContentKind.classify(typeIdentifiers: text, hasLocalReference: false), .text)
+        XCTAssertEqual(ContentKind.classify(typeIdentifiers: ["public.png"] + text, hasLocalReference: false,
+                                            linkText: "https://example.com"), .image)
+        XCTAssertEqual(ContentKind.classify(typeIdentifiers: text, hasLocalReference: true,
+                                            linkText: "https://example.com"), .file)
+    }
+
     func testUTF16FileURLsRemainLocalReferences() throws {
         let value = "file:///Synthetic/报告.txt"
         let littleEndian = try XCTUnwrap(value.data(using: .utf16LittleEndian))

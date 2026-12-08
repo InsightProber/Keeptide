@@ -129,6 +129,37 @@ final class AppLaunchTests: XCTestCase {
         XCTAssertTrue(environment.settingsModel.launchAtLogin === login)
     }
 
+    func testSettingsFirstReadOnceTheLibraryIsOpenRecognizesItsExistingImages() async throws {
+        let configuration = CaptureTestConfiguration(id: UUID())
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: configuration.preferencesSuite))
+        defaults.removePersistentDomain(forName: configuration.preferencesSuite)
+        addTeardownBlock {
+            defaults.removePersistentDomain(forName: configuration.preferencesSuite)
+            try? FileManager.default.removeItem(at: configuration.directory)
+            NSPasteboard(name: .init(configuration.pasteboardName)).releaseGlobally()
+        }
+        let session = CaptureSession(preferences: CapturePreferences(defaults: defaults))
+        await session.initialize(testSessionID: configuration.id)
+        let environment = AppEnvironment(
+            captureSession: session,
+            quickAccessPreferences: QuickAccessPreferences(defaults: defaults),
+            shortcutCoordinator: GlobalShortcutCoordinator(
+                preferences: GlobalShortcutPreferences(defaults: defaults),
+                shouldInstallHandler: false
+            ),
+            launchAtLogin: LaunchAtLoginModel(service: AppLaunchFakeLoginService()),
+            onboardingPreferences: OnboardingPreferences(defaults: defaults),
+            showLibrary: {}
+        )
+
+        XCTAssertNotNil(environment.settingsModel.existingImages)
+        XCTAssertTrue(environment.settingsModel.existingImages === session.existingImages)
+        XCTAssertNotNil(environment.settingsModel.savedResults)
+        XCTAssertTrue(environment.settingsModel.savedResults === session.savedResults)
+        XCTAssertNotNil(session.onSavedResultsCleared, "Quick access hears that saved results were cleared")
+        await session.shutdown()
+    }
+
     func testDoneOnlyCompletesTheWelcomeAndTheIsolatedStoreOpensWithTheSamePreferences() async throws {
         let configuration = CaptureTestConfiguration(id: UUID())
         let defaults = try XCTUnwrap(UserDefaults(suiteName: configuration.preferencesSuite))
@@ -154,8 +185,14 @@ final class AppLaunchTests: XCTestCase {
             showLibrary: { libraryShows += 1 }
         )
         XCTAssertNil(environment.settingsModel.lifecycle)
+        XCTAssertNil(environment.settingsModel.existingImages)
+        XCTAssertNil(environment.settingsModel.savedResults)
         XCTAssertFalse(environment.settingsModel.canExportLibrary)
         XCTAssertFalse(environment.canExportLibrary)
+        // Until the library opens, nothing says whether direct paste is on. The welcome, which may show before it
+        // does, says what Settings › General says.
+        XCTAssertNil(environment.settingsModel.directPaste.state)
+        XCTAssertTrue(environment.onboardingWindowController.directPaste === environment.settingsModel.directPaste)
 
         // Done only completes the welcome.
         XCTAssertTrue(onboarding.snapshot().needsCurrentOnboarding)
@@ -169,10 +206,23 @@ final class AppLaunchTests: XCTestCase {
         XCTAssertTrue(session.preferences === capture)
         XCTAssertTrue(session.isReady)
         XCTAssertNil(session.captureNotice)
+        // Once it opens, they say it.
+        XCTAssertNotNil(environment.settingsModel.directPaste.state)
+        XCTAssertEqual(environment.settingsModel.directPaste.state, environment.directPasteAccessState())
         XCTAssertNotNil(environment.settingsModel.lifecycle)
+        XCTAssertTrue(environment.settingsModel.existingImages === session.existingImages)
+        XCTAssertNotNil(environment.settingsModel.existingImages)
+        XCTAssertTrue(environment.settingsModel.savedResults === session.savedResults)
+        XCTAssertNotNil(environment.settingsModel.savedResults)
+        // Recognize Existing Images… reads in the layout Settings › AI gives as each image is read.
+        environment.quickAccessPreferences.keepsLineBreaks = false
+        XCTAssertFalse(session.keepsLineBreaks())
+        environment.quickAccessPreferences.keepsLineBreaks = true
+        XCTAssertTrue(session.keepsLineBreaks())
         XCTAssertTrue(environment.settingsModel.canExportLibrary)
         XCTAssertTrue(environment.canExportLibrary)
         await session.shutdown()
+        XCTAssertNil(environment.settingsModel.existingImages)
         XCTAssertNil(environment.settingsModel.lifecycle)
         XCTAssertFalse(environment.settingsModel.canExportLibrary)
     }
@@ -1042,6 +1092,13 @@ final class AppLaunchTests: XCTestCase {
         addTeardownBlock { settings.close() }
         XCTAssertTrue(settings.isVisible)
         XCTAssertNotNil(panel.onOpenLibrary)
+        // What a failed request to a cloud model offers opens it on its AI tab.
+        environment.settingsModel.selectedTab = .general
+        try XCTUnwrap(panel.onOpenAISettings)()
+        XCTAssertEqual(environment.settingsModel.selectedTab, .ai)
+        // An account's page opens in the browser; it isn't opened here.
+        XCTAssertNotNil(panel.onOpenAccountPage)
+        XCTAssertEqual(settingsMade, 1, "The same window")
     }
 
     func testQuickAccessSaysWhyNewCopiesAreNotKeptAndOffersNothingToTurnOn() async throws {
@@ -1367,7 +1424,7 @@ final class AppLaunchTests: XCTestCase {
         XCTAssertEqual(opens, 0)
         XCTAssertEqual(creates, 0)
         XCTAssertEqual(controller.state.list, .all)
-        // From Snippets, where ⌘[ would go back to All, the composition keeps the list too.
+        // From Snippets, where ⌘[ would go back to All, the key does nothing while an input method composes either.
         controller.state.setList(.snippets)
         XCTAssertTrue(window.performKeyEquivalent(with: try key(kVK_ANSI_LeftBracket, "[", modifiers: .command)))
         XCTAssertTrue(editor.hasMarkedText())
@@ -1491,6 +1548,15 @@ final class AppLaunchTests: XCTestCase {
         for action in ["undo:", "redo:", "performClose:"] {
             XCTAssertTrue(window.responds(to: NSSelectorFromString(action)), action)
         }
+    }
+
+    func testNoItemInTheMenuBarHasReturnOrEnter() {
+        // ⌘Return, and ⌘ with the keypad's Enter, answer the library column's question in its window, and are Return in
+        // quick access's strip. An item with either would be chosen by it from whichever window has the keys, and one
+        // that is off would take it from them all.
+        let keyed = keyedItems(in: ApplicationMenuBuilder.makeMainMenu(applicationName: "Keeptide"))
+        XCTAssertFalse(keyed.isEmpty)
+        XCTAssertEqual(keyed.filter { ["\r", "\u{3}"].contains($0.keyEquivalent) }.map(\.title), [])
     }
 
     func testTheMenuBarsKeysAreKnownByWhatTheyTypeWithCommand() async throws {
@@ -2514,6 +2580,26 @@ final class AppLaunchTests: XCTestCase {
         _ = try await startedSource(recognizer, 2)
     }
 
+    func testAnImageWithNoTextOffersToTryAgain() async throws {
+        let (controller, recognizer) = try await makeTextPanel()
+        let window = try XCTUnwrap(controller.window)
+        _ = try searchEditor(in: controller)
+        XCTAssertTrue(window.performKeyEquivalent(with: try key(kVK_ANSI_T, "T", modifiers: [.command, .shift])))
+        try await startedSource(recognizer, 0).send(.started(GenerationInfo(engine: "On this Mac")),
+                                                    .finished(.completed))
+        try await SearchTestSupport.waitUntil {
+            window.contentView?.layoutSubtreeIfNeeded()
+            return controller.state.textColumn == .noText
+        }
+
+        // ⌘K offers to try again, as for a recognition that failed.
+        let menu = try actionMenu(of: controller)
+        XCTAssertEqual(menu.items.first { $0.title == "Try Again" }?.isEnabled, true, "\(menu.items.map(\.title))")
+        // ⇧⌘T tries again.
+        XCTAssertTrue(window.performKeyEquivalent(with: try key(kVK_ANSI_T, "T", modifiers: [.command, .shift])))
+        _ = try await startedSource(recognizer, 1)
+    }
+
     func testCommandTShowsTheTranslationBesideTheTextAndCommandPeriodAndEscapeComeFirst() async throws {
         try requireANSICommandLayer()
         let translator = ScriptedTranslator()
@@ -2527,8 +2613,11 @@ final class AppLaunchTests: XCTestCase {
 
         XCTAssertTrue(controller.state.isPreviewExpanded)
         XCTAssertEqual(controller.state.resultColumn, .translation)
-        XCTAssertEqual(announced, ["\(TranslationColumnWords.title), on this Mac"])
+        // VoiceOver hears the column once it has read what it shows, named for what makes its text.
+        XCTAssertEqual(announced, [])
         let engine = try await startedTranslation(translator, 0)
+        try await SearchTestSupport.waitUntil { !announced.isEmpty }
+        XCTAssertEqual(announced, ["\(TranslationColumnWords.title), on this Mac"])
         engine.send(.started(GenerationInfo(engine: "On this Mac")), .delta("翻译"))
         try await SearchTestSupport.waitUntil {
             window.contentView?.layoutSubtreeIfNeeded()
@@ -2638,12 +2727,16 @@ final class AppLaunchTests: XCTestCase {
         XCTAssertEqual(preferences.translationTarget, "de")
         XCTAssertEqual(preferences.fixedTranslationTarget, "ja")
         XCTAssertEqual(controller.state.translationTarget, Locale.Language(identifier: "ja-JP"))
-        // Whether the card moved to is translated automatically is read as the panel opens.
+        // Whether the card moved to is translated automatically, or has its text recognized, is read as the panel
+        // opens.
         XCTAssertFalse(controller.state.translatesAutomatically)
+        XCTAssertFalse(controller.state.extractsTextAutomatically)
         controller.close()
         preferences.translatesAutomatically = true
+        preferences.extractsTextAutomatically = true
         controller.show()
         XCTAssertTrue(controller.state.translatesAutomatically)
+        XCTAssertTrue(controller.state.extractsTextAutomatically)
     }
 
     func testOptionCommandTOffersTheLanguagesToTranslateIntoAndSaysWhatEachNeeds() async throws {
@@ -2842,7 +2935,7 @@ final class AppLaunchTests: XCTestCase {
         controller.state.select(textRow.id)
         XCTAssertTrue(window.performKeyEquivalent(with: try key(kVK_ANSI_T, "t", modifiers: [.command, .option])))
         XCTAssertEqual(languageMenus, 1, "A text's opens")
-        // A composition keeps the key: nothing opens, and the composition stays.
+        // While an input method composes, the key does nothing: nothing opens, and the composition stays.
         editor.setMarkedText("ni", selectedRange: NSRange(location: 2, length: 0),
                              replacementRange: NSRange(location: NSNotFound, length: 0))
         XCTAssertTrue(window.performKeyEquivalent(with: try key(kVK_ANSI_T, "t", modifiers: [.command, .option])))
@@ -4895,6 +4988,19 @@ final class AppLaunchTests: XCTestCase {
     /// lists the other three from the least used, clip 9, to the most used, clip 11, beside the newest clip.
     private static let wingUses = ["clip 11": 4, "clip 10": 3, "clip 9": 2, "clip 1": 5]
 
+    func testAClipUsedFromKeeptideLeadsTheBandWithTheTimeOfItsUse() async throws {
+        // clip 5, copied before five newer clips, was used from Keeptide a minute ago, once: it is no frequent clip.
+        let (controller, _, _) = try await showPanelWithFrequentClips(Self.wingTitles, uses: ["clip 5": 1],
+                                                                      usesPlaceRecentClips: true)
+        let state = controller.state
+
+        XCTAssertEqual(state.selection.frequentCount, 0)
+        XCTAssertEqual(state.selection.rows.prefix(3).map(\.title), ["clip 5", "clip 0", "clip 1"])
+        XCTAssertEqual(state.selection.selectedRow?.title, "clip 5")
+        let shown = try XCTUnwrap(state.selection.selectedRow?.date)
+        XCTAssertEqual(shown.timeIntervalSinceNow, -60, accuracy: 30)
+    }
+
     func testOpeningWithFrequentClipsCentresTheNewestClip() async throws {
         let (controller, _, _) = try await showPanelWithFrequentClips(Self.wingTitles, uses: Self.wingUses)
         let state = controller.state
@@ -5185,7 +5291,8 @@ final class AppLaunchTests: XCTestCase {
         try await recordUses(of: "clip 3", times: 2, in: harness)
         let preferences = try makePreferences(.medium, showsFrequent: true)
         let controller = try makePanel(over: harness, pasteboard: board, visibleFrame: Self.wingScreen,
-                                       usage: LocalUsageStore(controller: harness.controller), preferences: preferences)
+                                       usage: FrequentUsesOnly(store: LocalUsageStore(controller: harness.controller)),
+                                       preferences: preferences)
         addTeardownBlock { controller.close() }
         let state = controller.state
 
@@ -5310,7 +5417,7 @@ final class AppLaunchTests: XCTestCase {
         let metrics = StripLayout.metrics(for: .medium, visibleWidth: narrow.width, showsFrequentClips: true)
         XCTAssertEqual((0...2).map { StripLayout.recentShownWhole(metrics, frequentCount: $0) }, [0, 0, 0])
         let controller = try makePanel(over: harness, pasteboard: board, visibleFrame: narrow,
-                                       usage: LocalUsageStore(controller: harness.controller),
+                                       usage: FrequentUsesOnly(store: LocalUsageStore(controller: harness.controller)),
                                        preferences: try makePreferences(.medium, showsFrequent: true))
         addTeardownBlock { controller.close() }
 
@@ -5331,9 +5438,9 @@ final class AppLaunchTests: XCTestCase {
             try await insertClips(Self.wingTitles, recentTimeline: true, into: harness)
             for (title, times) in uses { try await recordUses(of: title, times: times, in: harness) }
             try await harness.consumer.synchronize()
+            let usage = FrequentUsesOnly(store: LocalUsageStore(controller: harness.controller))
             let controller = try makePanel(over: harness, pasteboard: board,
-                                           visibleFrame: NSRect(x: 0, y: 0, width: width, height: 900),
-                                           usage: LocalUsageStore(controller: harness.controller),
+                                           visibleFrame: NSRect(x: 0, y: 0, width: width, height: 900), usage: usage,
                                            preferences: try makePreferences(.medium, showsFrequent: true))
             controller.show()
             defer { controller.close() }
@@ -5367,7 +5474,7 @@ final class AppLaunchTests: XCTestCase {
         let items = try await insertClips(Self.wingTitles, recentTimeline: true, into: harness)
         for (title, times) in Self.wingUses { try await recordUses(of: title, times: times, in: harness) }
         let controller = try makePanel(over: harness, pasteboard: board, visibleFrame: Self.wingScreen,
-                                       usage: LocalUsageStore(controller: harness.controller),
+                                       usage: FrequentUsesOnly(store: LocalUsageStore(controller: harness.controller)),
                                        preferences: try makePreferences(.medium, showsFrequent: true))
         controller.show()
         addTeardownBlock { controller.close() }
@@ -5743,11 +5850,36 @@ final class AppLaunchTests: XCTestCase {
         XCTAssertTrue(window.attachedSheet === sheet)
         controller.windowDidResignKey(Notification(name: NSWindow.didResignKeyNotification, object: window))
         XCTAssertTrue(controller.isSessionOpen)
+        // The sheet is answered first, as the system's question about downloading languages is: neither the shortcut
+        // nor a click beside the band takes the panel, and the sheet with it, off screen.
+        controller.toggle()
+        XCTAssertTrue(controller.isSessionOpen)
+        XCTAssertTrue(window.isVisible)
+        window.contentView?.layoutSubtreeIfNeeded()
+        settleLayout()
+        let band = try bandRect(in: window)
+        try click(at: NSPoint(x: band.midX, y: band.minY - 10), in: window)
+        XCTAssertTrue(controller.isSessionOpen)
+        // Closed all the same, as by Close All, the panel shows again with the shortcut, and the sheet with it.
+        controller.close()
+        XCTAssertFalse(window.isVisible)
+        controller.toggle()
+        XCTAssertTrue(controller.isSessionOpen)
+        XCTAssertTrue(window.isVisible)
 
         window.endSheet(sheet)
         try await SearchTestSupport.waitUntil { window.attachedSheet == nil }
         controller.windowDidResignKey(Notification(name: NSWindow.didResignKeyNotification, object: window))
         XCTAssertFalse(controller.isSessionOpen)
+    }
+
+    func testWithoutASheetTheShortcutClosesThePanelItShows() async throws {
+        let (controller, _) = try await makePanelWithClips(["synthetic clip"], shown: true)
+        XCTAssertTrue(controller.isSessionOpen)
+        controller.toggle()
+        XCTAssertFalse(controller.isSessionOpen)
+        controller.toggle()
+        XCTAssertTrue(controller.isSessionOpen)
     }
 
     func testThePanelHidesBeforeTheKeystrokeWithoutEndingItsSession() async throws {
@@ -5828,6 +5960,1086 @@ final class AppLaunchTests: XCTestCase {
         XCTAssertEqual(QuickAccessEscapePolicy.action(hasMarkedText: true, hasResultColumn: true,
                                                       isPreviewExpanded: true, hasQuery: false),
                        .cancelComposition)
+    }
+
+    func testEscapeCancelsAColumnsQuestionBeforeClosingTheColumnAndAfterAReview() {
+        XCTAssertEqual(QuickAccessEscapePolicy.action(hasMarkedText: false, hasQuestion: true, hasResultColumn: true,
+                                                      isPreviewExpanded: true, hasQuery: false),
+                       .cancelQuestion)
+        XCTAssertEqual(QuickAccessEscapePolicy.action(hasMarkedText: false, hasCommandReview: true, hasQuestion: true,
+                                                      hasResultColumn: true, isPreviewExpanded: true, hasQuery: false),
+                       .cancelCommandReview)
+        XCTAssertEqual(QuickAccessEscapePolicy.action(hasMarkedText: true, hasQuestion: true, hasResultColumn: true,
+                                                      isPreviewExpanded: true, hasQuery: false),
+                       .cancelComposition)
+    }
+
+    func testReturnAnswersTheColumnsQuestionAndEscapeCancelsIt() async throws {
+        let suiteName = "AppLaunchTests.cloud.\(UUID().uuidString)"
+        addTeardownBlock { UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName) }
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        let connections = ProviderConnections(defaults: defaults,
+                                              keys: KeychainCredentialStore(keychain: KeychainStandIn()),
+                                              list: ProvidersStandIn().list)
+        _ = try await connections.keep(ProviderListing(key: APIKey("sk-ant-api03-synthetic-key-for-tests-only-AbCd"),
+                                                       provider: .anthropic, models: [], listed: Date()))
+        let cloud = SendingImageTranslator()
+        let (controller, _) = try await makeTextPanel(
+            newestIsImage: false,
+            consent: SendConsent(preferences: CloudModelPreferences(defaults: defaults), connections: connections),
+            requestEngine: { .success($0 == .translate ? cloud : nil) })
+        var announced: [String] = []
+        controller.announce = { announced.append($0) }
+        controller.perform(.showTranslation)
+        try await SearchTestSupport.waitUntil { controller.state.shownQuestion != nil }
+        // VoiceOver hears the column, named for the model chosen, then the question as it shows, once: both as the
+        // panel follows the state, just after it changes.
+        try await SearchTestSupport.waitUntil { announced.contains("Send this text to Anthropic?") }
+        XCTAssertEqual(announced.first, "Translation, with Claude Haiku 5.5")
+        XCTAssertEqual(announced.filter { $0 == "Send this text to Anthropic?" }.count, 1)
+
+        // ⌘K offers each of the question's controls first.
+        let menu = try actionMenu(of: controller)
+        XCTAssertEqual(Array(menu.items.prefix(3)).map(\.title),
+                       ["Send to Anthropic", "Don't Send", "Don't Ask Again for Text Sent to Anthropic"])
+        XCTAssertEqual(menu.items[0].keyEquivalent, "\r", "Return sends")
+        XCTAssertEqual(menu.items.filter { $0.keyEquivalent == "\r" }.count, 1, "Return does only that")
+        XCTAssertEqual(menu.items[2].state, .on)
+        menu.performActionForItem(at: 2)
+        XCTAssertFalse(controller.state.keepsAnswer)
+        XCTAssertEqual(try actionMenu(of: controller).items[2].state, .off)
+
+        // Escape cancels the question and leaves the column open, offering to translate.
+        controller.perform(.escape)
+
+        XCTAssertNil(controller.state.shownQuestion)
+        XCTAssertEqual(controller.state.resultColumn, .translation)
+        controller.perform(.translate(into: nil))
+        try await SearchTestSupport.waitUntil { controller.state.shownQuestion != nil }
+        XCTAssertNil(cloud.text.request(0), "Nothing was sent")
+
+        // Return sends it, as its default button does.
+        controller.perform(.primary)
+
+        _ = try await startedTranslation(cloud.text, 0)
+        XCTAssertNil(controller.state.shownQuestion)
+    }
+
+    func testAColumnShowingWhatACloudModelMadeIsSaidWithTheModelsName() async throws {
+        let translator = ScriptedTranslator()
+        let (controller, _) = try await makeTextPanel(newestIsImage: false, translator: translator)
+        let ref = try XCTUnwrap(controller.state.selection.selectedRow?.ref)
+        _ = try await DerivedTextStore(controller: try XCTUnwrap(textPanelHarness).controller).save(
+            GenerationSnapshot(phase: .finished(.completed),
+                               info: GenerationInfo(engine: "Claude Haiku 5.5", model: "claude-haiku-5-5"),
+                               texts: [.main: "Traduction synthétique."],
+                               usage: GenerationUsage(inputTokens: 12_000, outputTokens: 1_800)),
+            for: DerivedTextRequest(source: ref, operation: .translate, targetLanguage: "fr"))
+        var announced: [String] = []
+        controller.announce = { announced.append($0) }
+
+        // Settings chooses this Mac for the task now.
+        controller.perform(.showTranslation)
+
+        // VoiceOver hears the column once it has read what it shows, named for what made it.
+        try await SearchTestSupport.waitUntil { !announced.isEmpty }
+        XCTAssertEqual(announced, ["Translation, with Claude Haiku 5.5"])
+        XCTAssertEqual(controller.state.translationColumnResult?.text, "Traduction synthétique.")
+        XCTAssertNil(translator.request(0))
+        // The subtitle says what made it and what that took.
+        let content = try XCTUnwrap(controller.window?.contentView)
+        let subtitle = { (element: NSObject) in
+            self.text(of: element) == "Translated with Claude Haiku 5.5, 13,800 tokens, about $0.002"
+        }
+        let elements = try swiftUIAccessibilityElements(in: content) { $0.contains(where: subtitle) }
+        XCTAssertTrue(elements.contains(where: subtitle), "\(elements.compactMap { self.text(of: $0) })")
+    }
+
+    func testATranslationWhoseLanguagesArentDownloadedAsksOverThePanelAndTranslatesOnceTheyAre() async throws {
+        try requireANSICommandLayer()
+        let translator = ScriptedTranslator()
+        translator.script(languages: ["en-US", "zh-Hans-CN"], statuses: [("en", "zh-Hans-CN", .needsDownload)])
+        let (controller, _) = try await makeTextPanel(newestIsImage: false, translator: translator,
+                                                      textBody: "The quarterly plan is due on Friday.",
+                                                      preferences: try makePreferences(.medium))
+        let pair = TranslationPair(source: Locale.Language(identifier: "en"),
+                                   target: Locale.Language(identifier: "zh-Hans-CN"))
+        let missing = GenerationError(kind: .languageNotDownloaded,
+                                      message: "To translate from English to Chinese (Simplified) on this Mac, download both languages.",
+                                      pair: pair)
+        controller.perform(.showTranslation)
+        try await startedTranslation(translator, 0).end(throwing: missing)
+        try await SearchTestSupport.waitUntil { controller.state.translationColumn?.languagesToDownload == pair }
+        // Asked, the person downloads both languages. The stand-in never reaches the system's sheet.
+        translator.asked = { translator.script(languages: ["en-US", "zh-Hans-CN"]) }
+
+        // ⌘K offers Download… after Try Again. The band asks, and once the languages are downloaded, the translation
+        // is made.
+        let menu = try actionMenu(of: controller)
+        let titles = menu.items.map(\.title)
+        let tryAgain = try XCTUnwrap(titles.firstIndex(of: "Try Again"), "\(titles)")
+        XCTAssertEqual(titles[tryAgain + 1], "Download…")
+        XCTAssertEqual(menu.items[tryAgain + 1].toolTip,
+                       "Asks macOS to download English and Chinese (Simplified) for translating on this Mac.")
+        menu.performActionForItem(at: tryAgain + 1)
+
+        _ = try await startedTranslation(translator, 1)
+        XCTAssertEqual(translator.downloadsAsked.count, 1)
+        XCTAssertTrue(translator.downloadsAsked.first?.source.isSameLanguage(as: pair.source) == true)
+        XCTAssertTrue(translator.downloadsAsked.first?.target.isSameLanguage(as: pair.target) == true)
+        XCTAssertNil(controller.state.languageDownload)
+        // The column offered it too, beside why it failed: a failure again shows it again.
+        try await startedTranslation(translator, 1).end(throwing: missing)
+        try await SearchTestSupport.waitUntil { controller.state.translationColumn?.languagesToDownload == pair }
+        let content = try XCTUnwrap(controller.window?.contentView)
+        let button = { (element: NSObject) in self.text(of: element) == "Download…" }
+        let elements = try swiftUIAccessibilityElements(in: content) { $0.contains(where: button) }
+        XCTAssertNotNil(elements.first(where: button), "\(elements.compactMap { self.text(of: $0) })")
+    }
+
+    func testACloudTranslationOutOfCreditOffersTheAccountsBillingPage() async throws {
+        let panel = try await makeCloudPanel(.translate)
+        let (controller, cloud) = (panel.controller, panel.cloud)
+        var opened: [URL] = []
+        controller.onOpenAccountPage = { opened.append($0) }
+        controller.perform(.showTranslation)
+        let noCredit = GenerationError(kind: .noCredit, message: "Your Anthropic account has no remaining credit.",
+                                       accountPage: AccountPage(provider: .anthropic, kind: .billing))
+        try await startedTranslation(cloud.text, 0).end(throwing: noCredit)
+        try await SearchTestSupport.waitUntil { controller.state.translationColumn?.isFailed == true }
+        let billing = try XCTUnwrap(URL(string: "https://platform.claude.com/settings/billing"))
+
+        // ⌘K offers the account's billing page after Try Again, which opens in a browser.
+        let menu = try actionMenu(of: controller)
+        let titles = menu.items.map(\.title)
+        let tryAgain = try XCTUnwrap(titles.firstIndex(of: "Try Again"), "\(titles)")
+        XCTAssertEqual(titles[tryAgain + 1], "Open Billing")
+        menu.performActionForItem(at: tryAgain + 1)
+        XCTAssertEqual(opened, [billing])
+        // And the column, beside why it failed.
+        let content = try XCTUnwrap(controller.window?.contentView)
+        let button = { (element: NSObject) in self.text(of: element) == "Open Billing" }
+        let elements = try swiftUIAccessibilityElements(in: content) { $0.contains(where: button) }
+        let pressed = try XCTUnwrap(elements.first(where: button), "\(elements.compactMap { self.text(of: $0) })")
+        AccessibilityTree.press(pressed)
+        XCTAssertEqual(opened, [billing, billing])
+        XCTAssertNil(cloud.text.request(1), "Nothing is sent again")
+    }
+
+    func testACloudTranslationThatFailedOffersSettingsBesideTryAgainAndInTheActionMenu() async throws {
+        let suiteName = "AppLaunchTests.cloud.\(UUID().uuidString)"
+        addTeardownBlock { UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName) }
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        let choices = CloudModelPreferences(defaults: defaults)
+        choices.remember(.text, to: .anthropic)
+        let connections = ProviderConnections(defaults: defaults,
+                                              keys: KeychainCredentialStore(keychain: KeychainStandIn()),
+                                              list: ProvidersStandIn().list)
+        _ = try await connections.keep(ProviderListing(key: APIKey("sk-ant-api03-synthetic-key-for-tests-only-AbCd"),
+                                                       provider: .anthropic, models: [], listed: Date()))
+        let cloud = SendingImageTranslator()
+        let translator = ScriptedTranslator()
+        let (controller, _) = try await makeTextPanel(
+            newestIsImage: false, translator: translator,
+            consent: SendConsent(preferences: choices, connections: connections),
+            requestEngine: { .success($0 == .translate ? cloud : nil) })
+        var opened = 0
+        controller.onOpenAISettings = { opened += 1 }
+        controller.perform(.showTranslation)
+        let rejected = GenerationError(kind: .keyRejected, message: "Anthropic didn't accept your API key.")
+        try await startedTranslation(cloud.text, 0).end(throwing: rejected)
+        try await SearchTestSupport.waitUntil { controller.state.translationColumn?.isFailed == true }
+
+        // ⌘K offers it after Try Again.
+        let menu = try actionMenu(of: controller)
+        let titles = menu.items.map(\.title)
+        let tryAgain = try XCTUnwrap(titles.firstIndex(of: "Try Again"), "\(titles)")
+        XCTAssertEqual(titles[tryAgain + 1], "Open Settings › AI")
+        menu.performActionForItem(at: tryAgain + 1)
+        XCTAssertEqual(opened, 1)
+        // And the column, beside why it failed.
+        let content = try XCTUnwrap(controller.window?.contentView)
+        let button = { (element: NSObject) in self.text(of: element) == "Open Settings › AI" }
+        let elements = try swiftUIAccessibilityElements(in: content) { $0.contains(where: button) }
+        let pressed = try XCTUnwrap(elements.first(where: button), "\(elements.compactMap { self.text(of: $0) })")
+        AccessibilityTree.press(pressed)
+        XCTAssertEqual(opened, 2)
+
+        // Where the provider isn't available, ⌘K makes it on this Mac instead, this once.
+        controller.perform(.translate(into: nil))
+        let region = GenerationError(kind: .regionUnavailable, message: "Anthropic isn't available in your region.")
+        try await startedTranslation(cloud.text, 1).end(throwing: region)
+        try await SearchTestSupport.waitUntil {
+            guard case .failed(let error, _)? = controller.state.translationColumn else { return false }
+            return error == region
+        }
+        let regionMenu = try actionMenu(of: controller)
+        let regionTitles = regionMenu.items.map(\.title)
+        let retry = try XCTUnwrap(regionTitles.firstIndex(of: "Try Again"), "\(regionTitles)")
+        XCTAssertEqual(regionTitles[retry + 1], "Use on This Mac")
+        regionMenu.performActionForItem(at: retry + 1)
+        _ = try await startedTranslation(translator, 0)
+        XCTAssertNil(cloud.text.request(2))
+    }
+
+    func testACloudTranslationTurnedAwayForTooManyRequestsWaitsAsLongAsTheProviderAsked() async throws {
+        let clock = TestClock(Date(timeIntervalSinceReferenceDate: 800_000_000))
+        let panel = try await makeCloudPanel(.translate, now: { clock.now })
+        let (controller, cloud) = (panel.controller, panel.cloud)
+        var said: [String] = []
+        controller.announce = { said.append($0) }
+        controller.perform(.showTranslation)
+        try await startedTranslation(cloud.text, 0).end(throwing: tooManyRequests(waiting: 20))
+        try await SearchTestSupport.waitUntil { controller.state.translationColumn?.isFailed == true }
+
+        // ⌘K's Try Again says how long is left, and waits.
+        let menu = try actionMenu(of: controller)
+        let tryAgain = try XCTUnwrap(menu.items.first { $0.title.hasPrefix("Try Again") },
+                                     "\(menu.items.map(\.title))")
+        XCTAssertEqual(tryAgain.title, "Try Again in 0:20")
+        XCTAssertFalse(tryAgain.isEnabled)
+        // ⌘T, and Try Again in the column, send nothing before then: VoiceOver hears how long is left.
+        clock.now += 5
+        controller.perform(.showTranslation)
+        controller.perform(.translate(into: nil))
+        XCTAssertEqual(said.suffix(2), ["Try again in 15 seconds", "Try again in 15 seconds"])
+        XCTAssertEqual(controller.state.translationColumn?.isFailed, true, "Nothing started")
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertNil(cloud.text.request(1))
+
+        // Once it may help, ⌘T tries again, and ⌘K offers it.
+        clock.now += 15
+        XCTAssertEqual(try actionMenu(of: controller).items.first { $0.title == "Try Again" }?.isEnabled, true)
+        controller.perform(.showTranslation)
+        _ = try await startedTranslation(cloud.text, 1)
+    }
+
+    func testACloudRecognitionTurnedAwayForTooManyRequestsWaitsAsLongAsTheProviderAsked() async throws {
+        let clock = TestClock(Date(timeIntervalSinceReferenceDate: 800_000_000))
+        let panel = try await makeCloudPanel(.extractText, now: { clock.now })
+        let (controller, cloud) = (panel.controller, panel.cloud)
+        var said: [String] = []
+        controller.announce = { said.append($0) }
+        controller.perform(.showTextInImage)
+        try await startedSource(cloud.recognizer, 0).end(throwing: tooManyRequests(waiting: 90))
+        try await SearchTestSupport.waitUntil {
+            if case .failed? = controller.state.textColumn { true } else { false }
+        }
+
+        let menu = try actionMenu(of: controller)
+        let tryAgain = try XCTUnwrap(menu.items.first { $0.title.hasPrefix("Try Again") },
+                                     "\(menu.items.map(\.title))")
+        XCTAssertEqual(tryAgain.title, "Try Again in 1:30")
+        XCTAssertFalse(tryAgain.isEnabled)
+        // ⇧⌘T, and Try Again in the column, send nothing before then.
+        controller.perform(.showTextInImage)
+        controller.perform(.extractText)
+        XCTAssertEqual(said.suffix(2), ["Try again in 1 minute, 30 seconds", "Try again in 1 minute, 30 seconds"])
+        if case .failed? = controller.state.textColumn {} else { XCTFail("Nothing started") }
+        // So does Extract Text With the model that turned it away.
+        said = []
+        controller.perform(.extractTextWith(.cloud(.anthropic)))
+        XCTAssertTrue(said.contains("Try again in 1 minute, 30 seconds"), "\(said)")
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertNil(cloud.recognizer.source(1))
+        // Closed, the column opens on the wait, and says how long is left with its name, once.
+        controller.perform(.closeResultColumn)
+        said = []
+        controller.perform(.extractTextWith(.cloud(.anthropic)))
+        try await SearchTestSupport.waitUntil { said.contains { $0.hasSuffix(". Try again in 1 minute, 30 seconds") } }
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(said.filter { $0.contains("Try again in") }.count, 1, "\(said)")
+        XCTAssertNil(cloud.recognizer.source(1))
+
+        clock.now += 90
+        controller.perform(.extractText)
+        _ = try await startedSource(cloud.recognizer, 1)
+    }
+
+    func testAColumnClosedAfterTooManyRequestsOpensAgainOnTheWaitAndSendsNothing() async throws {
+        let clock = TestClock(Date(timeIntervalSinceReferenceDate: 800_000_000))
+        let panel = try await makeCloudPanel(.translate, now: { clock.now })
+        let (controller, cloud) = (panel.controller, panel.cloud)
+        var said: [String] = []
+        controller.announce = { said.append($0) }
+        controller.perform(.showTranslation)
+        try await startedTranslation(cloud.text, 0).end(throwing: tooManyRequests(waiting: 20))
+        try await SearchTestSupport.waitUntil { controller.state.translationColumn?.isFailed == true }
+        controller.perform(.closeResultColumn)
+        XCTAssertNil(controller.state.translationColumnRef)
+        said = []
+
+        // Opened again, the column shows why, and how long is left; nothing is sent, and opening it doesn't beep.
+        controller.perform(.showTranslation)
+
+        try await SearchTestSupport.waitUntil { controller.state.translationColumn?.isFailed == true }
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertNil(cloud.text.request(1))
+        XCTAssertFalse(said.contains { $0.hasPrefix("Try again in") }, "No beep: \(said)")
+        // VoiceOver hears, with the column's name, how long is left.
+        try await SearchTestSupport.waitUntil { said.contains { $0.hasSuffix(". Try again in 20 seconds") } }
+        XCTAssertEqual(controller.state.tooSoonToTranslate(into: nil), .seconds(20))
+        // So do Translate With the model that waits, and the language menu's language that failed, saying it once.
+        let failed = try XCTUnwrap(controller.state.translationColumn?.askedLanguage)
+        var shown: NSMenu?
+        controller.presentLanguageMenu = { menu, _, _ in shown = menu }
+        let chooseFailed = {
+            controller.openLanguageMenu()
+            guard let menu = shown, let index = menu.items.firstIndex(where: { $0.state == .on }) else {
+                return XCTFail("The language menu checks the language")
+            }
+            menu.performActionForItem(at: index)
+        }
+        for ask in [{ controller.perform(.translateWith(.cloud(.anthropic))) }, chooseFailed] {
+            controller.perform(.closeResultColumn)
+            said = []
+            ask()
+            try await SearchTestSupport.waitUntil { said.contains { $0.hasSuffix(". Try again in 20 seconds") } }
+            try await Task.sleep(for: .milliseconds(100))
+            XCTAssertEqual(said.filter { $0.contains("Try again in") }.count, 1, "\(said)")
+        }
+        XCTAssertEqual(controller.state.translationColumn?.askedLanguage, failed)
+        XCTAssertNil(cloud.text.request(1))
+        // Once the time has come, ⌘T sends it again.
+        clock.now += 20
+        controller.perform(.showTranslation)
+        _ = try await startedTranslation(cloud.text, 1)
+    }
+
+    func testWithTheEngineThatWasTurnedAwayWaitsAndAnotherEngineGoes() async throws {
+        let clock = TestClock(Date(timeIntervalSinceReferenceDate: 800_000_000))
+        let panel = try await makeCloudPanel(.translate, now: { clock.now })
+        let (controller, cloud) = (panel.controller, panel.cloud)
+        var said: [String] = []
+        controller.announce = { said.append($0) }
+        controller.perform(.showTranslation)
+        try await startedTranslation(cloud.text, 0).end(throwing: tooManyRequests(waiting: 20))
+        try await SearchTestSupport.waitUntil { controller.state.translationColumn?.isFailed == true }
+
+        // Translate With the model that turned it away asks for the same request.
+        controller.perform(.translateWith(.cloud(.anthropic)))
+
+        XCTAssertEqual(said.last, "Try again in 20 seconds")
+        XCTAssertEqual(controller.state.translationColumn?.isFailed, true, "Nothing started")
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertNil(cloud.text.request(1))
+        // Another engine is a new request, which goes. What it ends with doesn't end the model's wait.
+        controller.perform(.translateWith(.onThisMac))
+        try await startedTranslation(panel.translator, 0).end(throwing: GenerationError(kind: .engineUnavailable,
+                                                                                    message: "Synthetic failure."))
+        try await SearchTestSupport.waitUntil {
+            if case .failed(let error, _)? = controller.state.translationColumn {
+                error.message == "Synthetic failure."
+            } else { false }
+        }
+        said = []
+        controller.perform(.translateWith(.cloud(.anthropic)))
+        XCTAssertEqual(said.last, "Try again in 20 seconds")
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertNil(cloud.text.request(1))
+        clock.now += 20
+        controller.perform(.translateWith(.cloud(.anthropic)))
+        _ = try await startedTranslation(cloud.text, 1)
+    }
+
+    func testTranslateWithOnAClosedColumnAsksForTheLanguageItsWaitWasToldFor() async throws {
+        let clock = TestClock(Date(timeIntervalSinceReferenceDate: 800_000_000))
+        let panel = try await makeCloudPanel(.translate, now: { clock.now })
+        let (controller, cloud) = (panel.controller, panel.cloud)
+        controller.state.restoreTranslationTarget(nil, fixed: "fr")
+        controller.perform(.showTranslation)
+        try await startedTranslation(cloud.text, 0).end(throwing: tooManyRequests(waiting: 600))
+        try await SearchTestSupport.waitUntil { controller.state.translationColumn?.isFailed == true }
+        // German, from ⌘K's Translate To, fails otherwise; French stays the language Settings fixes.
+        controller.perform(.translate(into: "de"))
+        try await startedTranslation(cloud.text, 1).end(throwing: GenerationError(kind: .overloaded,
+                                                                                   message: "Claude is busy."))
+        try await SearchTestSupport.waitUntil {
+            if case .failed(let error, "de"?)? = controller.state.translationColumn { error.kind == .overloaded } else {
+                false
+            }
+        }
+        // Opened again, the panel's preview is closed: a column it opens reads what it shows before saying it.
+        controller.close()
+        controller.show()
+        try await SearchTestSupport.waitUntil { controller.state.selection.selectedRow != nil }
+        controller.state.restoreTranslationTarget(nil, fixed: "fr")
+        XCTAssertNil(controller.state.translationColumnRef)
+
+        // Translate With the model: German, as Try Again asks for it, goes; French, which waits, isn't what is asked
+        // for.
+        controller.perform(.translateWith(.cloud(.anthropic)))
+
+        _ = try await startedTranslation(cloud.text, 2)
+        XCTAssertEqual(cloud.text.request(2)?.target.languageCode, Locale.Language(identifier: "de").languageCode)
+    }
+
+    func testTheLanguageThatWasTurnedAwayWaitsAndAnotherLanguageGoes() async throws {
+        let clock = TestClock(Date(timeIntervalSinceReferenceDate: 800_000_000))
+        let panel = try await makeCloudPanel(.translate, now: { clock.now })
+        let (controller, cloud) = (panel.controller, panel.cloud)
+        var said: [String] = []
+        controller.announce = { said.append($0) }
+        controller.perform(.showTranslation)
+        try await startedTranslation(cloud.text, 0).end(throwing: tooManyRequests(waiting: 20))
+        try await SearchTestSupport.waitUntil { controller.state.translationColumn?.isFailed == true }
+        let failed = try XCTUnwrap(controller.state.translationColumn?.askedLanguage)
+
+        // The language that failed asks for the same request, from ⌘K's Translate To or the language menu.
+        controller.perform(.translate(into: failed))
+
+        XCTAssertEqual(said.last, "Try again in 20 seconds")
+        XCTAssertEqual(controller.state.translationColumn?.isFailed, true, "Nothing started")
+        // So does the language menu's, where it is checked.
+        var shown: NSMenu?
+        controller.presentLanguageMenu = { menu, _, _ in shown = menu }
+        controller.openLanguageMenu()
+        let menu = try XCTUnwrap(shown)
+        let checked = try XCTUnwrap(menu.items.firstIndex { $0.state == .on }, "\(menu.items.map(\.title))")
+        said = []
+        menu.performActionForItem(at: checked)
+        XCTAssertTrue(said.contains("Try again in 20 seconds"), "\(said)")
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertNil(cloud.text.request(1))
+        // Another language is a new request, which goes.
+        let other = failed.hasPrefix("fr") ? "de" : "fr"
+        controller.perform(.translate(into: other))
+        _ = try await startedTranslation(cloud.text, 1)
+    }
+
+    func testAModelChosenWithWaitsAfterThePanelOpensAgainAndThisMacGoes() async throws {
+        let clock = TestClock(Date(timeIntervalSinceReferenceDate: 800_000_000))
+        let panel = try await makeCloudPanel(.extractText, settingsChoosesCloud: false, now: { clock.now })
+        let (controller, cloud) = (panel.controller, panel.cloud)
+        var said: [String] = []
+        controller.announce = { said.append($0) }
+        controller.perform(.extractTextWith(.cloud(.anthropic)))
+        try await startedSource(cloud.recognizer, 0).end(throwing: tooManyRequests(waiting: 600))
+        try await SearchTestSupport.waitUntil {
+            if case .failed? = controller.state.textColumn { true } else { false }
+        }
+        // Opened again, the panel sends the image's requests where Settings does: to this Mac.
+        controller.close()
+        controller.show()
+        try await SearchTestSupport.waitUntil { controller.state.selection.selectedRow?.kind == .image }
+        // Shown again, its Try Again goes where Settings sends it, to this Mac, which doesn't wait: nothing counts down.
+        controller.state.showResultColumn(.text)
+        try await SearchTestSupport.waitUntil {
+            if case .failed? = controller.state.textColumn { true } else { false }
+        }
+        guard case .failed(let before)? = controller.state.textColumn else { return XCTFail("The failure shows") }
+        XCTAssertNil(before.notBefore)
+        controller.perform(.closeResultColumn)
+        said = []
+
+        // Extract Text With the model that turned it away waits, and the column opens on why, saying with its name
+        // how long is left, once.
+        controller.perform(.extractTextWith(.cloud(.anthropic)))
+
+        XCTAssertNotNil(controller.state.textColumnRef, "The column shows why")
+        try await SearchTestSupport.waitUntil { said.contains { $0.hasSuffix(". Try again in 10 minutes") } }
+        XCTAssertEqual(said.filter { $0.contains("Try again in") }.count, 1, "\(said)")
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertNil(cloud.recognizer.source(1))
+        // Chosen for the clip, the model is what Try Again asks for now: the column counts down beside it.
+        guard case .failed(let shown)? = controller.state.textColumn else { return XCTFail("The failure shows") }
+        XCTAssertEqual(shown.notBefore, Date(timeIntervalSinceReferenceDate: 800_000_600))
+        XCTAssertEqual(shown.shownMessage, "Too many requests.")
+        // This Mac, chosen with With, goes at once.
+        controller.perform(.extractTextWith(.onThisMac))
+        _ = try await startedSource(panel.recognizer, 0)
+        XCTAssertNil(cloud.recognizer.source(1))
+    }
+
+    func testAModelChosenToTranslateWaitsAfterThePanelOpensAgainAndThisMacGoes() async throws {
+        let clock = TestClock(Date(timeIntervalSinceReferenceDate: 800_000_000))
+        let panel = try await makeCloudPanel(.translate, settingsChoosesCloud: false, now: { clock.now })
+        let (controller, cloud) = (panel.controller, panel.cloud)
+        var said: [String] = []
+        controller.announce = { said.append($0) }
+        controller.perform(.translateWith(.cloud(.anthropic)))
+        try await startedTranslation(cloud.text, 0).end(throwing: tooManyRequests(waiting: 600))
+        try await SearchTestSupport.waitUntil { controller.state.translationColumn?.isFailed == true }
+        // Opened again, the panel sends the clip's requests where Settings does: to this Mac.
+        controller.close()
+        controller.show()
+        try await SearchTestSupport.waitUntil { controller.state.selection.selectedRow != nil }
+        XCTAssertNil(controller.state.translationColumnRef)
+        // Shown again, its Try Again goes where Settings sends it, to this Mac, which doesn't wait: nothing counts down.
+        controller.state.showResultColumn(.translation)
+        try await SearchTestSupport.waitUntil { controller.state.translationColumn?.isFailed == true }
+        guard case .failed(let before, _)? = controller.state.translationColumn else {
+            return XCTFail("The failure shows")
+        }
+        XCTAssertNil(before.notBefore)
+        controller.perform(.closeResultColumn)
+        said = []
+
+        // Translate With the model that turned it away waits, and the column opens on why, saying with its name how
+        // long is left, once.
+        controller.perform(.translateWith(.cloud(.anthropic)))
+
+        XCTAssertNotNil(controller.state.translationColumnRef, "The column shows why")
+        try await SearchTestSupport.waitUntil { said.contains { $0.hasSuffix(". Try again in 10 minutes") } }
+        XCTAssertEqual(said.filter { $0.contains("Try again in") }.count, 1, "\(said)")
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertNil(cloud.text.request(1))
+        // Chosen for the clip, the model is what Try Again asks for now: the column counts down beside it.
+        guard case .failed(let shown, _)? = controller.state.translationColumn else {
+            return XCTFail("The failure shows")
+        }
+        XCTAssertEqual(shown.notBefore, Date(timeIntervalSinceReferenceDate: 800_000_600))
+        // This Mac, chosen with With, goes at once.
+        controller.perform(.translateWith(.onThisMac))
+        _ = try await startedTranslation(panel.translator, 0)
+        XCTAssertNil(cloud.text.request(1))
+    }
+
+    func testTranslatingAnImageOnThisMacReadsItHereWhileAModelWaits() async throws {
+        let clock = TestClock(Date(timeIntervalSinceReferenceDate: 800_000_000))
+        let panel = try await makeCloudPanel(.extractText, now: { clock.now })
+        let (controller, cloud) = (panel.controller, panel.cloud)
+        var said: [String] = []
+        controller.announce = { said.append($0) }
+        controller.perform(.showTextInImage)
+        try await startedSource(cloud.recognizer, 0).end(throwing: tooManyRequests(waiting: 600))
+        try await SearchTestSupport.waitUntil {
+            if case .failed? = controller.state.textColumn { true } else { false }
+        }
+        said = []
+
+        // With the model that turned reading it away, its translation waits for it: the translation column opens on
+        // why, saying with its name how long is left, once, and nothing is sent.
+        controller.perform(.translateWith(.cloud(.anthropic)))
+
+        try await SearchTestSupport.waitUntil { said.contains { $0.hasSuffix(". Try again in 10 minutes") } }
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(said.filter { $0.contains("Try again in") }.count, 1, "\(said)")
+        XCTAssertNil(cloud.recognizer.source(1))
+        XCTAssertNil(cloud.imageRequest(0))
+        XCTAssertNil(cloud.text.request(0))
+        try await SearchTestSupport.waitUntil {
+            if case .failed(let error, _)? = controller.state.translationColumn {
+                error.notBefore == Date(timeIntervalSinceReferenceDate: 800_000_600)
+            } else { false }
+        }
+        // On this Mac, the image is read here, and its text translated here: nothing waits for the model.
+        said = []
+        controller.perform(.translateWith(.onThisMac))
+
+        _ = try await startedSource(panel.recognizer, 0)
+        XCTAssertNil(cloud.recognizer.source(1))
+        XCTAssertFalse(said.contains { $0.contains("Try again in") }, "\(said)")
+    }
+
+    func testAHeldRequestOpeningTheColumnOnWorkUnderWaySaysItsWait() async throws {
+        let clock = TestClock(Date(timeIntervalSinceReferenceDate: 800_000_000))
+        let panel = try await makeCloudPanel(.extractText, now: { clock.now })
+        let (controller, cloud) = (panel.controller, panel.cloud)
+        var said: [String] = []
+        controller.announce = { said.append($0) }
+        controller.perform(.showTextInImage)
+        try await startedSource(cloud.recognizer, 0).end(throwing: tooManyRequests(waiting: 600))
+        try await SearchTestSupport.waitUntil {
+            if case .failed? = controller.state.textColumn { true } else { false }
+        }
+        // This Mac reads it meanwhile, and the column closes on its way.
+        controller.perform(.extractTextWith(.onThisMac))
+        _ = try await startedSource(panel.recognizer, 0)
+        controller.perform(.closeResultColumn)
+        said = []
+
+        // Extract Text With the model that waits: nothing is sent, this Mac's reading goes on, and the column opening
+        // on it says, with its name, how long is left of the model's wait, once.
+        controller.perform(.extractTextWith(.cloud(.anthropic)))
+
+        try await SearchTestSupport.waitUntil { said.contains { $0.hasSuffix(". Try again in 10 minutes") } }
+        XCTAssertEqual(said.filter { $0.contains("Try again in") }.count, 1, "\(said)")
+        XCTAssertNil(cloud.recognizer.source(1))
+    }
+
+    // The column counts down by this Mac's own clock, which these panels keep.
+
+    func testATranslationTurnedAwayForTooManyRequestsCountsDownBesideTryAgain() async throws {
+        let panel = try await makeCloudPanel(.translate)
+        let (controller, cloud) = (panel.controller, panel.cloud)
+        controller.perform(.showTranslation)
+        try await startedTranslation(cloud.text, 0).end(throwing: tooManyRequests(waiting: 600))
+        try await SearchTestSupport.waitUntil { controller.state.translationColumn?.isFailed == true }
+
+        let shown = try countdownShown(in: controller)
+
+        XCTAssertTrue(shown.texts.contains("Too many requests."), "\(shown.texts)")
+        XCTAssertFalse(shown.texts.contains(tooManyRequests(waiting: 600).message), "The countdown says how long")
+        XCTAssertEqual(shown.tryAgainIsEnabled, false, "Not until it may help")
+    }
+
+    func testATextRecognitionTurnedAwayForTooManyRequestsCountsDownBesideTryAgain() async throws {
+        let panel = try await makeCloudPanel(.extractText)
+        let (controller, cloud) = (panel.controller, panel.cloud)
+        controller.perform(.showTextInImage)
+        try await startedSource(cloud.recognizer, 0).end(throwing: tooManyRequests(waiting: 600))
+        try await SearchTestSupport.waitUntil {
+            if case .failed? = controller.state.textColumn { true } else { false }
+        }
+
+        let shown = try countdownShown(in: controller)
+
+        XCTAssertTrue(shown.texts.contains("Too many requests."), "\(shown.texts)")
+        XCTAssertFalse(shown.texts.contains(tooManyRequests(waiting: 600).message), "The countdown says how long")
+        XCTAssertEqual(shown.tryAgainIsEnabled, false, "Not until it may help")
+    }
+
+    func testTranslatingAgainTurnedAwayForTooManyRequestsCountsDownBesideTheTranslationKept() async throws {
+        let panel = try await makeCloudPanel(.translate)
+        let (controller, cloud) = (panel.controller, panel.cloud)
+        controller.perform(.showTranslation)
+        try await startedTranslation(cloud.text, 0).send(.started(GenerationInfo(engine: "Synthetic Cloud")),
+                                                         .delta("Synthetic translation"), .finished(.completed))
+        try await SearchTestSupport.waitUntil { controller.state.translationColumnText == "Synthetic translation" }
+        controller.perform(.translate(into: nil))
+        try await startedTranslation(cloud.text, 1).end(throwing: tooManyRequests(waiting: 600))
+        try await SearchTestSupport.waitUntil {
+            if case .failedAgain? = controller.state.translationColumn { true } else { false }
+        }
+
+        let shown = try countdownShown(in: controller)
+
+        XCTAssertEqual(shown.tryAgainIsEnabled, false, "Not until it may help, \(shown.texts)")
+    }
+
+    func testRecognizingAgainTurnedAwayForTooManyRequestsCountsDownBesideTheTextKept() async throws {
+        let panel = try await makeCloudPanel(.extractText)
+        let (controller, cloud) = (panel.controller, panel.cloud)
+        controller.perform(.showTextInImage)
+        try await startedSource(cloud.recognizer, 0).send(.started(GenerationInfo(engine: "Synthetic Cloud")),
+                                                          .delta("Synthetic text in image"), .finished(.completed))
+        try await SearchTestSupport.waitUntil { controller.state.textColumnText == "Synthetic text in image" }
+        controller.perform(.extractText)
+        try await startedSource(cloud.recognizer, 1).end(throwing: tooManyRequests(waiting: 600))
+        try await SearchTestSupport.waitUntil {
+            if case .failedAgain? = controller.state.textColumn { true } else { false }
+        }
+
+        let shown = try countdownShown(in: controller)
+
+        XCTAssertEqual(shown.tryAgainIsEnabled, false, "Not until it may help, \(shown.texts)")
+    }
+
+    func testACloudRecognitionThatFailedOffersSettingsBesideTryAgainAndInTheActionMenu() async throws {
+        let suiteName = "AppLaunchTests.cloud.\(UUID().uuidString)"
+        addTeardownBlock { UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName) }
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        let choices = CloudModelPreferences(defaults: defaults)
+        choices.remember(.image, to: .anthropic)
+        let connections = ProviderConnections(defaults: defaults,
+                                              keys: KeychainCredentialStore(keychain: KeychainStandIn()),
+                                              list: ProvidersStandIn().list)
+        _ = try await connections.keep(ProviderListing(key: APIKey("sk-ant-api03-synthetic-key-for-tests-only-AbCd"),
+                                                       provider: .anthropic, models: [], listed: Date()))
+        let cloud = SendingImageTranslator()
+        let (controller, _) = try await makeTextPanel(
+            consent: SendConsent(preferences: choices, connections: connections),
+            requestEngine: { .success($0 == .extractText ? cloud : nil) })
+        var opened = 0
+        controller.onOpenAISettings = { opened += 1 }
+        controller.perform(.showTextInImage)
+        let rejected = GenerationError(kind: .keyRejected, message: "Anthropic didn't accept your API key.")
+        try await startedSource(cloud.recognizer, 0).end(throwing: rejected)
+        try await SearchTestSupport.waitUntil {
+            if case .failed? = controller.state.textColumn { true } else { false }
+        }
+
+        let menu = try actionMenu(of: controller)
+        let titles = menu.items.map(\.title)
+        let tryAgain = try XCTUnwrap(titles.firstIndex(of: "Try Again"), "\(titles)")
+        XCTAssertEqual(titles[tryAgain + 1], "Open Settings › AI")
+        menu.performActionForItem(at: tryAgain + 1)
+        XCTAssertEqual(opened, 1)
+        let content = try XCTUnwrap(controller.window?.contentView)
+        let button = { (element: NSObject) in self.text(of: element) == "Open Settings › AI" }
+        let elements = try swiftUIAccessibilityElements(in: content) { $0.contains(where: button) }
+        AccessibilityTree.press(try XCTUnwrap(elements.first(where: button)))
+        XCTAssertEqual(opened, 2)
+    }
+
+    /// Settings › AI's answers, kept in a suite of the test's own, with Anthropic's synthetic key kept: answered
+    /// already for the kinds of content in `answered`.
+    private func consent(answered: [SentContent]) async throws -> SendConsent {
+        let suiteName = "AppLaunchTests.cloud.\(UUID().uuidString)"
+        addTeardownBlock { UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName) }
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        let choices = CloudModelPreferences(defaults: defaults)
+        for content in answered { choices.remember(content, to: .anthropic) }
+        let connections = ProviderConnections(defaults: defaults,
+                                              keys: KeychainCredentialStore(keychain: KeychainStandIn()),
+                                              list: ProvidersStandIn().list)
+        _ = try await connections.keep(ProviderListing(key: APIKey("sk-ant-api03-synthetic-key-for-tests-only-AbCd"),
+                                                       provider: .anthropic, models: [], listed: Date()))
+        return SendConsent(preferences: choices, connections: connections)
+    }
+
+    func testCommandKOffersExtractTextWithTheEnginesAPersonMayChoose() async throws {
+        try requireANSICommandLayer()
+        let cloud = SendingImageTranslator()
+        let (controller, recognizer) = try await makeTextPanel(
+            consent: try await consent(answered: [.image]),
+            engineChoices: { operation in [
+                RequestEngineOption(choice: .onThisMac, title: "On This Mac", isDefault: operation == .extractText),
+                RequestEngineOption(choice: .cloud(.anthropic), title: "Claude Haiku 5.5",
+                                    isDefault: operation == .translate),
+                RequestEngineOption(choice: .cloud(.openAI), title: "OpenAI", isDefault: false,
+                                    help: "Add an API key for OpenAI in Settings › AI."),
+            ] },
+            providerEngine: { _, provider in
+                provider == .anthropic ? .success(cloud) : .failure(ProviderConnections.noKey(for: provider))
+            })
+        func titles(_ menu: NSMenu) -> [String] { menu.items.map(\.title) }
+
+        // Each item that makes a request is followed by one that chooses where it goes, and Translate says where
+        // Settings sends it.
+        let closed = try actionMenu(of: controller)
+        let extract = try XCTUnwrap(titles(closed).firstIndex(of: "Extract Text"), "\(titles(closed))")
+        XCTAssertEqual(Array(titles(closed)[extract...].prefix(5)), [
+            "Extract Text", "Extract Text With", "Translate with Claude Haiku 5.5", "Translate With", "Translate To",
+        ])
+        let engines = try XCTUnwrap(closed.items[extract + 1].submenu)
+        XCTAssertEqual(titles(engines), ["On This Mac", "Claude Haiku 5.5", "OpenAI"])
+        XCTAssertEqual(engines.items.map(\.isEnabled), [true, true, false])
+        XCTAssertEqual(engines.items.map(\.state), [.on, .off, .off], "Settings reads images on this Mac")
+        XCTAssertEqual(engines.items[2].toolTip, "Add an API key for OpenAI in Settings › AI.")
+
+        engines.performActionForItem(at: 1)
+
+        XCTAssertNotNil(controller.state.textColumnRef, "The text shows beside the image")
+        let recognizing = try await startedSource(cloud.recognizer, 0)
+        // Beside the text, Extract Text says where it goes now.
+        XCTAssertTrue(titles(try actionMenu(of: controller)).contains("Extract Text with Claude Haiku 5.5"))
+        let region = GenerationError(kind: .regionUnavailable, message: "Anthropic isn't available in your region.")
+        recognizing.end(throwing: region)
+        try await SearchTestSupport.waitUntil { controller.state.textColumn?.offersTryAgain == true }
+        // Beside the text, it follows what sets the failure right.
+        let failed = try actionMenu(of: controller)
+        let retry = try XCTUnwrap(titles(failed).firstIndex(of: "Try Again"), "\(titles(failed))")
+        XCTAssertEqual(Array(titles(failed)[retry...].prefix(3)), ["Try Again", "Use on This Mac", "Extract Text With"])
+        let chosen = try XCTUnwrap(failed.items[retry + 2].submenu)
+        XCTAssertEqual(chosen.items.map(\.state), [.off, .on, .off], "Chosen for the image")
+        chosen.performActionForItem(at: 0)
+        _ = try await startedSource(recognizer, 0)
+        XCTAssertNil(cloud.recognizer.source(1))
+    }
+
+    func testChoosingAnEngineForAColumnThatShowsIsNotHeardAsItOpening() async throws {
+        let (controller, recognizer) = try await makeTextPanel()
+        var announced: [String] = []
+        controller.announce = { announced.append($0) }
+        let opened = TextColumnWords.spokenTitle(engine: .onThisMac)
+        controller.perform(.showTextInImage)
+        try await startedSource(recognizer, 0).send(.started(GenerationInfo(engine: "On this Mac")),
+                                                    .delta("Quarterly plan"), .finished(.completed))
+        try await SearchTestSupport.waitUntil { announced.contains(opened) }
+
+        controller.perform(.extractTextWith(.onThisMac))
+
+        try await startedSource(recognizer, 1).send(.started(GenerationInfo(engine: "On this Mac")),
+                                                    .delta("Quarterly plan"), .finished(.completed))
+        try await SearchTestSupport.waitUntil { controller.state.textColumn?.isRecognizing == false }
+        XCTAssertEqual(announced.filter { $0 == opened }.count, 1, "\(announced)")
+    }
+
+    func testTheTranslationsSubtitleOpensTheEnginesBelowItWhereACloudModelIsOffered() async throws {
+        let cloud = SendingImageTranslator()
+        let translator = ScriptedTranslator()
+        let thisMac = RequestEngineOption(choice: .onThisMac, title: "On This Mac", isDefault: true)
+        var offered = [thisMac, RequestEngineOption(choice: .cloud(.anthropic), title: "Claude Haiku 5.5",
+                                                    isDefault: false)]
+        let (controller, _) = try await makeTextPanel(
+            newestIsImage: false, translator: translator, consent: try await consent(answered: [.text]),
+            engineChoices: { _ in offered }, providerEngine: { _, _ in .success(cloud) })
+        let window = try XCTUnwrap(controller.window)
+        var shown: [(menu: NSMenu, point: NSPoint, view: NSView)] = []
+        controller.presentEngineMenu = { shown.append(($0, $1, $2)) }
+        controller.perform(.showTranslation)
+        _ = try await startedTranslation(translator, 0)
+        settleLayout()
+        let content = try XCTUnwrap(window.contentView)
+        func identified(_ identifier: String) -> (NSObject) -> Bool { { self.identifier(of: $0) == identifier } }
+        let elements = try swiftUIAccessibilityElements(in: content) {
+            $0.contains(where: identified("QuickAccessTranslationEngine"))
+        }
+        let subtitle = try XCTUnwrap(elements.first(where: identified("QuickAccessTranslationEngine")))
+        let column = try XCTUnwrap(controller.state.translationColumn)
+        XCTAssertEqual(text(of: subtitle), TranslationColumnWords.subtitle(for: column, engine: .onThisMac, usage: nil))
+        XCTAssertEqual(accessibility(subtitle, "accessibilityHelp") as? String, TranslationColumnWords.engineMenuHint)
+
+        press(subtitle)
+
+        let presented = try XCTUnwrap(shown.last)
+        XCTAssertEqual(presented.menu.items.map(\.title), ["On This Mac", "Claude Haiku 5.5"])
+        XCTAssertEqual(presented.menu.items.map(\.state), [.on, .off])
+        // The menu opens at the subtitle's lower left, as a pop-up menu does.
+        let frame = try XCTUnwrap(accessibilityFrame(of: subtitle))
+        let onScreen = window.convertPoint(toScreen: presented.view.convert(presented.point, to: nil))
+        XCTAssertEqual(onScreen.x, frame.minX, accuracy: 2)
+        XCTAssertEqual(onScreen.y, frame.minY, accuracy: 6)
+        // Choosing a model translates the text again with it.
+        presented.menu.performActionForItem(at: 1)
+        _ = try await startedTranslation(cloud.text, 0)
+        // Once only this Mac is offered, there is nothing to choose, wherever the subtitle was last.
+        offered = [thisMac]
+        controller.perform(.chooseEngine)
+        XCTAssertEqual(shown.count, 1)
+    }
+
+    func testTheTextsSubtitleOffersTheEnginesToReadTheImageWith() async throws {
+        let cloud = SendingImageTranslator()
+        let (controller, recognizer) = try await makeTextPanel(
+            consent: try await consent(answered: [.image]),
+            engineChoices: { _ in [
+                RequestEngineOption(choice: .onThisMac, title: "On This Mac", isDefault: true),
+                RequestEngineOption(choice: .cloud(.anthropic), title: "Claude Haiku 5.5", isDefault: false,
+                                    readsImages: true),
+            ] },
+            providerEngine: { _, _ in .success(cloud) })
+        let window = try XCTUnwrap(controller.window)
+        var shown: [NSMenu] = []
+        controller.presentEngineMenu = { menu, _, _ in shown.append(menu) }
+        controller.perform(.showTextInImage)
+        try await startedSource(recognizer, 0).send(.started(GenerationInfo(engine: "On this Mac")),
+                                                    .delta("Quarterly plan"), .finished(.completed))
+        try await SearchTestSupport.waitUntil { controller.state.textColumnResult != nil }
+        settleLayout()
+        let content = try XCTUnwrap(window.contentView)
+        func identified(_ identifier: String) -> (NSObject) -> Bool { { self.identifier(of: $0) == identifier } }
+        let elements = try swiftUIAccessibilityElements(in: content) {
+            $0.contains(where: identified("QuickAccessTextInImageEngine"))
+        }
+
+        press(try XCTUnwrap(elements.first(where: identified("QuickAccessTextInImageEngine"))))
+
+        let menu = try XCTUnwrap(shown.last)
+        XCTAssertEqual(menu.items.map(\.title), ["On This Mac", "Claude Haiku 5.5"])
+        menu.performActionForItem(at: 1)
+        _ = try await startedSource(cloud.recognizer, 0)
+        XCTAssertNil(recognizer.source(1), "Read again where it was chosen to be")
+    }
+
+    func testAnEngineChosenAfterTheSelectionMovedIsForTheClipTheMenuOpenedFor() async throws {
+        let cloud = SendingImageTranslator()
+        let (controller, recognizer) = try await makeTextPanel(
+            secondImage: [("public.png", try pngData())],
+            consent: try await consent(answered: [.image]),
+            engineChoices: { _ in [
+                RequestEngineOption(choice: .onThisMac, title: "On This Mac", isDefault: true),
+                RequestEngineOption(choice: .cloud(.anthropic), title: "Claude Haiku 5.5", isDefault: false,
+                                    readsImages: true),
+            ] },
+            providerEngine: { _, _ in .success(cloud) })
+        var shown: [NSMenu] = []
+        controller.presentEngineMenu = { menu, _, _ in shown.append(menu) }
+        let newest = try XCTUnwrap(controller.state.selection.selectedRow?.ref)
+        controller.perform(.showTextInImage)
+        try await startedSource(recognizer, 0).send(.started(GenerationInfo(engine: "On this Mac")),
+                                                    .delta("Quarterly plan"), .finished(.completed))
+        try await SearchTestSupport.waitUntil { controller.state.textColumnResult != nil }
+        settleLayout()
+        controller.perform(.chooseEngine)
+        let menu = try XCTUnwrap(shown.last)
+        // The selection moves on while the menu is open.
+        controller.perform(.move(1))
+        XCTAssertNotEqual(controller.state.selection.selectedRow?.ref, newest)
+
+        menu.performActionForItem(at: 1)
+
+        XCTAssertEqual(controller.state.selection.selectedRow?.ref, newest)
+        _ = try await startedSource(cloud.recognizer, 0)
+    }
+
+    func testWhileAnImagesTextIsReadFirstTheSubtitleNamesTheReaderAndIsNoMenu() async throws {
+        let translator = ScriptedTranslator()
+        let (controller, recognizer) = try await makeTextPanel(
+            translator: translator,
+            engineChoices: { _ in [
+                RequestEngineOption(choice: .onThisMac, title: "On This Mac", isDefault: true),
+                RequestEngineOption(choice: .cloud(.anthropic), title: "Claude Haiku 5.5", isDefault: false),
+            ] })
+        let window = try XCTUnwrap(controller.window)
+        controller.perform(.showTranslation)
+        let reading = try await startedSource(recognizer, 0)
+        reading.send(.started(GenerationInfo(engine: "On this Mac")))
+        try await SearchTestSupport.waitUntil { controller.state.translationColumn?.isRecognizingText == true }
+        settleLayout()
+        let content = try XCTUnwrap(window.contentView)
+        func identified(_ identifier: String) -> (NSObject) -> Bool { { self.identifier(of: $0) == identifier } }
+        let reader = try swiftUIAccessibilityElements(in: content) {
+            $0.contains(where: identified("QuickAccessTranslationLanguage"))
+        }
+
+        // The words name what reads the image: choosing a translator under them would choose something else.
+        XCTAssertNil(reader.first(where: identified("QuickAccessTranslationEngine")))
+
+        // Once the text is read and translated, the subtitle names the translator and is its menu.
+        reading.send(.delta("Quarterly plan"), .finished(.completed))
+        _ = try await startedTranslation(translator, 0)
+        settleLayout()
+        let translating = try swiftUIAccessibilityElements(in: content) {
+            $0.contains(where: identified("QuickAccessTranslationEngine"))
+        }
+        XCTAssertNotNil(translating.first(where: identified("QuickAccessTranslationEngine")))
+    }
+
+    func testWhileTheTextColumnAsksItsSubtitleIsNoMenu() async throws {
+        let cloud = SendingImageTranslator()
+        let (controller, _) = try await makeTextPanel(
+            consent: try await consent(answered: []),
+            engineChoices: { _ in [
+                RequestEngineOption(choice: .onThisMac, title: "On This Mac", isDefault: true),
+                RequestEngineOption(choice: .cloud(.anthropic), title: "Claude Haiku 5.5", isDefault: false,
+                                    readsImages: true),
+            ] },
+            providerEngine: { _, _ in .success(cloud) })
+        let window = try XCTUnwrap(controller.window)
+
+        controller.perform(.extractTextWith(.cloud(.anthropic)))
+
+        try await SearchTestSupport.waitUntil { controller.state.shownQuestion != nil }
+        settleLayout()
+        let content = try XCTUnwrap(window.contentView)
+        func identified(_ identifier: String) -> (NSObject) -> Bool { { self.identifier(of: $0) == identifier } }
+        let elements = try swiftUIAccessibilityElements(in: content) {
+            $0.contains(where: identified("QuickAccessTextInImage"))
+        }
+        // It says nothing was sent: there is no engine for it to choose another for.
+        XCTAssertNil(elements.first(where: identified("QuickAccessTextInImageEngine")))
+    }
+
+    func testWhileTheTranslationColumnAsksItsSubtitleIsNoMenu() async throws {
+        let cloud = SendingImageTranslator()
+        let (controller, _) = try await makeTextPanel(
+            newestIsImage: false, consent: try await consent(answered: []),
+            engineChoices: { _ in [
+                RequestEngineOption(choice: .onThisMac, title: "On This Mac", isDefault: true),
+                RequestEngineOption(choice: .cloud(.anthropic), title: "Claude Haiku 5.5", isDefault: false),
+            ] },
+            providerEngine: { _, _ in .success(cloud) })
+        let window = try XCTUnwrap(controller.window)
+
+        controller.perform(.translateWith(.cloud(.anthropic)))
+
+        try await SearchTestSupport.waitUntil { controller.state.shownQuestion != nil }
+        settleLayout()
+        let content = try XCTUnwrap(window.contentView)
+        func identified(_ identifier: String) -> (NSObject) -> Bool { { self.identifier(of: $0) == identifier } }
+        let elements = try swiftUIAccessibilityElements(in: content) {
+            $0.contains(where: identified("QuickAccessTranslationLanguage"))
+        }
+        XCTAssertNil(elements.first(where: identified("QuickAccessTranslationEngine")))
+    }
+
+    func testAColumnsSubtitleIsOnlyWordsWhereOnlyThisMacMakesIt() async throws {
+        let (controller, recognizer) = try await makeTextPanel(engineChoices: { _ in
+            [RequestEngineOption(choice: .onThisMac, title: "On This Mac", isDefault: true)]
+        })
+        let window = try XCTUnwrap(controller.window)
+        var shown = 0
+        controller.presentEngineMenu = { _, _, _ in shown += 1 }
+        controller.perform(.showTextInImage)
+        try await startedSource(recognizer, 0).send(.started(GenerationInfo(engine: "On this Mac")),
+                                                    .delta("Quarterly plan"), .finished(.completed))
+        try await SearchTestSupport.waitUntil { controller.state.textColumnResult != nil }
+        settleLayout()
+        let content = try XCTUnwrap(window.contentView)
+        func identified(_ identifier: String) -> (NSObject) -> Bool { { self.identifier(of: $0) == identifier } }
+        let elements = try swiftUIAccessibilityElements(in: content) {
+            $0.contains(where: identified("QuickAccessTextInImage"))
+        }
+
+        XCTAssertNil(elements.first(where: identified("QuickAccessTextInImageEngine")))
+        controller.perform(.chooseEngine)
+        XCTAssertEqual(shown, 0, "Nothing to choose")
+    }
+
+    func testCommandKOffersTranslateWithAndSaysWhereTranslateSends() async throws {
+        try requireANSICommandLayer()
+        let cloud = SendingImageTranslator()
+        let translator = ScriptedTranslator()
+        let (controller, _) = try await makeTextPanel(
+            newestIsImage: false, translator: translator, consent: try await consent(answered: [.text]),
+            engineChoices: { _ in [
+                RequestEngineOption(choice: .onThisMac, title: "On This Mac", isDefault: false),
+                RequestEngineOption(choice: .cloud(.anthropic), title: "Claude Haiku 5.5", isDefault: true),
+            ] },
+            providerEngine: { _, _ in .success(cloud) },
+            requestEngine: { .success($0 == .translate ? cloud : nil) })
+        func titles(_ menu: NSMenu) -> [String] { menu.items.map(\.title) }
+        let closed = try actionMenu(of: controller)
+        let translate = try XCTUnwrap(titles(closed).firstIndex(of: "Translate with Claude Haiku 5.5"),
+                                      "\(titles(closed))")
+        // A text has no text in an image: Extract Text With is there, disabled, and says why.
+        let extractWith = try XCTUnwrap(closed.items.first { $0.title == "Extract Text With" })
+        XCTAssertFalse(extractWith.isEnabled)
+        XCTAssertEqual(extractWith.toolTip, "Only images have text to extract.")
+        XCTAssertTrue(titles(closed).contains("Extract Text"), "Nothing says where it would go")
+
+        // Translate With ▸ On This Mac translates it here.
+        try XCTUnwrap(closed.items[translate + 1].submenu).performActionForItem(at: 0)
+
+        XCTAssertEqual(controller.state.resultColumn, .translation)
+        _ = try await startedTranslation(translator, 0)
+        XCTAssertNil(cloud.text.request(0))
+        // Beside the translation, Translate says it goes nowhere else now, before Translate With and Translate To.
+        let open = try actionMenu(of: controller)
+        let item = try XCTUnwrap(titles(open).firstIndex(of: "Translate"), "\(titles(open))")
+        XCTAssertEqual(Array(titles(open)[item...].prefix(3)), ["Translate", "Translate With", "Translate To"])
+        XCTAssertTrue(open.items[item + 1].isEnabled)
+        try XCTUnwrap(open.items[item + 1].submenu).performActionForItem(at: 1)
+        _ = try await startedTranslation(cloud.text, 0)
+        XCTAssertTrue(titles(try actionMenu(of: controller)).contains("Translate with Claude Haiku 5.5"))
+    }
+
+    func testTheTextACloudModelReadIsSaidWithWhatItTook() async throws {
+        let (controller, recognizer) = try await makeTextPanel()
+        let ref = try XCTUnwrap(controller.state.selection.selectedRow?.ref)
+        _ = try await DerivedTextStore(controller: try XCTUnwrap(textPanelHarness).controller).save(
+            GenerationSnapshot(phase: .finished(.completed),
+                               info: GenerationInfo(engine: "Claude Haiku 5.5", model: "claude-haiku-5-5"),
+                               texts: [.main: "Quarterly plan"],
+                               usage: GenerationUsage(inputTokens: 12_000, outputTokens: 1_800)),
+            for: DerivedTextRequest(source: ref, operation: .extractText, keepsLineBreaks: true))
+
+        controller.perform(.showTextInImage)
+
+        try await SearchTestSupport.waitUntil { controller.state.textColumnResult != nil }
+        XCTAssertNil(recognizer.source(0), "Nothing is read again")
+        // The subtitle says what made the text and what that took.
+        let column = try XCTUnwrap(controller.state.textColumn)
+        let subtitle = TextColumnWords.subtitle(for: column, engine: .cloud("Claude Haiku 5.5"),
+                                                usage: "13,800 tokens, about $0.002")
+        let content = try XCTUnwrap(controller.window?.contentView)
+        let says = { (element: NSObject) in self.text(of: element) == subtitle }
+        let elements = try swiftUIAccessibilityElements(in: content) { $0.contains(where: says) }
+        XCTAssertTrue(elements.contains(where: says), "\(subtitle) in \(elements.compactMap { self.text(of: $0) })")
+    }
+
+    func testAnImagesTranslationIsSaidWithTheModelToTranslateItWhileThisMacReadsItsTextFirst() async throws {
+        let cloud = SendingImageTranslator()
+        let (controller, recognizer) = try await makeTextPanel(requestEngine: {
+            .success($0 == .translate ? cloud : nil)
+        })
+        var announced: [String] = []
+        controller.announce = { announced.append($0) }
+
+        controller.perform(.showTranslation)
+
+        _ = try await startedSource(recognizer, 0)
+        try await SearchTestSupport.waitUntil { !announced.isEmpty }
+        XCTAssertEqual(announced.first, "Translation, with Claude Haiku 5.5")
+        XCTAssertEqual(controller.state.translationColumnEngine, .onThisMac, "The subtitle names what reads the text")
+        // VoiceOver reads the column by the same name.
+        let content = try XCTUnwrap(controller.window?.contentView)
+        let title = { (element: NSObject) in self.text(of: element) == "Translation, with Claude Haiku 5.5" }
+        let elements = try swiftUIAccessibilityElements(in: content) { $0.contains(where: title) }
+        XCTAssertTrue(elements.contains(where: title), "\(elements.compactMap { self.text(of: $0) })")
     }
 
     func testEscapeFromTheCardsClearsAChosenListBeforeClosing() async throws {
@@ -6781,10 +7993,15 @@ final class AppLaunchTests: XCTestCase {
         XCTAssertFalse(panel.isSessionOpen)
         let alert = try XCTUnwrap(alerts.last)
         XCTAssertEqual(alert.messageText, "Turn On Direct Paste")
-        XCTAssertEqual(alert.informativeText, """
-            Keeptide pastes by sending ⌘V to the app you were using. \
-            \(DirectPasteSettingsLocation.setupInstructions())
-            """)
+        let expectedSteps = fake.setup.steps.enumerated()
+            .map { "\($0.offset + 1). \($0.element)" }
+            .joined(separator: "\n")
+        XCTAssertEqual(alert.informativeText, [
+            "Keeptide pastes by pressing ⌘V in the app you were using. Click Open System Settings, then:\n\n"
+                + expectedSteps,
+            fake.setup.reassurance,
+            "Keeptide stays in copy mode until macOS verifies the permission."
+        ].joined(separator: "\n\n"))
         XCTAssertEqual(alert.buttons.map(\.title), ["Open System Settings", "Cancel"])
         XCTAssertEqual(alert.buttons.first?.keyEquivalent, "\r", "Open System Settings is the default")
         XCTAssertEqual(activations, 1)
@@ -7136,7 +8353,14 @@ final class AppLaunchTests: XCTestCase {
                            collections: (any QuickAccessCollections)? = nil,
                            preferences: QuickAccessPreferences? = nil,
                            lifecycle: (any QuickAccessLifecycle)? = nil,
-                           derivedText: DerivedTextCoordinator? = nil, includesPreviews: Bool = false) throws -> PanelController {
+                           derivedText: DerivedTextCoordinator? = nil,
+                           includesPreviews: Bool = false,
+                           requestEngine: (@MainActor (DerivedTextOperation)
+                               -> Result<(any ChosenEngine)?, GenerationError>)? = nil,
+                           engineChoices: (@MainActor (DerivedTextOperation) -> [RequestEngineOption])? = nil,
+                           providerEngine: (@MainActor (DerivedTextOperation, ProviderPreset.ID)
+                               -> Result<any ChosenEngine, GenerationError>)? = nil,
+                           now: @escaping () -> Date = { Date() }) throws -> PanelController {
         let repository = ContentRepository(controller: harness.controller)
         let derivedTextStore = DerivedTextStore(controller: harness.controller)
         let paste = PasteService(pasteboard: pasteboard, read: { try await repository.read($0) },
@@ -7148,10 +8372,12 @@ final class AppLaunchTests: XCTestCase {
         let services = QuickAccessServices(repository: repository, search: search ?? harness.service, paste: paste, preview: preview,
                                            usage: usage, library: library, collections: collections,
                                            collectionChanges: collections as? any QuickAccessCollectionChanges,
-                                           lifecycle: lifecycle, derivedText: derivedText)
+                                           lifecycle: lifecycle, derivedText: derivedText,
+                                           requestEngine: requestEngine, engineChoices: engineChoices,
+                                           providerEngine: providerEngine)
         // Translations are made for a person who prefers Simplified Chinese, then English, whatever this Mac prefers.
         return PanelController(state: QuickAccessState(services: { services },
-                                                       preferredLanguages: { ["zh-Hans-CN", "en-US"] }),
+                                                       preferredLanguages: { ["zh-Hans-CN", "en-US"] }, now: now),
                                preferences: try preferences ?? makePreferences(.medium), visibleFrame: visibleFrame)
     }
 
@@ -7196,19 +8422,22 @@ final class AppLaunchTests: XCTestCase {
     private static let wingScreen = NSRect(x: 0, y: 0, width: 1440, height: 900)
 
     /// A shown panel over a real temporary store holding one text clip per title, the last the newest, in which the
-    /// clips `uses` names were each used that many times just after their copy. It opens as the shortcut opens it, on
-    /// `wingScreen`, and reads the uses from the store, unless Settings turned the frequent clips off. It returns once
-    /// the recent clips are listed; a frequent wing is listed with them, never after them.
-    private func showPanelWithFrequentClips(_ titles: [String], uses: [String: Int], showsFrequent: Bool = true)
+    /// clips `uses` names were each used that many times. It opens as the shortcut opens it, on `wingScreen`, and reads
+    /// the uses from the store, unless Settings turned the frequent clips off. Ordinarily the recent clips still go by
+    /// their copies alone, so that the wing is seen apart from them, unless `usesPlaceRecentClips`. It returns once the
+    /// recent clips are listed; a frequent wing is listed with them, never after them.
+    private func showPanelWithFrequentClips(_ titles: [String], uses: [String: Int], showsFrequent: Bool = true,
+                                            usesPlaceRecentClips: Bool = false)
         async throws -> (controller: PanelController, harness: SearchHarness, board: NSPasteboard) {
         let harness = try SearchHarness.make(in: self)
         let board = NSPasteboard.withUniqueName()
         addTeardownBlock { board.releaseGlobally() }
-        try await insertClips(titles, recentTimeline: true, into: harness)
+        try await insertClips(titles, into: harness)
         for (title, times) in uses { try await recordUses(of: title, times: times, in: harness) }
         try await harness.consumer.synchronize()
+        let store = LocalUsageStore(controller: harness.controller)
         let controller = try makePanel(over: harness, pasteboard: board, visibleFrame: Self.wingScreen,
-                                       usage: LocalUsageStore(controller: harness.controller),
+                                       usage: usesPlaceRecentClips ? store : FrequentUsesOnly(store: store),
                                        preferences: try makePreferences(.medium, showsFrequent: showsFrequent))
         controller.show()
         addTeardownBlock { controller.close() }
@@ -7218,14 +8447,13 @@ final class AppLaunchTests: XCTestCase {
         return (controller, harness, board)
     }
 
-    /// Records `times` successful uses just after this fixture's copy. Its recent-activity order therefore remains the
-    /// copy order, while the use count still drives the separate frequent wing.
+    /// Records `times` successful uses of the clip with this title in the harness's store, a second apart, the last a
+    /// minute ago, as copies and pastes record them.
     private func recordUses(of title: String, times: Int, in harness: SearchHarness) async throws {
         let listed = try await ContentRepository(controller: harness.controller).recent(limit: 1000)
-        let summary = try XCTUnwrap(listed.first { $0.title == title }, "\(title) is not listed")
-        let ref = try XCTUnwrap(summary.history, "\(title) has no history")
+        let ref = try XCTUnwrap(listed.first { $0.title == title }?.history, "\(title) is not listed")
         let usage = LocalUsageStore(controller: harness.controller)
-        let last = summary.lastCopiedAt + 10
+        let last = Date(timeIntervalSinceNow: -60)
         for secondsBefore in (0..<times).reversed() {
             try await usage.record(UseReceipt(ref: ref, occurredAt: last - TimeInterval(secondsBefore),
                                               outcome: .success))
@@ -7240,7 +8468,14 @@ final class AppLaunchTests: XCTestCase {
                                secondImage: [(String, Data)]? = nil,
                                translator: ScriptedTranslator = ScriptedTranslator(),
                                textBody: String? = nil, preferences: QuickAccessPreferences? = nil,
-                               includesPreviews: Bool = false)
+                               includesPreviews: Bool = false,
+                               consent: SendConsent? = nil,
+                               engineChoices: (@MainActor (DerivedTextOperation) -> [RequestEngineOption])? = nil,
+                               providerEngine: (@MainActor (DerivedTextOperation, ProviderPreset.ID)
+                                   -> Result<any ChosenEngine, GenerationError>)? = nil,
+                               requestEngine: (@MainActor (DerivedTextOperation)
+                                   -> Result<(any ChosenEngine)?, GenerationError>)? = nil,
+                               now: @escaping () -> Date = { Date() })
         async throws -> (PanelController, ScriptedRecognizer) {
         let harness = try SearchHarness.make(in: self)
         let board = NSPasteboard.withUniqueName()
@@ -7262,13 +8497,17 @@ final class AppLaunchTests: XCTestCase {
         let derivedText = DerivedTextCoordinator(
             store: DerivedTextStore(controller: harness.controller), identity: identity,
             recognizer: recognizer, translator: translator,
-            image: { _ in throw PreviewLoadError.couldNotDecodeImage }, text: { _ in "Synthetic text" })
+            image: { _ in throw PreviewLoadError.couldNotDecodeImage }, text: { _ in "Synthetic text" },
+            consent: consent, now: now)
         textPanelHarness = harness
         addTeardownBlock { await derivedText.stopAndDrain() }
         let controller = try makePanel(over: harness, pasteboard: board,
                                        visibleFrame: NSRect(x: 0, y: 0, width: 1440, height: 900), system: system,
                                        library: LibraryService(controller: harness.controller),
-                                       preferences: preferences, derivedText: derivedText, includesPreviews: includesPreviews)
+                                       preferences: preferences, derivedText: derivedText,
+                                       includesPreviews: includesPreviews,
+                                       requestEngine: requestEngine, engineChoices: engineChoices,
+                                       providerEngine: providerEngine, now: now)
         controller.show()
         addTeardownBlock { controller.close() }
         let count = 1 + (newestIsImage ? 1 : 0) + (secondImage == nil ? 0 : 1)
@@ -7544,6 +8783,66 @@ final class AppLaunchTests: XCTestCase {
     private func text(of element: NSObject) -> String? {
         if let label = accessibility(element, "accessibilityLabel") as? String, !label.isEmpty { return label }
         return accessibility(element, "accessibilityValue") as? String
+    }
+
+    /// Whether an accessibility element can be used, as VoiceOver hears it; nil where it doesn't say. Its getter
+    /// answers a Boolean, which key-value coding boxes.
+    private func isEnabled(_ element: NSObject) -> Bool? {
+        guard element.responds(to: NSSelectorFromString("isAccessibilityEnabled")) else { return nil }
+        return element.value(forKey: "accessibilityEnabled") as? Bool
+    }
+
+    /// A panel whose `operation` goes to a synthetic cloud model, Settings' choice for it, which a person has agreed to
+    /// send clips to, with `now` as its clock: a text clip to translate, or an image to read. This Mac's engines are
+    /// offered beside it, and are the panel's own.
+    private func makeCloudPanel(_ operation: DerivedTextOperation, settingsChoosesCloud: Bool = true,
+                                now: @escaping () -> Date = { Date() }) async throws -> CloudPanel {
+        let suiteName = "AppLaunchTests.cloud.\(UUID().uuidString)"
+        addTeardownBlock { UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName) }
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        let choices = CloudModelPreferences(defaults: defaults)
+        choices.remember(operation == .translate ? .text : .image, to: .anthropic)
+        let connections = ProviderConnections(defaults: defaults,
+                                              keys: KeychainCredentialStore(keychain: KeychainStandIn()),
+                                              list: ProvidersStandIn().list)
+        _ = try await connections.keep(ProviderListing(key: APIKey("sk-ant-api03-synthetic-key-for-tests-only-AbCd"),
+                                                       provider: .anthropic, models: [], listed: Date()))
+        let cloud = SendingImageTranslator()
+        let translator = ScriptedTranslator()
+        let (controller, recognizer) = try await makeTextPanel(
+            newestIsImage: operation == .extractText, translator: translator,
+            consent: SendConsent(preferences: choices, connections: connections),
+            engineChoices: { task in [
+                RequestEngineOption(choice: .onThisMac, title: "On This Mac",
+                                    isDefault: task != operation || !settingsChoosesCloud),
+                RequestEngineOption(choice: .cloud(.anthropic), title: "Claude Haiku 5.5",
+                                    isDefault: task == operation && settingsChoosesCloud),
+            ] },
+            providerEngine: { _, _ in .success(cloud) },
+            requestEngine: { .success($0 == operation && settingsChoosesCloud ? cloud : nil) }, now: now)
+        return CloudPanel(controller: controller, cloud: cloud, translator: translator, recognizer: recognizer)
+    }
+
+    /// A panel whose task goes to a synthetic cloud model, and this Mac's engines beside it.
+    private struct CloudPanel {
+        let controller: PanelController
+        let cloud: SendingImageTranslator
+        let translator: ScriptedTranslator
+        let recognizer: ScriptedRecognizer
+    }
+
+    /// A provider's answer to too many requests, asking to wait `seconds`.
+    private func tooManyRequests(waiting seconds: Int64) -> GenerationError {
+        ProviderStream.rateLimited(retryAfter: .seconds(seconds), by: .anthropic)
+    }
+
+    /// What the result column shows once it counts down, and whether its Try Again can be pressed.
+    private func countdownShown(in controller: PanelController) throws -> (texts: [String], tryAgainIsEnabled: Bool?) {
+        let content = try XCTUnwrap(controller.window?.contentView)
+        let countdown = { (element: NSObject) in self.text(of: element)?.hasPrefix("Try again in ") == true }
+        let elements = try swiftUIAccessibilityElements(in: content) { $0.contains(where: countdown) }
+        let tryAgain = elements.first { self.text(of: $0) == "Try Again" }
+        return (elements.compactMap { self.text(of: $0) }, tryAgain.flatMap { self.isEnabled($0) })
     }
 
     /// The key caps the panel shows, left to right.

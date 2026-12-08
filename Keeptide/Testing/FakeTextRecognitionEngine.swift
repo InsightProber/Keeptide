@@ -12,7 +12,7 @@ struct FakeTextRecognitionEngine: TextRecognitionEngine {
 
     func recognizeText(in image: @escaping @Sendable () async throws -> CGImage,
                        keepingLineBreaks: Bool) -> any GenerationSource {
-        TextRecognitionSource(info: GenerationInfo(engine: "On this Mac", model: "synthetic"),
+        TextRecognitionSource(info: GenerationInfo(engine: GenerationInfo.onThisMac, model: "synthetic"),
                               keepingLineBreaks: keepingLineBreaks) {
             try await Task.sleep(for: .milliseconds(600))
             let line = TextInImage.Line(text: Self.text, bounds: CGRect(x: 0.1, y: 0.8, width: 0.6, height: 0.05))

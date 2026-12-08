@@ -129,6 +129,14 @@ final class SyntheticPasteboardHarness {
         status = "Synthetic alternate text written"
     }
 
+    /// A text with a synthetic API key in it, in the shape Keeptide reads as one of Anthropic's, for the question asked
+    /// before a text that looks like it holds a credential goes to a cloud model. No provider has ever issued it.
+    func writeTextWithKey() {
+        pasteboard.clearContents()
+        pasteboard.setString("Synthetic key sk-ant-synthetic-key-for-ui-tests-only-AbCd", forType: .string)
+        status = "Synthetic text with key written"
+    }
+
     func writeRichText() {
         let attributedString = NSAttributedString(
             string: "Synthetic rich text",

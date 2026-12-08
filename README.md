@@ -46,7 +46,9 @@ snippets in a native library.
   page, and its row in the library the title, with the picture in its preview.
   Keeptide loads them as you copy the link or as its card or row shows, and the
   larger preview shows the page itself. Turn off **Load link previews** in
-  Settings › Privacy and no page is loaded.
+  Settings › Privacy and no page is loaded. Text you copy that is one web
+  address and nothing else counts as a link too; text links already in your
+  history stay text until you copy them again.
 - **Fast local search.** Start typing to search your clips and snippets,
   including one- and two-character Chinese queries. The filter button beside
   the search, at the band's right end, narrows the list to your favorites or to
@@ -54,7 +56,9 @@ snippets in a native library.
 - **Paste where you were.** Return, or a double click, pastes the clip into
   the window you came from, or copies it when direct paste is off. ⇧Return uses
   plain text. When that window changed, or anything is uncertain, Keeptide
-  copies instead and says so.
+  copies instead and says so. On macOS 27.3 and later, when you allow Keeptide
+  only in apps you choose, Keeptide can't see which: it sends the paste, says
+  so before you choose, and macOS lets it through only in those apps.
 - **Careful with terminals.** Text pasted into a terminal is plain text without
   its trailing newline. A multi-line command, or one with control or invisible
   characters, is confirmed first. Keeptide never runs commands.
@@ -64,27 +68,52 @@ snippets in a native library.
 - **Text in images.** ⇧⌘T shows the text in a copied image beside its
   preview, recognized on this Mac with Apple's Vision, line by line or joined
   into paragraphs. Tall screenshots are read in strips, so their small text is
-  found. Nothing is recognized until you ask, and an image's card shows when
-  its text is being recognized or has been found. Once it has been, search finds
-  the image by that text, and its card says **Text in image**.
+  found. Nothing is recognized until you ask, unless **Extract text
+  automatically** is on in **Settings › AI**: then new images are read on this
+  Mac as you copy them, and so is an image card you move to while the text
+  column is open. **Recognize Existing Images…** there reads the images you
+  already have whose text was never extracted, one at a time, and can be
+  paused or stopped; **Clear Saved Results…** removes the text read from
+  images, and the translations, kept on this Mac. An image's card shows when
+  text you asked for is being recognized, and once it has been found. Search
+  finds an image by the text found in it, and its card then says **Text in
+  image**.
 - **Translation.** ⌘T shows a translation of the selected text, or of the text
   in an image, beside its preview, made on this Mac with Apple's Translation
   into the language fixed in **Settings › AI**, or else the one you chose last,
   at first the first one in your language list that it offers. The language's
   name above the translation, or ⌥⌘T, opens a menu of languages that marks the
-  ones to download first. An image's text is recognized first when it hasn't
-  been. Code, links and parts already in that language stay as they are. Nothing
-  is translated until you ask, unless **Translate automatically** is on in
-  **Settings › AI**: then new text in another language is translated on this Mac
-  as you copy it, and so is a text card you move to while the translation column
-  is open. A card shows when a translation you asked for is under way, and once
-  a text has been translated; when translating again fails, the earlier
-  translation stays.
+  ones to download first. Where a translation needs languages that aren't
+  downloaded, **Download…** beside the reason asks macOS to download them; if
+  they are downloaded when you close its sheet, the translation is made, and
+  otherwise Try Again makes it once they are. An image's text is recognized
+  first when it hasn't been. Code, links and parts already in that language
+  stay as they are. Nothing is translated until you ask, unless **Translate
+  automatically** is on in **Settings › AI**: then new text in another
+  language is translated on this Mac as you copy it, and so is a text card you
+  move to while the translation column is open. A card shows when a
+  translation you asked for is under way, and once a text has been translated;
+  when translating again fails, the earlier translation stays.
+- **Cloud models, when you choose them.** With your own Anthropic or OpenAI
+  API key in **Settings › AI**, either task can use a cloud model instead, and
+  **Extract Text With** and **Translate With** in the actions menu (⌘K), and in
+  the library's Item menu or a row's menu, or a click on a result column's
+  subtitle, choose one, or this Mac, for a single clip. Then quick access, or
+  the library, sends the text, or the image, you ask it to translate or read to
+  that model, directly from your Mac, asking first as **Settings › AI** sets,
+  and shows the answer in the same column, with the tokens each text or
+  translation took and about what they cost. When a request fails, or a model
+  declines it, the column says why and, where trying again won't help, offers
+  Settings › AI or to make it on this Mac instead, or, where the account ran
+  out of credit or reached its spending limit, the provider's billing or
+  spending-limits page. What Keeptide does on its own, as you copy, always
+  stays on this Mac.
 - **You decide what stays.** Ignore specific apps, keep history for a day or
   forever, restore from Recently Deleted, and export your library to a folder.
-- **Stays on your Mac.** Nothing you copy leaves your Mac. Content that apps
-  mark as private or transient, such as passwords from a password manager, is
-  skipped.
+- **Stays on your Mac.** Nothing you copy leaves your Mac, unless you ask quick
+  access or the library to read or translate it with a cloud model you set up.
+  Content that apps mark as private or transient, such as passwords from a
+  password manager, is skipped.
 
 ## Install
 
@@ -101,8 +130,9 @@ Keeptide needs **macOS 26 or later** on **Apple silicon**.
 ## Getting started
 
 1. **Launch Keeptide.** It runs from the menu bar. The welcome window explains
-   what Keeptide saves and what it skips. From then on, new copies are kept
-   while Keeptide is running; what the clipboard already held is not imported.
+   what Keeptide saves and what it skips, and how to turn on direct paste. From
+   then on, new copies are kept while Keeptide is running; what the clipboard
+   already held is not imported.
 2. **Copy as usual.** If macOS asks whether Keeptide may read what you copy in
    other apps, allow it. While new copies cannot be saved, quick access and the
    menu-bar menu say why.
@@ -115,10 +145,11 @@ Keeptide needs **macOS 26 or later** on **Apple silicon**.
    came from. Without direct paste, Return copies the clip; press ⌘V to paste
    it yourself.
 6. **Optional: turn on direct paste.** Choose **Enable Direct Paste…** from the
-   actions menu (⌘K), or **Turn On Direct Paste…** in **Settings › General**,
-   and follow the macOS permission prompt. On macOS 27.3 or later, select
-   Keeptide under **System & App Protection Override**, then choose only the
-   apps you want Keeptide to paste into. On macOS 27.0–27.2, use **Device Control
+   actions menu (⌘K), or **Turn On Direct Paste…** in the welcome window or
+   **Settings › General**. On macOS 27.3 or later, select Keeptide under
+   **System & App Protection Override** and follow the system prompt. If macOS grants access
+   only for selected apps and Keeptide cannot verify it, Return copies the clip
+   for you to paste with ⌘V. On macOS 27.0–27.2, use **Device Control
    and Data Access**; on earlier versions, use **Accessibility**. When you
    return to Keeptide, **Settings › General** checks the permission again.
    If it still shows **Off** after you grant access, quit and reopen Keeptide.
@@ -163,19 +194,36 @@ show the selected clip, or its snippet, there.
   Images open fitted or at actual size, links show their page's picture and
   title and open only when you ask, and files use Quick Look.
 - For an image, **Item › Extract Text** (⇧⌘T), or **Extract Text** when you
-  right-click its row, shows its text beside it, recognized on this Mac as in
-  quick access. Copy, Save as Snippet and Close are beside the text and in the
-  Item menu; Escape closes it too, and ⌘. stops a recognition.
+  right-click its row, shows its text beside it, recognized where Settings › AI
+  says, or where **Extract Text With**, in the Item menu or the row's, chooses
+  for the item, asking first as it sets; **Extract Text**, in either menu, names
+  the cloud model it would send the image to. Copy, Save as Snippet and Close
+  are beside the text and in the Item menu; Escape closes it too, and ⌘. stops a
+  recognition. While the column asks before a clip goes to a cloud model, **Item
+  › Send to** the provider sends it and **Don't Send**, or Escape, doesn't;
+  ⌘Return answers as the column's default button does. Pointing at a line of the
+  text, or a paragraph where line breaks are joined, marks the same text on the
+  image, where Live Text finds it.
+- With **Live Text**, text in an image can be selected on the image itself,
+  looked up or translated from its menu. Copy, from the Edit menu, ⌘C or the
+  image's menu, copies it as Keeptide copies text, so it doesn't come back as
+  a clip; what the system's own panels copy, such as Translate's, does. The
+  image is analyzed on this Mac once it has shown a moment, and nothing is kept
+  of it.
 - For a text or an image, **Item › Translate** (⌘T), **Translate To**, the
   toolbar's **Translate** or the same in its row's right-click menu shows its
-  translation beside it, made on this Mac as quick access makes it, the text in
-  an image recognized first. The language's name above the translation is the
-  menu of languages to translate into, marked, once the text's language is
-  known, for what each needs; the language chosen is the one quick access
-  translates into too, unless Settings fixes one. A snippet is saved before it
-  is translated, and once edited, its translation is to be made again. A row
-  is marked, as its card in quick access is, while the text in its image or
-  its translation is being made, once it has been, and when making it failed.
+  translation beside it, made where Settings › AI says, or where **Translate
+  With**, in the Item menu or the row's, chooses for the item, asking first as
+  it sets, the text in an image recognized first; **Translate**, in either menu,
+  names the cloud models it would send to, and the Item menu, Escape and ⌘Return
+  answer its question as they answer the text's. The language's name above the
+  translation is the menu of languages to translate into, marked, once the
+  text's language is known, for what each needs; the language chosen is the one
+  quick access translates into too, unless Settings fixes one. A snippet is
+  saved before it is translated, and once edited, its translation is to be made
+  again. A row is marked, as its card in quick access is, while the text in its
+  image or its translation is being made, once it has been, and when making it
+  failed.
 - **All Snippets** and **Favorites** hold what you keep on purpose; your
   **collections** sort them, a snippet can be in several at once, and
   **Unfiled** shows snippets that are in no collection. In a collection, ⌫
@@ -203,7 +251,7 @@ Choose **Settings…** from the menu-bar menu.
 | General | Card size, how much the selected card grows, faded strip ends, frequent clips, trackpad ticks, whether direct paste is on, opening at login, the welcome window and library export |
 | Shortcuts | The quick access shortcut: ⇧⌘V, ⌥⌘V, ⌃⌘V or off |
 | Privacy | Ignored apps, how long to keep clipboard history (from one day to forever), storage warnings, and whether links load their pages |
-| AI | Whether recognized text keeps its line breaks, the language to translate into (the last one chosen, or one you fix), whether new text in other languages is translated as you copy it, what translating from each of your languages into it needs on this Mac, and whether Apple Intelligence is available (Keeptide doesn't use it yet) |
+| AI | Whether recognized text keeps its line breaks, the language to translate into (the last one chosen, or one you fix), whether new text in other languages is translated as you copy it, what translating from each of your languages into it needs on this Mac, with **Download…** for languages not downloaded, whether Apple Intelligence is available (Keeptide doesn't use it yet), and the cloud models you add with your own Anthropic or OpenAI API key, which you can then choose as the engine for text recognition and translation, the prompts they are given, when to ask before a clip goes to one, and this month's estimated cost |
 | iCloud | Shows that iCloud saving is not available in this build |
 
 ## Privacy
@@ -211,8 +259,8 @@ Choose **Settings…** from the menu-bar menu.
 - Your history lives in a local library on this Mac, and iCloud saving is not
   available yet.
 - Keeptide's app sandbox allows outgoing connections, for previews of the links
-  you copy and for cloud models you will be able to choose with your own API key
-  (planned). Only two parts of Keeptide may use them.
+  you copy and for the cloud models you add with your own API key. Only two
+  parts of Keeptide may use them.
   - The one for link previews loads the page of a web link you copy, or whose
     card or library row shows, for its title and picture, and keeps them on this
     Mac. It never loads a link whose address names this Mac or an address on
@@ -223,15 +271,22 @@ Choose **Settings…** from the menu-bar menu.
     browser. Turn off **Load link previews** in Settings › Privacy and no page is
     loaded, and the previews kept are removed.
   - The one for cloud models connects only to Anthropic's and OpenAI's API hosts
-    over HTTPS, follows no redirect, and keeps no cache or cookies. No feature
-    uses it yet.
+    over HTTPS, follows no redirect, and keeps no cache or cookies. It connects
+    when you add a key, to check the key by listing the provider's models, when
+    you check it again, and when Settings › AI opens with a list a day old; and
+    it sends a clip only when you ask quick access or the library to read or
+    translate it with a cloud model, the one chosen for that task or one you
+    choose for the clip, asking first as Settings › AI sets. Your key is kept in
+    your keychain.
   - The helper that reads the clipboard never connects.
 - Ignored apps, and content that apps mark as private or transient, are
   skipped. A copy larger than 50 MiB, or one whose formats cannot all be read,
   is not kept, and Keeptide says why until a later copy is kept.
-- Text in images is recognized, and translations are made, on this Mac. Both
-  are kept beside their item in the local library, and are not saved to iCloud
-  or exported.
+- Text in images is recognized, and translations are made, on this Mac,
+  unless you ask quick access or the library to use a cloud model you set up.
+  Both are kept beside their item in the local library, and are not saved to
+  iCloud or exported. The languages translating on this Mac needs are
+  downloaded by macOS itself, when you agree in its own sheet.
 - Clipboard contents are read in a separate sandboxed helper process, so a slow
   or faulty app cannot freeze Keeptide.
 - When the disk is full, Keeptide stops saving new copies and says so. It never
@@ -245,7 +300,8 @@ snippets, favorites and collections, search, direct paste, links shown with
 their pages' titles and pictures, text in images recognized and text
 translated on this Mac, the snippet library with
 collections (a snippet can be in several), favorites, list counts and filters,
-history retention, Recently Deleted and local export.
+history retention, Recently Deleted, local export, and cloud models in Settings
+› AI, which quick access and the library can translate and read images with.
 
 Planned:
 
@@ -307,8 +363,7 @@ notarized releases.** Packaging does not enable iCloud. macOS treats each newly
 installed test build as a different app, so an earlier build's Accessibility
 access does not carry over: if **Settings › General** says direct paste is off
 for a newly installed build, use **Turn On Direct Paste…** again and follow the
-permission prompt for that build. On macOS 27.3 or later, select only the apps
-that build needs to paste into.
+permission prompt for that build.
 
 - Publishing a GitHub Release, tagged like `v0.1.0` or `v0.1.0-rc.1` on a
   commit already in `main`, makes the **Release DMG** workflow attach the disk

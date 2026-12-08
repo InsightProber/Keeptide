@@ -54,6 +54,10 @@ struct SearchProjectionInput: Equatable, Sendable {
     let captureID: UUID?
     let representationTypes: [String]
     let hasLocalReference: Bool
+    /// How many items the capture holds; a capture of several is never a link.
+    let itemCount: Int
+    /// When text that is one web address began to count as a link: a text link copied before it stays text.
+    let textLinksSince: Date
     /// Portable text and URL representations only.
     let textRepresentations: [TextRepresentation]
     /// Text recognized in the history row's image, made from exactly this content; nil without a history row.
@@ -90,13 +94,19 @@ struct SearchDocument: Equatable, Sendable {
 
 enum SearchDocumentBuilder {
     /// 4: whitespace-only snippet titles use the original item's title.
-    static let extractorVersion = 4
+    /// 6: include plain-text web addresses copied after link recognition was enabled for this library.
+    static let extractorVersion = 6
     static let bodyByteLimit = 1_048_576
 
     static func documents(for input: SearchProjectionInput) -> [SearchDocument] {
         let capture = captureText(input.textRepresentations)
+        let typeKind = ContentKind.classify(typeIdentifiers: input.representationTypes,
+                                            hasLocalReference: input.hasLocalReference)
+        // Only a capture of text has its text read to tell a link.
         let captureKind = ContentKind.classify(typeIdentifiers: input.representationTypes,
-                                               hasLocalReference: input.hasLocalReference)
+                                               hasLocalReference: input.hasLocalReference,
+                                               linkText: typeKind == .text && input.lastCopiedAt >= input.textLinksSince
+                                                   ? linkText(input) : nil)
         let merged = input.memo?.isInherited == true && input.history != nil
         var documents: [SearchDocument] = []
         if let history = input.history {
@@ -163,6 +173,16 @@ enum SearchDocumentBuilder {
 
     private static func hasExplicitTitle(_ memo: MemoProjection) -> Bool {
         !memo.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    /// The text that tells whether a capture of text is one web address, and so a link: that of the representation
+    /// `ContentKind.linkTextCandidate` names, checked as the store checks it.
+    private static func linkText(_ input: SearchProjectionInput) -> String? {
+        guard let entry = ContentKind.linkTextCandidate(input.textRepresentations, itemCount: input.itemCount,
+                                                        place: \.representationIndex, type: \.typeIdentifier,
+                                                        byteCount: \.byteCount) else { return nil }
+        return ContentKind.linkText(entry.bytes, typeIdentifier: entry.typeIdentifier, byteCount: entry.byteCount,
+                                    digest: entry.digest)
     }
 
     private static func captureText(_ representations: [TextRepresentation]) -> ExtractedText {

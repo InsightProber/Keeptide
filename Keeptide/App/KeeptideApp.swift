@@ -57,6 +57,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return .standard
         }()
         let (onboardingPreferences, capturePreferences) = Self.launchPreferences(in: preferencesDefaults)
+        // The one place that wires direct paste to the system. A test session pastes only into the system test host.
         let captureSession = CaptureSession(preferences: capturePreferences, directPaste: .live)
         let shortcutCoordinator = GlobalShortcutCoordinator(
             preferences: GlobalShortcutPreferences(defaults: preferencesDefaults),
@@ -71,10 +72,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             registration: .system(resolveSemanticV: ShortcutKeyResolver.currentCommandC, copyToQueue: true)
         )
         // The one place that wires direct paste to the system. A test session pastes only into the system test host.
-        let launchAtLogin: any LaunchAtLoginControlling =
-            launchConfiguration.shouldUseEphemeralApplicationState
-            || launchConfiguration.captureTestSessionID != nil
-            || launchConfiguration.shouldStartManualPasteQA
+        let launchAtLogin: any LaunchAtLoginControlling = launchConfiguration.isForTestsOrManualQA
             ? LaunchAtLoginModel(service: InertLaunchAtLoginService())
             : LaunchAtLoginModel()
         let quickAccessPreferences = QuickAccessPreferences(defaults: preferencesDefaults)
@@ -85,7 +83,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             queueCopyShortcut: queueCopyShortcut,
             launchAtLogin: launchAtLogin,
             onboardingPreferences: onboardingPreferences,
-            linkPreviews: Self.makeLinkPreviews(for: launchConfiguration, preferences: quickAccessPreferences)
+            linkPreviews: Self.makeLinkPreviews(for: launchConfiguration, preferences: quickAccessPreferences),
+            cloudConnections: ProviderConnections(defaults: preferencesDefaults,
+                                                  services: launchConfiguration.cloudServices),
+            cloudChoices: CloudModelPreferences(defaults: preferencesDefaults)
         )
         self.environment = environment
         #if DEBUG
@@ -103,6 +104,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             } else {
                 environment.beginQueueShortcutTrial()
             }
+        }
+        #else
+        if launchConfiguration.shouldInitializeCaptureSession {
+            environment.beginQueueShortcutTrial()
         }
         #endif
 
@@ -293,6 +298,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// The application menu's Settings… (⌘,), which reaches the delegate through the responder chain.
     @objc func showSettings(_ sender: Any?) {
         environment?.showSettings()
+    }
+
+    /// Settings › AI, which a library column offers after a request to a cloud model failed, through the responder
+    /// chain.
+    @objc func showAISettings(_ sender: Any?) {
+        environment?.showSettings(tab: .ai)
     }
 
     @objc func exportLibrary(_ sender: Any?) {

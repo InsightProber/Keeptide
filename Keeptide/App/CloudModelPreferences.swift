@@ -46,6 +46,8 @@ final class CloudModelPreferences {
     }
 
     @ObservationIgnored private let defaults: UserDefaults
+    /// The prompts a person wrote, kept in the same preferences.
+    @ObservationIgnored let prompts: PromptStore
     @ObservationIgnored private let timeZone: TimeZone
     private var engines: [DerivedTextOperation: EngineChoice] = [:]
     /// Each provider's model for each task, by the key it is kept under.
@@ -60,6 +62,7 @@ final class CloudModelPreferences {
     /// calendar in `timeZone`, this Mac's as it changes unless a test gives another.
     init(defaults: UserDefaults, timeZone: TimeZone = .autoupdatingCurrent) {
         self.defaults = defaults
+        prompts = PromptStore(defaults: defaults)
         self.timeZone = timeZone
         let asking = defaults.object(forKey: Self.askBeforeSendingKey)
         askBeforeSending = asking == nil ? .firstTimeForEachProvider
@@ -124,6 +127,11 @@ final class CloudModelPreferences {
         var kept = storedAnswers()
         if !kept.contains(answer) { kept.append(answer) }
         keepAnswers(kept)
+    }
+
+    /// Whether a person said not to be asked again about anything, which Reset Answers would forget.
+    var hasAnswers: Bool {
+        !answers.isEmpty
     }
 
     /// Forgets every answer, so that a person is asked again.

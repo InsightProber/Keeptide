@@ -34,9 +34,14 @@ struct LibraryResultColumnView: View {
     let returnFocusToList: () -> Void
     /// Opens the menu of languages to translate into at a point in a view.
     let openLanguageMenu: (NSView, NSPoint) -> Void
+    /// Opens the menu of engines to make what the column shows with, at a point in a view.
+    let openEngineMenu: (NSView, NSPoint) -> Void
     /// Where the translation's title is, as SwiftUI last laid it out.
     @State private var languageTitleFrame: CGRect = .zero
-    /// The AppKit view behind the column, and where it is in the same space as the title: the menu opens from it.
+    /// Where the column's subtitle is while it is the menu of engines, as SwiftUI last laid it out.
+    @State private var engineSubtitleFrame: CGRect = .zero
+    /// The AppKit view behind the column, and where it is in the same space as the title and the subtitle: their menus
+    /// open from it.
     @State private var anchor = LibraryMenuAnchor()
     @State private var anchorFrame: CGRect = .zero
 
@@ -44,8 +49,14 @@ struct LibraryResultColumnView: View {
         Group {
             if let column = resultColumn.textColumn {
                 TextInImageColumn(column: column, pixelSize: nil, isJustMade: resultColumn.isJustMade,
-                                  identifiers: .init(column: "LibraryTextInImage", extract: "LibraryExtractText"),
-                                  onCommand: perform, onCopy: { resultColumn.copy($0) }, onKeyDown: keyDown) {
+                                  keepsAnswer: resultColumn.keepsAnswer, engine: resultColumn.engine,
+                                  usage: resultColumn.usage,
+                                  identifiers: .init(column: "LibraryTextInImage", extract: "LibraryExtractText",
+                                                     question: "Library", engine: "LibraryTextInImageEngine"),
+                                  onCommand: perform, onCopy: { resultColumn.copy($0) }, onKeyDown: keyDown,
+                                  onHoverLine: { resultColumn.hoveredLine = $0 }, questionKey: .commandReturn,
+                                  choosesEngine: resultColumn.choosesEngine,
+                                  onEngineSubtitleMoved: { engineSubtitleFrame = $0 }) {
                     LibraryResultColumnButtons(resultColumn: resultColumn)
                 }
             } else if let column = resultColumn.translationColumn {
@@ -53,13 +64,18 @@ struct LibraryResultColumnView: View {
                 let asked = column.askedLanguage.map(Locale.Language.init(identifier:)) ?? target
                 TranslationColumnView(column: column, target: target,
                                       nextTarget: resultColumn.languages.target(after: asked),
-                                      isJustMade: resultColumn.isJustMade,
+                                      isJustMade: resultColumn.isJustMade, keepsAnswer: resultColumn.keepsAnswer,
+                                      engine: resultColumn.engine, titleEngine: resultColumn.titleEngine,
+                                      usage: resultColumn.usage,
                                       identifiers: .init(column: "LibraryTranslation", translate: "LibraryTranslate",
-                                                         language: "LibraryTranslationLanguage"),
+                                                         language: "LibraryTranslationLanguage", question: "Library",
+                                                         engine: "LibraryTranslationEngine"),
                                       onCommand: perform, onCopy: { resultColumn.copy($0) },
                                       onLanguageTitleMoved: { languageTitleFrame = $0 },
                                       languageMenuHelp: "Translate into Another Language",
-                                      onKeyDown: keyDown) {
+                                      onKeyDown: keyDown, questionKey: .commandReturn,
+                                      choosesEngine: resultColumn.choosesEngine,
+                                      onEngineSubtitleMoved: { engineSubtitleFrame = $0 }) {
                     LibraryResultColumnButtons(resultColumn: resultColumn)
                 }
             }
@@ -69,20 +85,33 @@ struct LibraryResultColumnView: View {
             LibraryMenuAnchorView(anchor: anchor)
                 .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { anchorFrame = $0 }
         }
+        // Over the window, the system asks to download the languages a translation needs.
+        .languageDownload(resultColumn.languageDownload) { [resultColumn] in resultColumn.languageDownloadEnded($0) }
     }
 
-    /// What the column's own buttons ask for: extracting the text again, translating, trying again, or the language
-    /// menu.
+    /// What the column's own buttons ask for: extracting the text again, translating, trying again, the language menu, or
+    /// the menu of engines.
     private func perform(_ command: QuickAccessCommand) {
         switch command {
-        case .extractText: resultColumn.extractText()
-        case .translate(let code): resultColumn.translate(into: code.map(Locale.Language.init(identifier:)))
+        case .extractText: resultColumn.extractTextAgain()
+        case .translate(let code): resultColumn.translateAgain(into: code.map(Locale.Language.init(identifier:)))
+        case .answerQuestion(let send): resultColumn.answerQuestion(send: send)
+        case .keepAnswer(let keeps): resultColumn.setKeepsAnswer(keeps)
+        case .openAISettings: resultColumn.openAISettings()
+        case .openAccountPage(let page): resultColumn.openAccountPage(page)
+        case .downloadLanguages(let pair): resultColumn.downloadLanguages(pair)
+        case .useOnThisMac: resultColumn.useOnThisMac()
         case .chooseTranslationLanguage:
             resultColumn.readLanguageMarks()
             guard let view = anchor.view else { return }
             // Below the title, wherever the column is in the window: both frames are in the same space.
             openLanguageMenu(view, NSPoint(x: languageTitleFrame.minX - anchorFrame.minX,
                                            y: languageTitleFrame.maxY - anchorFrame.minY + 4))
+        case .chooseEngine:
+            guard let view = anchor.view else { return }
+            // Below the subtitle, as the language menu opens below the title.
+            openEngineMenu(view, NSPoint(x: engineSubtitleFrame.minX - anchorFrame.minX,
+                                         y: engineSubtitleFrame.maxY - anchorFrame.minY + 4))
         default: break
         }
     }
@@ -170,7 +199,7 @@ extension TranslationLanguageMenu.Item {
     var menuTitle: String { note.map { "\(name) — \($0.title)" } ?? name }
 }
 
-/// The AppKit view behind the result column that its language menu opens from.
+/// The AppKit view behind the result column that its language menu and its menu of engines open from.
 @MainActor
 final class LibraryMenuAnchor {
     weak var view: NSView?

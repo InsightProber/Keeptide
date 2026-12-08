@@ -7,6 +7,9 @@ import XCTest
 @MainActor
 final class DerivedTextCoordinatorTests: XCTestCase {
     private let info = GenerationInfo(engine: "On this Mac", model: "test")
+    /// Who answers a request to a cloud model, and what it used.
+    private let cloudInfo = GenerationInfo(engine: "Claude Haiku 5.5", model: "claude-haiku-5-5")
+    private let cloudUsage = GenerationUsage(inputTokens: 120, outputTokens: 30)
 
     func testRecognizedTextIsSavedBesideItsItemWhenTheJobFinishes() async throws {
         let (controller, store) = try await makeStore()
@@ -56,7 +59,7 @@ final class DerivedTextCoordinatorTests: XCTestCase {
         XCTAssertNil(stale, "The item's content has changed since")
     }
 
-    func testAnImageWithoutTextIsRememberedAndNothingIsSaved() async throws {
+    func testAnImageWithoutTextIsRememberedAndKeptAsSo() async throws {
         let (controller, store) = try await makeStore()
         let source = try await insertClip("Blank", into: controller)
         let recognizer = ScriptedRecognizer()
@@ -67,8 +70,9 @@ final class DerivedTextCoordinatorTests: XCTestCase {
 
         await waitUntil("the job ended") { hasSettled(coordinator, source) }
         XCTAssertEqual(coordinator.outcome(for: source, operation: .extractText), .noText)
+        await coordinator.stopAndDrain()
         let read = try await store.result(for: source, operation: .extractText)
-        XCTAssertNil(read)
+        XCTAssertEqual(read?.text, "", "That it has no text is kept")
     }
 
     func testAFailureIsRememberedAndNothingIsSaved() async throws {
@@ -277,6 +281,75 @@ final class DerivedTextCoordinatorTests: XCTestCase {
         XCTAssertEqual(recognizer.layouts, [false], "The text kept from before stands")
         let read = try await store.result(for: source, operation: .extractText)
         XCTAssertEqual(read?.text, "Kept from before")
+        XCTAssertEqual(coordinator.outcome(for: source, operation: .extractText), .failed(failure),
+                       "What it shows stays, as the column shows the failure beside what was kept")
+    }
+
+    func testTooManyRequestsSaysWhenTryingAgainMayHelp() async throws {
+        let (controller, store) = try await makeStore()
+        let source = try await insertClip("Busy", into: controller)
+        let recognizer = ScriptedRecognizer()
+        let clock = TestClock(Date(timeIntervalSinceReferenceDate: 800_000_000))
+        let coordinator = try await makeCoordinator(controller, store, recognizer, now: { clock.now })
+        let limited = GenerationError(kind: .rateLimited, message: "Too many requests. Try again in 20 seconds.",
+                                      retryAfter: .seconds(20))
+        coordinator.extractText(from: source, keepingLineBreaks: true)
+        let engine = try await started(recognizer, 0)
+        engine.send(.started(info))
+        clock.now += 5
+        engine.end(throwing: limited)
+        await waitUntil("the job failed") { hasSettled(coordinator, source) }
+
+        // From when the provider turned it away, as this Mac's clock had it, rather than from when it was asked.
+        var stamped = limited
+        stamped.notBefore = Date(timeIntervalSinceReferenceDate: 800_000_025)
+        XCTAssertEqual(coordinator.outcome(for: source, operation: .extractText), .failed(stamped))
+    }
+
+    func testTooManyRequestsBesideTextMadeBeforeSaysWhenTryingAgainMayHelp() async throws {
+        let (controller, store) = try await makeStore()
+        let source = try await insertClip("Receipt", into: controller)
+        let recognizer = ScriptedRecognizer()
+        let clock = TestClock(Date(timeIntervalSinceReferenceDate: 800_000_000))
+        let coordinator = try await makeCoordinator(controller, store, recognizer, now: { clock.now })
+        coordinator.extractText(from: source, keepingLineBreaks: true)
+        try await started(recognizer, 0).send(.started(info), .delta("Total 12.80"), .finished(.completed))
+        await waitUntil("the first result is saved") { hasSettled(coordinator, source) }
+        let limited = GenerationError(kind: .rateLimited, message: "Too many requests. Try again in 2 minutes.",
+                                      retryAfter: .seconds(90))
+
+        coordinator.extractText(from: source, keepingLineBreaks: true)
+        let engine = try await started(recognizer, 1)
+        engine.send(.started(info))
+        engine.end(throwing: limited)
+        await waitUntil("the second job failed") {
+            coordinator.failure(for: source, operation: .extractText) != nil
+        }
+
+        var stamped = limited
+        stamped.notBefore = Date(timeIntervalSinceReferenceDate: 800_000_090)
+        XCTAssertEqual(coordinator.failure(for: source, operation: .extractText), stamped)
+    }
+
+    func testAFailureWithNoWaitSaysNothingOfWhenToTryAgain() async throws {
+        let (controller, store) = try await makeStore()
+        let recognizer = ScriptedRecognizer()
+        let clock = TestClock(Date(timeIntervalSinceReferenceDate: 800_000_000))
+        let coordinator = try await makeCoordinator(controller, store, recognizer, now: { clock.now })
+        let failures = [
+            GenerationError(kind: .rateLimited, message: "Too many requests. Try again shortly."),
+            GenerationError(kind: .overloaded, message: "The provider is busy.", retryAfter: .seconds(20)),
+        ]
+        for (index, failure) in failures.enumerated() {
+            let source = try await insertClip("Clip \(index)", into: controller)
+            coordinator.extractText(from: source, keepingLineBreaks: true)
+            let engine = try await started(recognizer, index)
+            engine.send(.started(info))
+            engine.end(throwing: failure)
+            await waitUntil("the job failed") { hasSettled(coordinator, source) }
+
+            XCTAssertEqual(coordinator.outcome(for: source, operation: .extractText), .failed(failure))
+        }
     }
 
     func testAFailureLeavesTheTextMadeBeforeAndSaysWhyWhileItIsTheLatestEnding() async throws {
@@ -501,7 +574,7 @@ final class DerivedTextCoordinatorTests: XCTestCase {
         XCTAssertTrue(coordinator.showsLatestEnding(for: source, operation: .extractText))
         await coordinator.stopAndDrain()
         let read = try await store.result(for: source, operation: .extractText)
-        XCTAssertNil(read, "Nothing found replaces the text made before")
+        XCTAssertEqual(read?.text, "", "Nothing found replaces the text made before, and is kept as such")
     }
 
     func testFindingNoTextWhileTheTextMadeBeforeIsSavedLeavesNoText() async throws {
@@ -524,7 +597,7 @@ final class DerivedTextCoordinatorTests: XCTestCase {
 
         XCTAssertEqual(coordinator.outcome(for: source, operation: .extractText), .noText)
         let read = try await store.result(for: source, operation: .extractText)
-        XCTAssertNil(read, "The text saved after its job ended doesn't outlast what a later job found")
+        XCTAssertEqual(read?.text, "", "The text saved after its job ended doesn't outlast what a later job found")
     }
 
     func testANewerRequestReplacesTheOneUnderWay() async throws {
@@ -979,6 +1052,543 @@ final class DerivedTextCoordinatorTests: XCTestCase {
         let translated = try await store.result(for: source, operation: .translate)
         XCTAssertEqual(translated?.text, "Ouvert tous les jours")
         XCTAssertEqual(translated?.targetLanguage, "fr")
+    }
+
+    func testAnImageTranslationLeftWithoutItsTextByTooManyRequestsSaysWhenTryingAgainMayHelp() async throws {
+        let (controller, store) = try await makeStore()
+        let recognizer = ScriptedRecognizer()
+        let clock = TestClock(Date(timeIntervalSinceReferenceDate: 800_000_000))
+        let coordinator = try await makeCoordinator(controller, store, recognizer, now: { clock.now })
+        let source = try await insertClip("Poster", into: controller)
+        let limited = GenerationError(kind: .rateLimited, message: "Too many requests. Try again in 30 seconds.",
+                                      retryAfter: .seconds(30))
+
+        coordinator.translateImageUnlessMade(source, to: Locale.Language(identifier: "fr"), keepingLineBreaks: true)
+        let recognition = try await startedSource(recognizer, 0)
+        recognition.send(.started(info))
+        recognition.end(throwing: limited)
+        await waitUntil("the translation ended") { coordinator.outcome(for: source, operation: .translate) != nil }
+
+        var stamped = limited
+        stamped.notBefore = Date(timeIntervalSinceReferenceDate: 800_000_030)
+        XCTAssertEqual(coordinator.outcome(for: source, operation: .translate), .failed(stamped))
+    }
+
+    func testAskingForTextUnlessMadeWaitsForTheProviderThatAskedToWait() async throws {
+        let (controller, store) = try await makeStore()
+        let source = try await insertClip("Busy", into: controller)
+        let cloud = SendingImageTranslator()
+        let clock = TestClock(Date(timeIntervalSinceReferenceDate: 800_000_000))
+        let coordinator = try await makeCloudCoordinator(controller, store, ScriptedRecognizer(), now: { clock.now })
+        coordinator.extractText(from: source, keepingLineBreaks: true, using: cloud)
+        try await startedSource(cloud.recognizer, 0).end(throwing: tooManyRequests(waiting: 20))
+        await waitUntil("the job failed") { hasSettled(coordinator, source) }
+        XCTAssertNotNil(coordinator.waitingFailure(for: source, operation: .extractText, sendingTo: [.anthropic]))
+        XCTAssertNil(coordinator.waitingFailure(for: source, operation: .extractText, sendingTo: [.openAI]))
+        XCTAssertNil(coordinator.waitingFailure(for: source, operation: .extractText, sendingTo: []), "Nor this Mac")
+        XCTAssertNil(coordinator.waitingFailure(for: source, operation: .translate, sendingTo: [.anthropic]),
+                     "Only the task that failed waits")
+
+        // As a column opens on the item again with the same model: it shows why, and nothing is sent.
+        coordinator.extractTextUnlessMade(from: source, keepingLineBreaks: true, using: cloud)
+
+        XCTAssertFalse(coordinator.isWaitingToStart(source, operation: .extractText))
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertNil(cloud.recognizer.source(1))
+        clock.now += 20
+        XCTAssertNil(coordinator.waitingFailure(for: source, operation: .extractText, sendingTo: [.anthropic]),
+                     "The time has come")
+        coordinator.extractTextUnlessMade(from: source, keepingLineBreaks: true, using: cloud)
+        _ = try await startedSource(cloud.recognizer, 1)
+    }
+
+    func testAskingForTextUnlessMadeOnThisMacDoesntWaitForAProvider() async throws {
+        let (controller, store) = try await makeStore()
+        let source = try await insertClip("Busy", into: controller)
+        let recognizer = ScriptedRecognizer()
+        let cloud = SendingImageTranslator()
+        let coordinator = try await makeCloudCoordinator(controller, store, recognizer)
+        coordinator.extractText(from: source, keepingLineBreaks: true, using: cloud)
+        try await startedSource(cloud.recognizer, 0).end(throwing: tooManyRequests(waiting: 600))
+        await waitUntil("the job failed") { hasSettled(coordinator, source) }
+
+        coordinator.extractTextUnlessMade(from: source, keepingLineBreaks: true)
+
+        _ = try await started(recognizer, 0)
+    }
+
+    func testTranslatingAnImageWhoseTextWaitsReadsItAgainOnlyWhereNothingWaits() async throws {
+        let (controller, store) = try await makeStore()
+        let recognizer = ScriptedRecognizer()
+        let translator = ScriptedTranslator()
+        let cloud = SendingImageTranslator()
+        let clock = TestClock(Date(timeIntervalSinceReferenceDate: 800_000_000))
+        let coordinator = try await makeCloudCoordinator(controller, store, recognizer, translator: translator,
+                                                         now: { clock.now })
+        let source = try await insertClip("Poster", into: controller)
+        coordinator.extractText(from: source, keepingLineBreaks: true, using: cloud)
+        let limited = tooManyRequests(waiting: 30)
+        try await startedSource(cloud.recognizer, 0).end(throwing: limited)
+        await waitUntil("the recognition failed") { hasSettled(coordinator, source) }
+
+        // Read by the model that turned reading it away, the image isn't read again: the translation ends as reading
+        // it did.
+        coordinator.translateImageUnlessMade(source, to: Locale.Language(identifier: "fr"), keepingLineBreaks: true,
+                                             recognizingWith: cloud)
+
+        await waitUntil("the translation ended") { coordinator.outcome(for: source, operation: .translate) != nil }
+        // Without the wait the provider asked for then, which has gone on since.
+        var stamped = limited
+        stamped.notBefore = Date(timeIntervalSinceReferenceDate: 800_000_030)
+        stamped.message = "Too many requests."
+        XCTAssertEqual(coordinator.outcome(for: source, operation: .translate), .failed(stamped))
+        XCTAssertNil(cloud.recognizer.source(1))
+        XCTAssertNil(translator.request(0))
+        // Read on this Mac, it is read here.
+        coordinator.translateImageUnlessMade(source, to: Locale.Language(identifier: "fr"), keepingLineBreaks: true)
+        _ = try await started(recognizer, 0)
+    }
+
+    func testAnImagesReaderWaitHoldsItsTranslationOnlyWhileItsTextIsYetToBeRead() async throws {
+        let (controller, store) = try await makeStore()
+        let recognizer = ScriptedRecognizer()
+        let cloud = SendingImageTranslator()
+        let model = CatalogModel(provider: .openAI, id: "gpt-6-luna", displayName: "GPT-6 Luna", outputLimit: 8_192)
+        let luna = SendingImageTranslator(readsImages: false, model: model)
+        let lunaReading = SendingImageTranslator(readsImages: true, model: model)
+        let coordinator = try await makeCloudCoordinator(controller, store, recognizer)
+        let source = try await insertClip("Poster", into: controller)
+        let french = Locale.Language(identifier: "fr")
+        coordinator.extractText(from: source, keepingLineBreaks: true, using: cloud)
+        try await startedSource(cloud.recognizer, 0).end(throwing: tooManyRequests(waiting: 600))
+        await waitUntil("the recognition failed") { hasSettled(coordinator, source) }
+
+        // Unread, the image's translation waits for Claude, which is to read it, or read it and translate in one
+        // request; not where another model reads and translates it in one request, nor where this Mac reads it.
+        XCTAssertNotNil(coordinator.waitingFailure(translatingImage: source, into: french, recognizingWith: cloud,
+                                                   translatingWith: luna))
+        XCTAssertNotNil(coordinator.waitingFailure(translatingImage: source, into: french, recognizingWith: cloud,
+                                                   translatingWith: cloud))
+        XCTAssertNil(coordinator.waitingFailure(translatingImage: source, into: french, recognizingWith: cloud,
+                                                translatingWith: lunaReading))
+        XCTAssertNil(coordinator.waitingFailure(translatingImage: source, into: french, recognizingWith: nil,
+                                                translatingWith: luna))
+        coordinator.extractText(from: source, keepingLineBreaks: true)
+        try await started(recognizer, 0).send(.started(info), .delta("Open daily"), .finished(.completed))
+        await waitUntil("this Mac read it") {
+            if case .failed? = coordinator.outcome(for: source, operation: .extractText) { false } else {
+                hasSettled(coordinator, source)
+            }
+        }
+
+        // Its text known, only the translator is sent anything.
+        XCTAssertNil(coordinator.waitingFailure(translatingImage: source, into: french, recognizingWith: cloud,
+                                                translatingWith: cloud))
+        // So Claude's translation turned away holds Claude's, into that language, and not one by another provider.
+        coordinator.translateImageUnlessMade(source, to: french, keepingLineBreaks: true, recognizingWith: cloud,
+                                             translatingWith: cloud)
+        try await startedTranslation(cloud.text, 0).end(throwing: tooManyRequests(waiting: 600))
+        await waitUntil("the translation failed") { hasSettled(coordinator, source, .translate) }
+        XCTAssertNotNil(coordinator.waitingFailure(translatingImage: source, into: french, recognizingWith: cloud,
+                                                   translatingWith: cloud))
+        XCTAssertNil(coordinator.waitingFailure(translatingImage: source, into: Locale.Language(identifier: "de"),
+                                                recognizingWith: cloud, translatingWith: cloud))
+        coordinator.translateImageUnlessMade(source, to: french, keepingLineBreaks: true, recognizingWith: cloud,
+                                             translatingWith: cloud)
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertNil(cloud.text.request(1), "As a column opening asks for it, nothing is sent")
+        coordinator.translateImageUnlessMade(source, to: french, keepingLineBreaks: true, recognizingWith: cloud,
+                                             translatingWith: luna)
+        _ = try await startedTranslation(luna.text, 0)
+    }
+
+    func testAWaitOutlastsWhatAnotherEngineEndsWithMeanwhile() async throws {
+        let (controller, store) = try await makeStore()
+        let source = try await insertClip("Busy", into: controller)
+        let recognizer = ScriptedRecognizer()
+        let cloud = SendingImageTranslator()
+        let clock = TestClock(Date(timeIntervalSinceReferenceDate: 800_000_000))
+        let coordinator = try await makeCloudCoordinator(controller, store, recognizer, now: { clock.now })
+        coordinator.extractText(from: source, keepingLineBreaks: true, using: cloud)
+        try await startedSource(cloud.recognizer, 0).end(throwing: tooManyRequests(waiting: 600))
+        await waitUntil("the model's request failed") { hasSettled(coordinator, source) }
+
+        // This Mac fails meanwhile, then reads the text: the item shows each in turn, and the model still waits.
+        let failure = GenerationError(kind: .engineUnavailable, message: "Synthetic failure.")
+        coordinator.extractText(from: source, keepingLineBreaks: true)
+        try await started(recognizer, 0).end(throwing: failure)
+        await waitUntil("this Mac failed") { coordinator.outcome(for: source, operation: .extractText) == .failed(failure) }
+        XCTAssertNotNil(coordinator.waitingFailure(for: source, operation: .extractText, sendingTo: [.anthropic]))
+        coordinator.extractText(from: source, keepingLineBreaks: true)
+        try await started(recognizer, 1).send(.started(info), .delta("Open daily"), .finished(.completed))
+        await waitUntil("this Mac read it") {
+            if case .failed? = coordinator.outcome(for: source, operation: .extractText) { false } else {
+                hasSettled(coordinator, source)
+            }
+        }
+
+        let wait = try XCTUnwrap(coordinator.waitingFailure(for: source, operation: .extractText,
+                                                            sendingTo: [.anthropic]))
+        XCTAssertEqual(wait.notBefore, Date(timeIntervalSinceReferenceDate: 800_000_600))
+        XCTAssertTrue(coordinator.hasWaits(for: source, operation: .extractText))
+        XCTAssertFalse(coordinator.hasWaits(for: source, operation: .translate))
+        // A clock set back doesn't hold it longer than a provider may ask to wait.
+        clock.now -= 2 * 86_400
+        XCTAssertNil(coordinator.waitingFailure(for: source, operation: .extractText, sendingTo: [.anthropic]))
+        clock.now += 2 * 86_400 + 600
+        XCTAssertNil(coordinator.waitingFailure(for: source, operation: .extractText, sendingTo: [.anthropic]))
+        XCTAssertFalse(coordinator.hasWaits(for: source, operation: .extractText))
+    }
+
+    func testAPersonsRequestToAProviderThatWaitsEndsAtOnceUnsentAndSaysWhy() async throws {
+        let (controller, store) = try await makeStore()
+        let source = try await insertClip("Poster", into: controller)
+        let recognizer = ScriptedRecognizer()
+        let cloud = SendingImageTranslator()
+        let clock = TestClock(Date(timeIntervalSinceReferenceDate: 800_000_000))
+        let coordinator = try await makeCloudCoordinator(controller, store, recognizer, now: { clock.now })
+        coordinator.extractText(from: source, keepingLineBreaks: true, using: cloud)
+        try await startedSource(cloud.recognizer, 0).end(throwing: tooManyRequests(waiting: 600))
+        await waitUntil("the model's request failed") { hasSettled(coordinator, source) }
+        // This Mac finds no text meanwhile.
+        coordinator.extractText(from: source, keepingLineBreaks: true)
+        try await started(recognizer, 0).send(.started(info), .finished(.completed))
+        await waitUntil("this Mac found none") { coordinator.outcome(for: source, operation: .extractText) == .noText }
+
+        // Asked of the model again, however it is asked for, nothing is sent: beside what was made, the item says why
+        // and when trying again may help, without the wait the provider asked for then.
+        coordinator.extractText(from: source, keepingLineBreaks: true, using: cloud)
+
+        let failure = try XCTUnwrap(coordinator.failure(for: source, operation: .extractText))
+        XCTAssertEqual(failure.kind, .rateLimited)
+        XCTAssertEqual(failure.message, "Too many requests.")
+        XCTAssertEqual(failure.notBefore, Date(timeIntervalSinceReferenceDate: 800_000_600))
+        XCTAssertEqual(coordinator.outcome(for: source, operation: .extractText), .noText)
+        // Asked again while it says so, nothing changes.
+        let ending = coordinator.latestEnding(for: source, operation: .extractText)
+        coordinator.extractText(from: source, keepingLineBreaks: true, using: cloud)
+        XCTAssertEqual(coordinator.latestEnding(for: source, operation: .extractText), ending)
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertNil(cloud.recognizer.source(1))
+        clock.now += 600
+        coordinator.extractText(from: source, keepingLineBreaks: true, using: cloud)
+        _ = try await startedSource(cloud.recognizer, 1)
+    }
+
+    func testATranslationToAProviderThatWaitsEndsAtOnceUnsentInThatLanguageOnly() async throws {
+        let (controller, store) = try await makeStore()
+        let source = try await insertClip("Quarterly plan", into: controller)
+        let recognizer = ScriptedRecognizer()
+        let cloud = SendingImageTranslator()
+        let coordinator = try await makeCloudCoordinator(controller, store, recognizer)
+        let (french, german) = (Locale.Language(identifier: "fr"), Locale.Language(identifier: "de"))
+        coordinator.translate(source, to: french, using: cloud)
+        try await startedTranslation(cloud.text, 0).end(throwing: tooManyRequests(waiting: 600))
+        await waitUntil("the translation failed") { hasSettled(coordinator, source, .translate) }
+        coordinator.translate(source, to: german, using: cloud)
+        try await startedTranslation(cloud.text, 1).end(throwing: GenerationError(kind: .overloaded,
+                                                                                   message: "Claude is busy."))
+        await waitUntil("German failed otherwise") {
+            if case .failed(let error)? = coordinator.outcome(for: source, operation: .translate) {
+                error.kind == .overloaded
+            } else { false }
+        }
+
+        // French again, as Try Again asks for it: nothing is sent, and the item says why.
+        coordinator.translate(source, to: french, using: cloud)
+
+        guard case .failed(let failure)? = coordinator.outcome(for: source, operation: .translate) else {
+            return XCTFail("It says why")
+        }
+        XCTAssertEqual(failure.kind, .rateLimited)
+        XCTAssertNotNil(failure.notBefore)
+        XCTAssertEqual(coordinator.failedRequest(for: source, operation: .translate)?.targetLanguage, "fr")
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertNil(cloud.text.request(2))
+        // An image's translation into French by that model is neither read here nor sent, its text yet to be read.
+        let image = try await insertClip("Poster", into: controller)
+        coordinator.translateText(inImage: image, to: french, keepingLineBreaks: true, recognizingWith: cloud,
+                                  translatingWith: cloud)
+        try await startedImageTranslation(cloud, 0).end(throwing: tooManyRequests(waiting: 600))
+        await waitUntil("the image's translation failed") { hasSettled(coordinator, image, .translate) }
+        coordinator.translateText(inImage: image, to: french, keepingLineBreaks: true, translatingWith: cloud)
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertNil(recognizer.source(0), "Not read on this Mac either")
+        XCTAssertNil(cloud.imageRequest(1))
+        XCTAssertNil(cloud.text.request(2))
+    }
+
+    func testOpeningOnARequestThatWaitsSaysWhyWhereAnotherFailureShows() async throws {
+        let (controller, store) = try await makeStore()
+        let source = try await insertClip("Busy", into: controller)
+        let recognizer = ScriptedRecognizer()
+        let cloud = SendingImageTranslator()
+        let coordinator = try await makeCloudCoordinator(controller, store, recognizer)
+        coordinator.extractText(from: source, keepingLineBreaks: true, using: cloud)
+        try await startedSource(cloud.recognizer, 0).end(throwing: tooManyRequests(waiting: 600))
+        await waitUntil("the model's request failed") { hasSettled(coordinator, source) }
+        let failure = GenerationError(kind: .engineUnavailable, message: "Synthetic failure.")
+        coordinator.extractText(from: source, keepingLineBreaks: true)
+        try await started(recognizer, 0).end(throwing: failure)
+        await waitUntil("this Mac failed") { coordinator.outcome(for: source, operation: .extractText) == .failed(failure) }
+
+        // As a column opening asks for it with the model: nothing is sent, and the item says why.
+        coordinator.extractTextUnlessMade(from: source, keepingLineBreaks: true, using: cloud)
+
+        guard case .failed(let shown)? = coordinator.outcome(for: source, operation: .extractText) else {
+            return XCTFail("It says why")
+        }
+        XCTAssertEqual(shown.kind, .rateLimited)
+        XCTAssertEqual(shown.message, "Too many requests.")
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertNil(cloud.recognizer.source(1))
+    }
+
+    func testARequestThatWaitsLeavesAnImagesTranslationUnderWay() async throws {
+        let (controller, store) = try await makeStore()
+        let cloud = SendingImageTranslator()
+        let luna = SendingImageTranslator(readsImages: true, model: CatalogModel(
+            provider: .openAI, id: "gpt-6-luna", displayName: "GPT-6 Luna", outputLimit: 8_192))
+        let coordinator = try await makeCloudCoordinator(controller, store, ScriptedRecognizer())
+        let source = try await insertClip("Poster", into: controller)
+        let french = Locale.Language(identifier: "fr")
+        coordinator.translateText(inImage: source, to: french, keepingLineBreaks: true, recognizingWith: cloud,
+                                  translatingWith: cloud)
+        try await startedImageTranslation(cloud, 0).end(throwing: tooManyRequests(waiting: 600))
+        await waitUntil("Claude turned it away") { hasSettled(coordinator, source, .translate) }
+        // Another model reads it and translates it in one request.
+        coordinator.translateText(inImage: source, to: french, keepingLineBreaks: true, recognizingWith: luna,
+                                  translatingWith: luna)
+        let reading = try await startedImageTranslation(luna, 0)
+
+        // Asked of Claude meanwhile, nothing is sent, and the request under way goes on as it is: its translation is
+        // the image's.
+        coordinator.translateText(inImage: source, to: french, keepingLineBreaks: true, recognizingWith: cloud,
+                                  translatingWith: cloud)
+        reading.send(.started(cloudInfo), .delta(tagged("Open daily", "Ouvert tous les jours")), .finished(.completed))
+
+        await waitUntil("the translation is made") {
+            if case .failed? = coordinator.outcome(for: source, operation: .translate) { false } else {
+                hasSettled(coordinator, source, .translate)
+            }
+        }
+        XCTAssertNil(cloud.imageRequest(1))
+    }
+
+    func testARequestThatWaitsLeavesAJobUnderWayOnThisMac() async throws {
+        let (controller, store) = try await makeStore()
+        let source = try await insertClip("Quarterly plan", into: controller)
+        let translator = ScriptedTranslator()
+        let cloud = SendingImageTranslator()
+        let coordinator = try await makeCloudCoordinator(controller, store, ScriptedRecognizer(), translator: translator)
+        let french = Locale.Language(identifier: "fr")
+        coordinator.translate(source, to: french, using: cloud)
+        try await startedTranslation(cloud.text, 0).end(throwing: tooManyRequests(waiting: 600))
+        await waitUntil("Claude turned it away") { hasSettled(coordinator, source, .translate) }
+        let failure = GenerationError(kind: .engineUnavailable, message: "Synthetic failure.")
+        coordinator.translate(source, to: french)
+        try await startedTranslation(translator, 0).end(throwing: failure)
+        await waitUntil("this Mac failed") { coordinator.outcome(for: source, operation: .translate) == .failed(failure) }
+        coordinator.translate(source, to: french)
+        let underWay = try await startedTranslation(translator, 1)
+
+        // Asked of Claude meanwhile: nothing is sent, and this Mac's translation goes on.
+        coordinator.translate(source, to: french, using: cloud)
+        underWay.send(.started(info), .delta("Plan trimestriel"), .finished(.completed))
+
+        await waitUntil("this Mac's translation is made") {
+            if case .failed? = coordinator.outcome(for: source, operation: .translate) { false } else {
+                hasSettled(coordinator, source, .translate)
+            }
+        }
+        XCTAssertNil(cloud.text.request(1))
+    }
+
+    func testForgettingSavedResultsLeavesWhatIsUnderWayAndFailures() async throws {
+        let (controller, store) = try await makeStore()
+        let recognizer = ScriptedRecognizer()
+        let translator = ScriptedTranslator()
+        let coordinator = try await makeCoordinator(controller, store, recognizer, translator: translator)
+        let read = try await insertClip("Read", into: controller)
+        let none = try await insertClip("None", into: controller)
+        let failed = try await insertClip("Failed", into: controller)
+        let underWay = try await insertClip("Under way", into: controller)
+        coordinator.extractText(from: read, keepingLineBreaks: true)
+        try await started(recognizer, 0).send(.started(info), .delta("Open daily"), .finished(.completed))
+        coordinator.extractText(from: none, keepingLineBreaks: true)
+        try await started(recognizer, 1).send(.started(info), .finished(.completed))
+        let failure = GenerationError(kind: .engineUnavailable, message: "Synthetic failure.")
+        coordinator.translate(failed, to: Locale.Language(identifier: "fr"))
+        try await startedTranslation(translator, 0).end(throwing: failure)
+        coordinator.extractText(from: underWay, keepingLineBreaks: true)
+        let job = try await started(recognizer, 2)
+        await waitUntil("each has ended") {
+            if case .saved? = coordinator.outcome(for: read, operation: .extractText),
+               coordinator.outcome(for: none, operation: .extractText) == .noText {
+                coordinator.outcome(for: failed, operation: .translate) == .failed(failure)
+            } else { false }
+        }
+        _ = try await store.removeAll()
+
+        coordinator.forgetSavedResults()
+
+        XCTAssertNil(coordinator.outcome(for: read, operation: .extractText))
+        XCTAssertNil(coordinator.outcome(for: none, operation: .extractText))
+        XCTAssertEqual(coordinator.outcome(for: failed, operation: .translate), .failed(failure),
+                       "A failure isn't a result")
+        XCTAssertEqual(coordinator.clearedResults, 1)
+        // What is under way goes on, and what it makes shows.
+        job.send(.started(info), .delta("Still reading"), .finished(.completed))
+        await waitUntil("it is saved") {
+            if case .saved? = coordinator.outcome(for: underWay, operation: .extractText) { true } else { false }
+        }
+        // Asked for unless made, an item forgotten is read again.
+        coordinator.extractTextUnlessMade(from: read, keepingLineBreaks: true)
+        _ = try await started(recognizer, 3)
+    }
+
+    func testForgettingSavedResultsLeavesSavesUnderWayAndAFailureBesideWhatWasMade() async throws {
+        let (controller, store) = try await makeStore()
+        let recognizer = ScriptedRecognizer()
+        let saving = try await insertClip("Saving", into: controller)
+        let none = try await insertClip("None", into: controller)
+        let failedAgain = try await insertClip("Failed again", into: controller)
+        let coordinator = try await makeCoordinator(controller, store, recognizer)
+        coordinator.extractText(from: failedAgain, keepingLineBreaks: true)
+        try await started(recognizer, 0).send(.started(info), .delta("Open daily"), .finished(.completed))
+        await waitUntil("the text is saved") {
+            if case .saved? = coordinator.outcome(for: failedAgain, operation: .extractText) { true } else { false }
+        }
+        let failure = GenerationError(kind: .engineUnavailable, message: "Synthetic failure.")
+        coordinator.extractText(from: failedAgain, keepingLineBreaks: true)
+        try await started(recognizer, 1).end(throwing: failure)
+        await waitUntil("it failed beside the text") {
+            coordinator.failure(for: failedAgain, operation: .extractText) == failure
+        }
+        // Text, and that an image has none, whose saves wait for the store.
+        let busy = try await occupyWriter(of: controller, for: 2)
+        coordinator.extractText(from: saving, keepingLineBreaks: true)
+        try await started(recognizer, 2).send(.started(info), .delta("Total 12.80"), .finished(.completed))
+        coordinator.extractText(from: none, keepingLineBreaks: true)
+        try await started(recognizer, 3).send(.started(info), .finished(.completed))
+        await waitUntil("both wait for the store") {
+            if case .saving? = coordinator.outcome(for: saving, operation: .extractText) {
+                coordinator.outcome(for: none, operation: .extractText) == .noText
+            } else { false }
+        }
+
+        coordinator.forgetSavedResults()
+
+        // The failure shows on its own; what waits for the store lands and shows.
+        XCTAssertEqual(coordinator.outcome(for: failedAgain, operation: .extractText), .failed(failure))
+        XCTAssertEqual(coordinator.outcome(for: none, operation: .extractText), .noText)
+        try await busy.value
+        await waitUntil("the text is saved") {
+            if case .saved? = coordinator.outcome(for: saving, operation: .extractText) { true } else { false }
+        }
+        XCTAssertEqual(coordinator.outcome(for: none, operation: .extractText), .noText)
+    }
+
+    func testForgettingSavedResultsBringsBackNoFailureALaterEndingHid() async throws {
+        let (controller, store) = try await makeStore()
+        let source = try await insertClip("Receipt", into: controller)
+        let recognizer = ScriptedRecognizer()
+        let coordinator = try await makeCoordinator(controller, store, recognizer)
+        coordinator.extractText(from: source, keepingLineBreaks: true)
+        try await started(recognizer, 0).send(.started(info), .delta("Total 12.80"), .finished(.completed))
+        await waitUntil("the text is saved") { hasSettled(coordinator, source) }
+        let failure = GenerationError(kind: .engineUnavailable, message: "Synthetic failure.")
+        coordinator.extractText(from: source, keepingLineBreaks: true)
+        try await started(recognizer, 1).end(throwing: failure)
+        await waitUntil("it failed beside the text") {
+            coordinator.failure(for: source, operation: .extractText) == failure
+        }
+        // Asked again and stopped: the failure is no longer how the latest job ended, and doesn't show.
+        coordinator.extractText(from: source, keepingLineBreaks: false)
+        _ = try await started(recognizer, 2)
+        coordinator.stop(source, operation: .extractText)
+        await waitUntil("the third job ended") { coordinator.job(for: source, operation: .extractText) == nil }
+        XCTAssertNil(coordinator.failure(for: source, operation: .extractText))
+
+        coordinator.forgetSavedResults()
+
+        XCTAssertNil(coordinator.outcome(for: source, operation: .extractText),
+                     "Nothing made is left, and the failure the stopped job hid doesn't show on its own")
+    }
+
+    func testForgettingSavedResultsLeavesASaveTheStoreRefusesNothingToBringBack() async throws {
+        let (controller, store) = try await makeStore()
+        let source = try await insertClip("Receipt", into: controller)
+        let recognizer = ScriptedRecognizer()
+        let coordinator = try await makeCoordinator(controller, store, recognizer)
+        coordinator.extractText(from: source, keepingLineBreaks: true)
+        try await started(recognizer, 0).send(.started(info), .delta("Total 12.80"), .finished(.completed))
+        await waitUntil("the first result is saved") { hasSettled(coordinator, source) }
+        coordinator.extractText(from: source, keepingLineBreaks: false)
+        let second = try await started(recognizer, 1)
+        // Meanwhile the item goes, so the store won't take what the second job makes once it may write.
+        let identity = try await controller.identity()
+        let permit = try await StoreSafetyGate(controller: controller).permit(.maintenance)
+        _ = try await LifecycleService(controller: controller).remove(ref: source, at: Date(), expecting: identity,
+                                                                      permit: permit)
+        let busy = try await occupyWriter(of: controller, for: 2)
+        second.send(.started(info), .delta("Total 12.80 EUR"), .finished(.completed))
+        await waitUntil("its text waits for the store") {
+            if case .saving? = coordinator.outcome(for: source, operation: .extractText) { true } else { false }
+        }
+
+        coordinator.forgetSavedResults()
+        try await busy.value
+        await waitUntil("the store refused it") {
+            if case .saving? = coordinator.outcome(for: source, operation: .extractText) { false } else { true }
+        }
+
+        XCTAssertEqual(coordinator.outcome(for: source, operation: .extractText), .failed(.contentUnavailable),
+                       "The refused save says why on its own, without the text that was cleared")
+    }
+
+    func testATranslationTurnedAwayWaitsOnlyInItsOwnLanguage() async throws {
+        let (controller, store) = try await makeStore()
+        let source = try await insertClip("Quarterly plan", into: controller)
+        let cloud = SendingImageTranslator()
+        let coordinator = try await makeCloudCoordinator(controller, store, ScriptedRecognizer())
+        let (french, german) = (Locale.Language(identifier: "fr"), Locale.Language(identifier: "de"))
+        coordinator.translate(source, to: french, using: cloud)
+        try await startedTranslation(cloud.text, 0).end(throwing: tooManyRequests(waiting: 600))
+        await waitUntil("the translation failed") { hasSettled(coordinator, source, .translate) }
+        XCTAssertNotNil(coordinator.waitingFailure(for: source, operation: .translate, sendingTo: [.anthropic],
+                                                   into: french))
+        XCTAssertNotNil(coordinator.waitingFailure(for: source, operation: .translate, sendingTo: [.anthropic]),
+                        "Into any language")
+        XCTAssertNil(coordinator.waitingFailure(for: source, operation: .translate, sendingTo: [.anthropic],
+                                                into: german))
+
+        // Asked for unless made, as a column opening asks for it, French is sent nothing; German, a new request, goes.
+        coordinator.translateUnlessMade(source, to: french, using: cloud)
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertNil(cloud.text.request(1))
+        coordinator.translateUnlessMade(source, to: german, using: cloud)
+        _ = try await startedTranslation(cloud.text, 1)
+    }
+
+    func testTranslatingAnImageInOneRequestToAnotherProviderGoesWhileItsReaderWaits() async throws {
+        let (controller, store) = try await makeStore()
+        let cloud = SendingImageTranslator()
+        let luna = SendingImageTranslator(readsImages: true,
+                                          model: CatalogModel(provider: .openAI, id: "gpt-6-luna",
+                                                              displayName: "GPT-6 Luna", outputLimit: 8_192))
+        let coordinator = try await makeCloudCoordinator(controller, store, ScriptedRecognizer())
+        let source = try await insertClip("Poster", into: controller)
+        coordinator.extractText(from: source, keepingLineBreaks: true, using: cloud)
+        try await startedSource(cloud.recognizer, 0).end(throwing: tooManyRequests(waiting: 600))
+        await waitUntil("the recognition failed") { hasSettled(coordinator, source) }
+
+        // Read and translated in one request to the other provider, nothing waits for the one that turned reading away.
+        coordinator.translateImageUnlessMade(source, to: Locale.Language(identifier: "fr"), keepingLineBreaks: true,
+                                             recognizingWith: cloud, translatingWith: luna)
+
+        _ = try await startedImageTranslation(luna, 0)
+        XCTAssertNil(cloud.recognizer.source(1))
     }
 
     func testTextRecognizedBeforeIsTranslatedWithoutRecognizingAgain() async throws {
@@ -1497,16 +2107,19 @@ final class DerivedTextCoordinatorTests: XCTestCase {
         let coordinator = try await makeCoordinator(controller, store, ScriptedRecognizer(), translator: translator,
                                                     text: { _ in Self.french })
         coordinator.translateAutomatically(copied, fixed: nil, lastUsed: "zh-Hans")
-        let copiedJob = try await startedTranslation(translator, 0)
+        _ = try await startedTranslation(translator, 0)
         coordinator.translateAutomatically(viewed, fixed: nil, lastUsed: "zh-Hans", whileViewed: true)
-        await waitUntil("it waits") { coordinator.job(for: viewed, operation: .translate) != nil }
+        _ = try await startedTranslation(translator, 1)
 
         coordinator.stopTranslationWhileViewed(viewed)
-        // The one made for a copy goes on: only what was made for the card being viewed stops.
-        coordinator.stopTranslationWhileViewed(copied)
 
         await waitUntil("it stops") { coordinator.job(for: viewed, operation: .translate) == nil }
         XCTAssertNil(coordinator.outcome(for: viewed, operation: .translate))
+        // The one made for a copy, which gave way to it, is made again and goes on: only what was made for the card
+        // being viewed stops.
+        let copiedJob = try await startedTranslation(translator, 2)
+        coordinator.stopTranslationWhileViewed(copied)
+        try await Task.sleep(for: .milliseconds(100))
         XCTAssertFalse(copiedJob.wasCancelled)
         XCTAssertNotNil(coordinator.job(for: copied, operation: .translate))
         // One asked for while it is checked, and left before it starts, never starts.
@@ -1559,6 +2172,844 @@ final class DerivedTextCoordinatorTests: XCTestCase {
         XCTAssertEqual(translator.waitingForStatus, 1)
         translator.releaseStatuses()
         _ = try await startedTranslation(translator, 0)
+    }
+
+    // MARK: Engines a person chooses
+
+    func testWhatAPersonAsksForGoesToTheEngineTheyChoseInTheCloudLane() async throws {
+        let (controller, store) = try await makeStore()
+        let image = try await insertClip("Poster", into: controller)
+        let clip = try await insertClip("Quarterly plan", into: controller)
+        let recognizer = ScriptedRecognizer()
+        let translator = ScriptedTranslator()
+        let coordinator = try await makeCoordinator(controller, store, recognizer, translator: translator)
+        let cloudRecognizer = ScriptedRecognizer(tier: .cloud)
+        let cloudTranslator = ScriptedTranslator(tier: .cloud)
+
+        let recognition = try XCTUnwrap(coordinator.extractText(from: image, keepingLineBreaks: true,
+                                                                using: cloudRecognizer))
+        let translation = try XCTUnwrap(coordinator.translate(clip, to: Locale.Language(identifier: "fr"),
+                                                              using: cloudTranslator))
+
+        XCTAssertEqual(recognition.lane, .cloud)
+        XCTAssertEqual(recognition.priority, .user)
+        XCTAssertEqual(translation.lane, .cloud)
+        try await startedSource(cloudRecognizer, 0).send(.started(cloudInfo), .usage(cloudUsage), .delta("Open daily"),
+                                                         .finished(.completed))
+        try await startedTranslation(cloudTranslator, 0).send(.started(cloudInfo), .usage(cloudUsage),
+                                                              .delta("Plan trimestriel"), .finished(.completed))
+        await waitUntil("both are saved") {
+            hasSettled(coordinator, image) && hasSettled(coordinator, clip, .translate)
+        }
+        // Each is kept with the model that made it and what it used.
+        let recognized = try await store.result(for: image, operation: .extractText)
+        XCTAssertEqual(recognized?.text, "Open daily")
+        XCTAssertEqual(recognized?.engine, "Claude Haiku 5.5")
+        XCTAssertEqual(recognized?.model, "claude-haiku-5-5")
+        XCTAssertEqual(recognized?.usage, cloudUsage)
+        let translated = try await store.result(for: clip, operation: .translate)
+        XCTAssertEqual(translated?.text, "Plan trimestriel")
+        XCTAssertEqual(translated?.engine, "Claude Haiku 5.5")
+        XCTAssertNil(recognizer.source(0), "This Mac's engine was asked for nothing")
+        XCTAssertNil(translator.request(0))
+    }
+
+    func testWhatIsAskedForUnlessMadeStartsWithTheEngineChosen() async throws {
+        let (controller, store) = try await makeStore()
+        let image = try await insertClip("Poster", into: controller)
+        let clip = try await insertClip("Quarterly plan", into: controller)
+        let recognizer = ScriptedRecognizer()
+        let translator = ScriptedTranslator()
+        let coordinator = try await makeCoordinator(controller, store, recognizer, translator: translator)
+        let cloudRecognizer = ScriptedRecognizer(tier: .cloud)
+        let cloudTranslator = ScriptedTranslator(tier: .cloud)
+
+        coordinator.extractTextUnlessMade(from: image, keepingLineBreaks: false, using: cloudRecognizer)
+        coordinator.translateUnlessMade(clip, to: Locale.Language(identifier: "fr"), using: cloudTranslator)
+
+        _ = try await startedSource(cloudRecognizer, 0)
+        _ = try await startedTranslation(cloudTranslator, 0)
+        XCTAssertEqual(cloudRecognizer.layouts, [false])
+        XCTAssertEqual(coordinator.job(for: image, operation: .extractText)?.lane, .cloud)
+        XCTAssertEqual(coordinator.job(for: clip, operation: .translate)?.lane, .cloud)
+        XCTAssertNil(recognizer.source(0))
+        XCTAssertNil(translator.request(0))
+    }
+
+    func testAskedForAgainWhileTheStoreIsReadItStartsWithTheEngineAskedForLast() async throws {
+        let (controller, store) = try await makeStore()
+        let clip = try await insertClip("Quarterly plan", into: controller)
+        let translator = ScriptedTranslator()
+        let coordinator = try await makeCoordinator(controller, store, ScriptedRecognizer(), translator: translator)
+        let cloudTranslator = ScriptedTranslator(tier: .cloud)
+
+        coordinator.translateUnlessMade(clip, to: Locale.Language(identifier: "fr"), using: cloudTranslator)
+        coordinator.translateUnlessMade(clip, to: Locale.Language(identifier: "fr"))
+
+        _ = try await startedTranslation(translator, 0)
+        XCTAssertEqual(coordinator.job(for: clip, operation: .translate)?.lane, .onDevice)
+        XCTAssertNil(cloudTranslator.request(0))
+    }
+
+    func testTheTextInAnImageIsRecognizedAndTranslatedWithTheEnginesChosen() async throws {
+        let (controller, store) = try await makeStore()
+        let recognizer = ScriptedRecognizer()
+        let translator = ScriptedTranslator()
+        let coordinator = try await makeCoordinator(controller, store, recognizer, translator: translator)
+        let source = try await insertClip("Poster", into: controller)
+        let cloudRecognizer = ScriptedRecognizer(tier: .cloud)
+        let cloudTranslator = ScriptedTranslator(tier: .cloud)
+
+        coordinator.translateImageUnlessMade(source, to: Locale.Language(identifier: "fr"), keepingLineBreaks: true,
+                                             recognizingWith: cloudRecognizer, translatingWith: cloudTranslator)
+
+        let recognition = try await startedSource(cloudRecognizer, 0)
+        XCTAssertEqual(coordinator.job(for: source, operation: .extractText)?.lane, .cloud)
+        recognition.send(.started(cloudInfo), .delta("Open daily"), .finished(.completed))
+        let translation = try await startedTranslation(cloudTranslator, 0)
+        XCTAssertEqual(coordinator.job(for: source, operation: .translate)?.lane, .cloud)
+        let text = try await XCTUnwrap(cloudTranslator.request(0)).text()
+        XCTAssertEqual(text, "Open daily")
+        translation.send(.started(cloudInfo), .delta("Ouvert tous les jours"), .finished(.completed))
+        await waitUntil("the translation is saved") { hasSettled(coordinator, source, .translate) }
+        XCTAssertNil(recognizer.source(0))
+        XCTAssertNil(translator.request(0))
+    }
+
+    func testEachStepOfTranslatingTheTextInAnImageUsesItsOwnEngine() async throws {
+        let (controller, store) = try await makeStore()
+        let recognizer = ScriptedRecognizer()
+        let translator = ScriptedTranslator()
+        let coordinator = try await makeCoordinator(controller, store, recognizer, translator: translator)
+        let source = try await insertClip("Poster", into: controller)
+        let cloudTranslator = ScriptedTranslator(tier: .cloud)
+
+        // The text is read on this Mac, and only the text goes to the cloud model to be translated.
+        coordinator.translateText(inImage: source, to: Locale.Language(identifier: "fr"), keepingLineBreaks: true,
+                                  translatingWith: cloudTranslator)
+
+        try await startedSource(recognizer, 0).send(.started(info), .delta("Open daily"), .finished(.completed))
+        _ = try await startedTranslation(cloudTranslator, 0)
+        XCTAssertEqual(coordinator.job(for: source, operation: .translate)?.lane, .cloud)
+        XCTAssertNil(translator.request(0))
+    }
+
+    func testTextKnownInAnImageIsTranslatedWithTheEngineChosenWithoutReadingItAgain() async throws {
+        let (controller, store) = try await makeStore()
+        let kept = try await insertClip("Kept", into: controller)
+        let read = try await insertClip("Read", into: controller)
+        _ = try await store.save(GenerationSnapshot(phase: .finished(.completed), info: info,
+                                                    texts: [.main: "Kept text"]),
+                                 for: DerivedTextRequest(source: kept, operation: .extractText, keepsLineBreaks: true))
+        let recognizer = ScriptedRecognizer()
+        let coordinator = try await makeCoordinator(controller, store, recognizer)
+        coordinator.extractText(from: read, keepingLineBreaks: true)
+        try await startedSource(recognizer, 0).send(.started(info), .delta("Read text"), .finished(.completed))
+        await waitUntil("the text is saved") { hasSettled(coordinator, read) }
+        let cloudRecognizer = ScriptedRecognizer(tier: .cloud)
+        let cloudTranslator = ScriptedTranslator(tier: .cloud)
+
+        // Text kept from before, and text read in this session.
+        coordinator.translateImageUnlessMade(kept, to: Locale.Language(identifier: "fr"), keepingLineBreaks: true,
+                                             recognizingWith: cloudRecognizer, translatingWith: cloudTranslator)
+        coordinator.translateText(inImage: read, to: Locale.Language(identifier: "fr"), keepingLineBreaks: true,
+                                  recognizingWith: cloudRecognizer, translatingWith: cloudTranslator)
+
+        _ = try await startedTranslation(cloudTranslator, 0)
+        _ = try await startedTranslation(cloudTranslator, 1)
+        let first = try await XCTUnwrap(cloudTranslator.request(0)).text()
+        let second = try await XCTUnwrap(cloudTranslator.request(1)).text()
+        XCTAssertEqual(Set([first, second]), ["Kept text", "Read text"])
+        XCTAssertNil(cloudRecognizer.source(0), "Nothing is read again")
+    }
+
+    func testATranslationWaitingForARecognitionUnderWayUsesTheEngineChosenForIt() async throws {
+        let (controller, store) = try await makeStore()
+        let recognizer = ScriptedRecognizer()
+        let translator = ScriptedTranslator()
+        let coordinator = try await makeCoordinator(controller, store, recognizer, translator: translator)
+        let source = try await insertClip("Poster", into: controller)
+        let cloudTranslator = ScriptedTranslator(tier: .cloud)
+        coordinator.extractText(from: source, keepingLineBreaks: true)
+        let recognition = try await startedSource(recognizer, 0)
+
+        coordinator.translateText(inImage: source, to: Locale.Language(identifier: "fr"), keepingLineBreaks: true,
+                                  translatingWith: cloudTranslator)
+        recognition.send(.started(info), .delta("Open daily"), .finished(.completed))
+
+        _ = try await startedTranslation(cloudTranslator, 0)
+        let text = try await XCTUnwrap(cloudTranslator.request(0)).text()
+        XCTAssertEqual(text, "Open daily")
+        XCTAssertNil(translator.request(0))
+    }
+
+    func testTheTextInAnImageAskedForAgainWhileTheStoreIsReadUsesTheEnginesAskedForLast() async throws {
+        let (controller, store) = try await makeStore()
+        let recognizer = ScriptedRecognizer()
+        let translator = ScriptedTranslator()
+        let coordinator = try await makeCoordinator(controller, store, recognizer, translator: translator)
+        let source = try await insertClip("Poster", into: controller)
+        let firstRecognizer = ScriptedRecognizer(tier: .cloud)
+        let firstTranslator = ScriptedTranslator(tier: .cloud)
+        let lastRecognizer = ScriptedRecognizer(tier: .cloud)
+        let lastTranslator = ScriptedTranslator(tier: .cloud)
+
+        coordinator.translateText(inImage: source, to: Locale.Language(identifier: "fr"), keepingLineBreaks: true,
+                                  recognizingWith: firstRecognizer, translatingWith: firstTranslator)
+        coordinator.translateImageUnlessMade(source, to: Locale.Language(identifier: "fr"), keepingLineBreaks: true,
+                                             recognizingWith: lastRecognizer, translatingWith: lastTranslator)
+
+        try await startedSource(lastRecognizer, 0).send(.started(cloudInfo), .delta("Open daily"),
+                                                        .finished(.completed))
+        _ = try await startedTranslation(lastTranslator, 0)
+        XCTAssertNil(firstRecognizer.source(0))
+        XCTAssertNil(firstTranslator.request(0))
+        XCTAssertNil(recognizer.source(0))
+    }
+
+    func testATranslationAskedForWhileTheTextInAnImageIsWaitedForUsesItsEngine() async throws {
+        let (controller, store) = try await makeStore()
+        let coordinator = try await makeCoordinator(controller, store, ScriptedRecognizer())
+        let source = try await insertClip("Poster", into: controller)
+        let cloudRecognizer = ScriptedRecognizer(tier: .cloud)
+        let firstTranslator = ScriptedTranslator(tier: .cloud)
+        let lastTranslator = ScriptedTranslator(tier: .cloud)
+
+        coordinator.translateText(inImage: source, to: Locale.Language(identifier: "fr"), keepingLineBreaks: true,
+                                  recognizingWith: cloudRecognizer, translatingWith: firstTranslator)
+        coordinator.translateUnlessMade(source, to: Locale.Language(identifier: "de"), using: lastTranslator)
+
+        // The image is read as it was asked to be, and its text translated as asked for last.
+        try await startedSource(cloudRecognizer, 0).send(.started(cloudInfo), .delta("Open daily"),
+                                                         .finished(.completed))
+        _ = try await startedTranslation(lastTranslator, 0)
+        XCTAssertEqual(lastTranslator.request(0)?.target, Locale.Language(identifier: "de"))
+        XCTAssertNil(firstTranslator.request(0))
+    }
+
+    func testARecognitionAskedForWhileTheStoreIsReadIsWaitedForAndItsTextTranslatedWithTheEngineChosen() async throws {
+        let (controller, store) = try await makeStore()
+        let recognizer = ScriptedRecognizer()
+        let translator = ScriptedTranslator()
+        let coordinator = try await makeCoordinator(controller, store, recognizer, translator: translator)
+        let source = try await insertClip("Poster", into: controller)
+        let cloudTranslator = ScriptedTranslator(tier: .cloud)
+
+        coordinator.translateText(inImage: source, to: Locale.Language(identifier: "fr"), keepingLineBreaks: true,
+                                  translatingWith: cloudTranslator)
+        coordinator.extractText(from: source, keepingLineBreaks: true)
+
+        let recognition = try await startedSource(recognizer, 0)
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertNil(recognizer.source(1), "The recognition under way is waited for")
+        recognition.send(.started(info), .delta("Open daily"), .finished(.completed))
+        _ = try await startedTranslation(cloudTranslator, 0)
+        XCTAssertNil(translator.request(0))
+    }
+
+    func testAPersonsRequestToACloudModelTakesOverWhatIsMadeInTheBackground() async throws {
+        let (controller, store) = try await makeStore()
+        let recognizer = ScriptedRecognizer()
+        let coordinator = try await makeCoordinator(controller, store, recognizer)
+        let source = try await insertClip("Poster", into: controller)
+        let cloudRecognizer = ScriptedRecognizer(tier: .cloud)
+        coordinator.extractAutomatically(source, keepingLineBreaks: true)
+        let background = try await startedSource(recognizer, 0)
+
+        let job = try XCTUnwrap(coordinator.extractText(from: source, keepingLineBreaks: true, using: cloudRecognizer))
+
+        XCTAssertEqual(job.lane, .cloud)
+        XCTAssertEqual(job.priority, .user)
+        await waitUntil("the background recognition stops") { background.wasCancelled }
+        _ = try await startedSource(cloudRecognizer, 0)
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertNil(recognizer.source(1), "What gave way isn't asked for again")
+    }
+
+    func testWhatIsMadeOfCopiesStaysOnThisMacWhateverAPersonChose() async throws {
+        let (controller, store) = try await makeStore()
+        let asked = try await insertClip("Asked", into: controller)
+        let copied = try await insertClip("Copied", into: controller)
+        let image = try await insertClip("Poster", into: controller)
+        let recognizer = ScriptedRecognizer()
+        let translator = ScriptedTranslator()
+        translator.script(languages: ["en-US", "fr-FR", "zh-Hans-CN"])
+        let coordinator = try await makeCoordinator(controller, store, recognizer, translator: translator,
+                                                    text: { _ in Self.french })
+        let cloudRecognizer = ScriptedRecognizer(tier: .cloud)
+        let cloudTranslator = ScriptedTranslator(tier: .cloud)
+        coordinator.translate(asked, to: Locale.Language(identifier: "zh-Hans-CN"), using: cloudTranslator)
+        coordinator.extractText(from: asked, keepingLineBreaks: true, using: cloudRecognizer)
+
+        coordinator.translateAutomatically(copied, fixed: nil, lastUsed: "zh-Hans")
+        coordinator.extractAutomatically(image, keepingLineBreaks: true)
+
+        await waitUntil("both wait in the background") {
+            coordinator.job(for: copied, operation: .translate) != nil
+                && coordinator.job(for: image, operation: .extractText) != nil
+        }
+        XCTAssertEqual(coordinator.job(for: copied, operation: .translate)?.lane, .onDevice)
+        XCTAssertEqual(coordinator.job(for: image, operation: .extractText)?.lane, .onDevice)
+        XCTAssertNotNil(translator.request(0))
+        XCTAssertNotNil(recognizer.source(0))
+        XCTAssertNil(cloudTranslator.request(1), "The cloud models are asked only for what the person asked for")
+        XCTAssertNil(cloudRecognizer.source(1))
+    }
+
+    // MARK: Reading and translating the text in an image in one request
+
+    /// A response that holds the text in an image and its translation, each in its tag.
+    private func tagged(_ text: String, _ translation: String) -> String {
+        "<\(PromptTask.imageTextTag)>\(text)</\(PromptTask.imageTextTag)>"
+            + "<\(PromptTask.translationTag)>\(translation)</\(PromptTask.translationTag)>"
+    }
+
+    /// Asks for the text in `source` to be translated into French by cloud models, the translator `translator`.
+    private func translateInOneRequest(_ coordinator: DerivedTextCoordinator, _ source: ContentRef,
+                                       with translator: ScriptedImageTranslator, into target: String = "fr") {
+        coordinator.translateImageUnlessMade(source, to: Locale.Language(identifier: target), keepingLineBreaks: false,
+                                             recognizingWith: ScriptedRecognizer(tier: .cloud),
+                                             translatingWith: translator)
+    }
+
+    func testAnImageIsReadAndTranslatedInOneRequestWhenBothAreCloudModelsThatReadImages() async throws {
+        let (controller, store) = try await makeStore()
+        let recognizer = ScriptedRecognizer()
+        let translator = ScriptedTranslator()
+        func picture(width: Int) throws -> CGImage {
+            try XCTUnwrap(CGContext(data: nil, width: width, height: 2, bitsPerComponent: 8, bytesPerRow: 0,
+                                    space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)?.makeImage())
+        }
+        let fullImage = try picture(width: 8)
+        let unreadable: @Sendable (ContentRef) async throws -> CGImage = { _ in
+            throw PreviewLoadError.couldNotDecodeImage
+        }
+        let coordinator = try await makeCoordinator(controller, store, recognizer, translator: translator,
+                                                    image: { _ in fullImage }, backgroundImage: unreadable)
+        let source = try await insertClip("Poster", into: controller)
+        let cloudRecognizer = ScriptedRecognizer(tier: .cloud)
+        let cloudTranslator = ScriptedImageTranslator()
+
+        coordinator.translateImageUnlessMade(source, to: Locale.Language(identifier: "fr"), keepingLineBreaks: false,
+                                             recognizingWith: cloudRecognizer, translatingWith: cloudTranslator)
+
+        let request = try await startedImageTranslation(cloudTranslator, 0)
+        let asked = try XCTUnwrap(cloudTranslator.imageRequest(0))
+        XCTAssertEqual(asked.target, Locale.Language(identifier: "fr"))
+        XCTAssertFalse(asked.keepsLineBreaks)
+        let read = try await asked.image()
+        XCTAssertEqual(read.width, 8, "The image is read whole")
+        // The request is the image's recognition, which the translation waits for.
+        XCTAssertEqual(coordinator.job(for: source, operation: .extractText)?.lane, .cloud)
+        XCTAssertEqual(coordinator.job(for: source, operation: .extractText)?.priority, .user)
+        XCTAssertNil(coordinator.job(for: source, operation: .translate))
+        XCTAssertEqual(coordinator.translationWaitingForText(source), Locale.Language(identifier: "fr"))
+        request.send(.started(cloudInfo), .delta(tagged("Open daily", "Ouvert tous les jours")), .usage(cloudUsage),
+                     .finished(.completed))
+        await waitUntil("both are saved") {
+            hasSettled(coordinator, source, .translate) && hasSettled(coordinator, source)
+        }
+        let translated = try await store.result(for: source, operation: .translate)
+        XCTAssertEqual(translated?.text, "Ouvert tous les jours")
+        XCTAssertEqual(translated?.targetLanguage, "fr")
+        XCTAssertEqual(translated?.usage, cloudUsage, "What the request used is counted once, with the translation")
+        let text = try await store.result(for: source, operation: .extractText)
+        XCTAssertEqual(text?.text, "Open daily")
+        XCTAssertEqual(text?.engine, "Claude Haiku 5.5")
+        XCTAssertEqual(text?.keepsLineBreaks, false)
+        XCTAssertNil(text?.usage)
+        XCTAssertNil(coordinator.translationWaitingForText(source))
+        XCTAssertNil(cloudRecognizer.source(0))
+        XCTAssertNil(recognizer.source(0))
+        XCTAssertNil(cloudTranslator.text.request(0))
+    }
+
+    func testAnImageIsReadFirstWhenItsTranslatorReadsNoImagesOrItIsReadOnThisMac() async throws {
+        let (controller, store) = try await makeStore()
+        let recognizer = ScriptedRecognizer()
+        let coordinator = try await makeCoordinator(controller, store, recognizer)
+        let first = try await insertClip("Poster", into: controller)
+        let second = try await insertClip("Sign", into: controller)
+        let third = try await insertClip("Menu", into: controller)
+        let cloudRecognizer = ScriptedRecognizer(tier: .cloud)
+        let readsNone = ScriptedImageTranslator(readsImages: false)
+        let readsImages = ScriptedImageTranslator()
+
+        // A translator that reads no images is given the text a cloud model read.
+        coordinator.translateImageUnlessMade(first, to: Locale.Language(identifier: "fr"), keepingLineBreaks: true,
+                                             recognizingWith: cloudRecognizer, translatingWith: readsNone)
+        try await startedSource(cloudRecognizer, 0).send(.started(cloudInfo), .delta("Open daily"),
+                                                         .finished(.completed))
+        _ = try await startedTranslation(readsNone.text, 0)
+        XCTAssertNil(readsNone.imageRequest(0))
+        // An image read on this Mac stays on it, whether its engine is chosen or not: only its text goes.
+        let onThisMac = ScriptedRecognizer()
+        coordinator.translateImageUnlessMade(second, to: Locale.Language(identifier: "fr"), keepingLineBreaks: true,
+                                             recognizingWith: onThisMac, translatingWith: readsImages)
+        try await startedSource(onThisMac, 0).send(.started(info), .delta("Closed"), .finished(.completed))
+        _ = try await startedTranslation(readsImages.text, 0)
+        coordinator.translateImageUnlessMade(third, to: Locale.Language(identifier: "fr"), keepingLineBreaks: true,
+                                             translatingWith: readsImages)
+        try await startedSource(recognizer, 0).send(.started(info), .delta("Soup"), .finished(.completed))
+        _ = try await startedTranslation(readsImages.text, 1)
+        XCTAssertNil(readsImages.imageRequest(0))
+    }
+
+    func testAResponseWhosePartsCantBeToldApartIsKeptWholeAsTheTranslation() async throws {
+        let (controller, store) = try await makeStore()
+        let coordinator = try await makeCoordinator(controller, store, ScriptedRecognizer())
+        let source = try await insertClip("Poster", into: controller)
+        let cloudTranslator = ScriptedImageTranslator()
+        translateInOneRequest(coordinator, source, with: cloudTranslator)
+
+        try await startedImageTranslation(cloudTranslator, 0).send(.started(cloudInfo), .delta("Ouvert tous les jours"),
+                                                                   .finished(.completed))
+
+        await waitUntil("the translation is saved") { hasSettled(coordinator, source, .translate) }
+        let translated = try await store.result(for: source, operation: .translate)
+        XCTAssertEqual(translated?.text, "Ouvert tous les jours")
+        let read = try await store.result(for: source, operation: .extractText)
+        XCTAssertNil(read, "Nothing is kept as the image's text")
+        XCTAssertNil(coordinator.outcome(for: source, operation: .extractText))
+        XCTAssertNil(coordinator.job(for: source, operation: .extractText))
+    }
+
+    func testATranslationWithoutTheTextReadKeepsNothingAsTheImagesText() async throws {
+        let (controller, store) = try await makeStore()
+        let coordinator = try await makeCoordinator(controller, store, ScriptedRecognizer())
+        let source = try await insertClip("Poster", into: controller)
+        let cloudTranslator = ScriptedImageTranslator()
+        translateInOneRequest(coordinator, source, with: cloudTranslator)
+
+        try await startedImageTranslation(cloudTranslator, 0).send(.started(cloudInfo),
+                                                                   .delta(tagged("", "Ouvert tous les jours")),
+                                                                   .finished(.completed))
+
+        await waitUntil("the translation is saved") { hasSettled(coordinator, source, .translate) }
+        let read = try await store.result(for: source, operation: .extractText)
+        XCTAssertNil(read, "The image isn't kept as having no text")
+        XCTAssertNil(coordinator.outcome(for: source, operation: .extractText))
+    }
+
+    func testTextReadWithoutATranslationIsTranslatedAsText() async throws {
+        let (controller, store) = try await makeStore()
+        let coordinator = try await makeCoordinator(controller, store, ScriptedRecognizer())
+        let source = try await insertClip("Poster", into: controller)
+        let cloudTranslator = ScriptedImageTranslator()
+        translateInOneRequest(coordinator, source, with: cloudTranslator)
+
+        try await startedImageTranslation(cloudTranslator, 0).send(.started(cloudInfo),
+                                                                   .delta(tagged("Open daily", "")),
+                                                                   .finished(.completed))
+
+        _ = try await startedTranslation(cloudTranslator.text, 0)
+        let text = try await XCTUnwrap(cloudTranslator.text.request(0)).text()
+        XCTAssertEqual(text, "Open daily")
+        await waitUntil("the text is saved") { hasSettled(coordinator, source) }
+    }
+
+    func testAnImageReadInOneRequestWithNoTextIsKeptAsHavingNone() async throws {
+        let (controller, store) = try await makeStore()
+        let coordinator = try await makeCoordinator(controller, store, ScriptedRecognizer())
+        let source = try await insertClip("Blank", into: controller)
+        let cloudTranslator = ScriptedImageTranslator()
+        translateInOneRequest(coordinator, source, with: cloudTranslator)
+
+        try await startedImageTranslation(cloudTranslator, 0).send(.started(cloudInfo), .delta(tagged("", "")),
+                                                                   .finished(.completed))
+
+        await waitUntil("both say there is no text") {
+            coordinator.outcome(for: source, operation: .translate) == .noText
+                && coordinator.outcome(for: source, operation: .extractText) == .noText
+        }
+        await coordinator.stopAndDrain()
+        let read = try await store.result(for: source, operation: .extractText)
+        XCTAssertEqual(read?.text, "", "That it has no text is kept")
+    }
+
+    func testTheTextReadIsWholeOnceItsTagClosesHoweverTheRequestEnds() async throws {
+        let (controller, store) = try await makeStore()
+        let coordinator = try await makeCoordinator(controller, store, ScriptedRecognizer())
+        let source = try await insertClip("Poster", into: controller)
+        let cloudTranslator = ScriptedImageTranslator()
+        translateInOneRequest(coordinator, source, with: cloudTranslator)
+        let request = try await startedImageTranslation(cloudTranslator, 0)
+
+        request.send(.started(cloudInfo),
+                     .delta("<\(PromptTask.imageTextTag)>Open daily</\(PromptTask.imageTextTag)>"
+                                + "<\(PromptTask.translationTag)>Ouv"))
+        request.end(throwing: GenerationError.interrupted)
+
+        await waitUntil("the text is saved") { hasSettled(coordinator, source) }
+        let read = try await store.result(for: source, operation: .extractText)
+        XCTAssertEqual(read?.text, "Open daily")
+        XCTAssertEqual(read?.status, .complete)
+        // The translation that was cut off is made from the whole text, as after a recognition.
+        _ = try await startedTranslation(cloudTranslator.text, 0)
+        let text = try await XCTUnwrap(cloudTranslator.text.request(0)).text()
+        XCTAssertEqual(text, "Open daily")
+    }
+
+    func testATranslationWhoseTagClosedIsWholeHoweverTheRequestEnds() async throws {
+        let (controller, store) = try await makeStore()
+        let coordinator = try await makeCoordinator(controller, store, ScriptedRecognizer())
+        let source = try await insertClip("Poster", into: controller)
+        let cloudTranslator = ScriptedImageTranslator()
+        translateInOneRequest(coordinator, source, with: cloudTranslator)
+        let request = try await startedImageTranslation(cloudTranslator, 0)
+
+        request.send(.started(cloudInfo), .delta(tagged("Open daily", "Ouvert tous les jours")))
+        request.end(throwing: GenerationError.interrupted)
+
+        await waitUntil("the translation is saved") { hasSettled(coordinator, source, .translate) }
+        let translated = try await store.result(for: source, operation: .translate)
+        XCTAssertEqual(translated?.text, "Ouvert tous les jours")
+        XCTAssertEqual(translated?.status, .complete)
+        XCTAssertNil(cloudTranslator.text.request(0))
+    }
+
+    func testACutOffTranslationIsMadeFromTheWholeText() async throws {
+        let (controller, store) = try await makeStore()
+        let coordinator = try await makeCoordinator(controller, store, ScriptedRecognizer())
+        let source = try await insertClip("Poster", into: controller)
+        let cloudTranslator = ScriptedImageTranslator()
+        translateInOneRequest(coordinator, source, with: cloudTranslator)
+
+        try await startedImageTranslation(cloudTranslator, 0).send(
+            .started(cloudInfo), .delta("<\(PromptTask.imageTextTag)>Open daily</\(PromptTask.imageTextTag)>"
+                                            + "<\(PromptTask.translationTag)>Ouv"), .finished(.truncated))
+
+        _ = try await startedTranslation(cloudTranslator.text, 0)
+        let text = try await XCTUnwrap(cloudTranslator.text.request(0)).text()
+        XCTAssertEqual(text, "Open daily")
+    }
+
+    func testAFailureBeforeTheTextClosesShowsInBothColumns() async throws {
+        let (controller, store) = try await makeStore()
+        let coordinator = try await makeCoordinator(controller, store, ScriptedRecognizer())
+        let source = try await insertClip("Poster", into: controller)
+        let cloudTranslator = ScriptedImageTranslator()
+        translateInOneRequest(coordinator, source, with: cloudTranslator)
+        let request = try await startedImageTranslation(cloudTranslator, 0)
+
+        request.send(.started(cloudInfo), .delta("<\(PromptTask.imageTextTag)>Open da"))
+        request.end(throwing: GenerationError.interrupted)
+
+        await waitUntil("both say why") {
+            coordinator.outcome(for: source, operation: .extractText) == .failed(.interrupted)
+                && coordinator.outcome(for: source, operation: .translate) == .failed(.interrupted)
+        }
+        XCTAssertNil(cloudTranslator.text.request(0))
+    }
+
+    func testTextOutsideTheTagsIsntTakenForATranslation() async throws {
+        let (controller, store) = try await makeStore()
+        let coordinator = try await makeCoordinator(controller, store, ScriptedRecognizer())
+        let source = try await insertClip("Poster", into: controller)
+        let cloudTranslator = ScriptedImageTranslator()
+        translateInOneRequest(coordinator, source, with: cloudTranslator)
+
+        try await startedImageTranslation(cloudTranslator, 0).send(
+            .started(cloudInfo), .delta("<\(PromptTask.imageTextTag)>Open daily</\(PromptTask.imageTextTag)>"
+                                            + "\nLet me know if you need anything else."), .finished(.completed))
+
+        _ = try await startedTranslation(cloudTranslator.text, 0)
+        let text = try await XCTUnwrap(cloudTranslator.text.request(0)).text()
+        XCTAssertEqual(text, "Open daily")
+    }
+
+    func testADeclinedTranslationIsntAskedForAgainFromTheText() async throws {
+        let (controller, store) = try await makeStore()
+        let coordinator = try await makeCoordinator(controller, store, ScriptedRecognizer())
+        let source = try await insertClip("Poster", into: controller)
+        let cloudTranslator = ScriptedImageTranslator()
+        translateInOneRequest(coordinator, source, with: cloudTranslator)
+
+        try await startedImageTranslation(cloudTranslator, 0).send(
+            .started(cloudInfo), .delta("<\(PromptTask.imageTextTag)>Open daily</\(PromptTask.imageTextTag)>"),
+            .finished(.refused))
+
+        await waitUntil("the text is saved") { hasSettled(coordinator, source) }
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertNil(cloudTranslator.text.request(0))
+        let translated = try await store.result(for: source, operation: .translate)
+        XCTAssertNil(translated)
+        // The translation says the model declined it.
+        guard case .failed(let error)? = coordinator.outcome(for: source, operation: .translate) else {
+            return XCTFail("\(String(describing: coordinator.outcome(for: source, operation: .translate)))")
+        }
+        XCTAssertEqual(error, GenerationError(kind: .declined,
+                                              message: "Claude Haiku 5.5 declined to translate this text."))
+    }
+
+    func testARequestAModelDeclinedSaysSoAndNamesTheModel() async throws {
+        let (controller, store) = try await makeStore()
+        let note = try await insertClip("Note", into: controller)
+        let image = try await insertClip("Poster", into: controller)
+        let coordinator = try await makeCoordinator(controller, store, ScriptedRecognizer())
+        let cloud = ScriptedImageTranslator()
+        let reader = ScriptedRecognizer(tier: .cloud)
+        func failure(_ source: ContentRef, _ operation: DerivedTextOperation) -> GenerationError? {
+            guard case .failed(let error)? = coordinator.outcome(for: source, operation: operation) else { return nil }
+            return error
+        }
+
+        // A translation the model declined.
+        coordinator.translate(note, to: Locale.Language(identifier: "fr"), using: cloud)
+        try await startedTranslation(cloud.text, 0).send(.started(cloudInfo), .finished(.refused))
+        await waitUntil("it says so") { failure(note, .translate) != nil }
+        XCTAssertEqual(failure(note, .translate),
+                       GenerationError(kind: .declined, message: "Claude Haiku 5.5 declined to translate this text."))
+        // Declined before the model said its name, it is a cloud model's.
+        let other = try await insertClip("Other note", into: controller)
+        coordinator.translate(other, to: Locale.Language(identifier: "fr"), using: cloud)
+        try await startedTranslation(cloud.text, 1).send(.finished(.refused))
+        await waitUntil("it says so too") { failure(other, .translate) != nil }
+        XCTAssertEqual(failure(other, .translate)?.message, "The cloud model declined to translate this text.")
+
+        // The text in an image the model declined to read, and the translation that waited for it.
+        coordinator.translateText(inImage: image, to: Locale.Language(identifier: "fr"), keepingLineBreaks: true,
+                                  recognizingWith: reader)
+        try await started(reader, 0).send(.started(cloudInfo), .finished(.refused))
+        await waitUntil("both say so") { failure(image, .extractText) != nil && failure(image, .translate) != nil }
+        let declined = GenerationError(kind: .declined,
+                                       message: "Claude Haiku 5.5 declined to read the text in this image.")
+        XCTAssertEqual(failure(image, .extractText), declined)
+        XCTAssertEqual(failure(image, .translate), declined)
+        XCTAssertEqual(coordinator.engineName(for: image, operation: .translate), "Claude Haiku 5.5")
+    }
+
+    func testStoppingTheTextStopsItsTranslationToo() async throws {
+        let (controller, store) = try await makeStore()
+        let coordinator = try await makeCoordinator(controller, store, ScriptedRecognizer())
+        let source = try await insertClip("Poster", into: controller)
+        let cloudTranslator = ScriptedImageTranslator()
+        translateInOneRequest(coordinator, source, with: cloudTranslator)
+        let request = try await startedImageTranslation(cloudTranslator, 0)
+        request.send(.started(cloudInfo),
+                     .delta("<\(PromptTask.imageTextTag)>Open daily</\(PromptTask.imageTextTag)>"
+                                + "<\(PromptTask.translationTag)>Ouv"))
+        await waitUntil("the text has come") {
+            coordinator.job(for: source, operation: .extractText)?.snapshot.text() == "Open daily"
+        }
+
+        coordinator.stop(source, operation: .extractText)
+
+        await waitUntil("the text is saved") { hasSettled(coordinator, source) }
+        let read = try await store.result(for: source, operation: .extractText)
+        XCTAssertEqual(read?.status, .complete, "Its tag had closed")
+        XCTAssertNil(coordinator.translationWaitingForText(source))
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertNil(cloudTranslator.text.request(0))
+        XCTAssertNil(coordinator.outcome(for: source, operation: .translate))
+    }
+
+    func testStoppingTheTextStopsATranslationAskedForMeanwhileToo() async throws {
+        let (controller, store) = try await makeStore()
+        let coordinator = try await makeCoordinator(controller, store, ScriptedRecognizer())
+        let source = try await insertClip("Poster", into: controller)
+        let cloudTranslator = ScriptedImageTranslator()
+        translateInOneRequest(coordinator, source, with: cloudTranslator)
+        let request = try await startedImageTranslation(cloudTranslator, 0)
+        coordinator.translateText(inImage: source, to: Locale.Language(identifier: "de"), keepingLineBreaks: false,
+                                  recognizingWith: ScriptedRecognizer(tier: .cloud), translatingWith: cloudTranslator)
+        request.send(.started(cloudInfo),
+                     .delta("<\(PromptTask.imageTextTag)>Open daily</\(PromptTask.imageTextTag)>"))
+        await waitUntil("the text has come") {
+            coordinator.job(for: source, operation: .extractText)?.snapshot.text() == "Open daily"
+        }
+
+        coordinator.stop(source, operation: .extractText)
+
+        await waitUntil("the text is saved") { hasSettled(coordinator, source) }
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertNil(cloudTranslator.text.request(0), "Nothing waited for it goes on")
+        XCTAssertNil(coordinator.translationWaitingForText(source))
+    }
+
+    func testTheRequestsOwnTranslationIsKeptWhenTheSameIsAskedForAsItEnds() async throws {
+        let (controller, store) = try await makeStore()
+        let coordinator = try await makeCoordinator(controller, store, ScriptedRecognizer())
+        let source = try await insertClip("Poster", into: controller)
+        let cloudTranslator = ScriptedImageTranslator()
+        translateInOneRequest(coordinator, source, with: cloudTranslator)
+        let request = try await startedImageTranslation(cloudTranslator, 0)
+        // Asked for again unless made, and still reading what was kept as the request ends.
+        let busy = try await occupyWriter(of: controller)
+        translateInOneRequest(coordinator, source, with: cloudTranslator)
+
+        request.send(.started(cloudInfo), .delta(tagged("Open daily", "Ouvert tous les jours")),
+                     .finished(.completed))
+        try await busy.value
+
+        await waitUntil("the translation is saved") { hasSettled(coordinator, source, .translate) }
+        let translated = try await store.result(for: source, operation: .translate)
+        XCTAssertEqual(translated?.text, "Ouvert tous les jours")
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertNil(cloudTranslator.text.request(0), "Nothing is translated again")
+    }
+
+    func testAnotherLanguageAskedForMeanwhileTranslatesTheTextRead() async throws {
+        let (controller, store) = try await makeStore()
+        let coordinator = try await makeCoordinator(controller, store, ScriptedRecognizer())
+        let source = try await insertClip("Poster", into: controller)
+        let cloudTranslator = ScriptedImageTranslator()
+        translateInOneRequest(coordinator, source, with: cloudTranslator)
+        let request = try await startedImageTranslation(cloudTranslator, 0)
+
+        coordinator.translateText(inImage: source, to: Locale.Language(identifier: "de"), keepingLineBreaks: false,
+                                  recognizingWith: ScriptedRecognizer(tier: .cloud), translatingWith: cloudTranslator)
+        XCTAssertEqual(coordinator.translationWaitingForText(source), Locale.Language(identifier: "de"))
+        request.send(.started(cloudInfo), .delta(tagged("Open daily", "Ouvert tous les jours")),
+                     .finished(.completed))
+
+        let translation = try await startedTranslation(cloudTranslator.text, 0)
+        XCTAssertEqual(cloudTranslator.text.request(0)?.target, Locale.Language(identifier: "de"))
+        let text = try await XCTUnwrap(cloudTranslator.text.request(0)).text()
+        XCTAssertEqual(text, "Open daily")
+        translation.send(.started(cloudInfo), .delta("Täglich geöffnet"), .finished(.completed))
+        await waitUntil("the translation is saved") { hasSettled(coordinator, source, .translate) }
+        let translated = try await store.result(for: source, operation: .translate)
+        XCTAssertEqual(translated?.text, "Täglich geöffnet", "The language asked for last")
+        XCTAssertNil(cloudTranslator.imageRequest(1), "The image isn't sent again")
+    }
+
+    func testAnotherLanguageAskedForMeanwhileSaysSoWhenNoTextWasRead() async throws {
+        let (controller, store) = try await makeStore()
+        let coordinator = try await makeCoordinator(controller, store, ScriptedRecognizer())
+        let source = try await insertClip("Poster", into: controller)
+        let cloudTranslator = ScriptedImageTranslator()
+        translateInOneRequest(coordinator, source, with: cloudTranslator)
+        let request = try await startedImageTranslation(cloudTranslator, 0)
+        coordinator.translateText(inImage: source, to: Locale.Language(identifier: "de"), keepingLineBreaks: false,
+                                  recognizingWith: ScriptedRecognizer(tier: .cloud), translatingWith: cloudTranslator)
+
+        request.send(.started(cloudInfo), .delta(tagged("", "Ouvert tous les jours")), .finished(.completed))
+
+        let notToldApart = GenerationError(
+            kind: .streamInterrupted, message: "The text in this image couldn't be told apart from its translation.")
+        await waitUntil("the translation asked for says why it wasn't made") {
+            coordinator.outcome(for: source, operation: .translate) == .failed(notToldApart)
+        }
+        XCTAssertNil(coordinator.translationWaitingForText(source))
+        XCTAssertNil(cloudTranslator.text.request(0))
+    }
+
+    func testATranslationUnderWayMeanwhileIsntReplacedByTheRequests() async throws {
+        let (controller, store) = try await makeStore()
+        let coordinator = try await makeCoordinator(controller, store, ScriptedRecognizer())
+        let source = try await insertClip("Poster", into: controller)
+        let cloudTranslator = ScriptedImageTranslator()
+        let other = ScriptedTranslator(tier: .cloud)
+        translateInOneRequest(coordinator, source, with: cloudTranslator)
+        let request = try await startedImageTranslation(cloudTranslator, 0)
+        coordinator.translate(source, to: Locale.Language(identifier: "de"), using: other)
+        let translation = try await startedTranslation(other, 0)
+
+        request.send(.started(cloudInfo), .delta(tagged("Open daily", "Ouvert tous les jours")),
+                     .finished(.completed))
+        await waitUntil("the text is saved") { hasSettled(coordinator, source) }
+        translation.send(.started(cloudInfo), .delta("Täglich geöffnet"), .finished(.completed))
+
+        await waitUntil("the translation is saved") { hasSettled(coordinator, source, .translate) }
+        let translated = try await store.result(for: source, operation: .translate)
+        XCTAssertEqual(translated?.text, "Täglich geöffnet")
+    }
+
+    func testTheSameLanguageAskedForMeanwhileIsTheRequestsOwn() async throws {
+        let (controller, store) = try await makeStore()
+        let coordinator = try await makeCoordinator(controller, store, ScriptedRecognizer())
+        let source = try await insertClip("Poster", into: controller)
+        let cloudTranslator = ScriptedImageTranslator()
+        translateInOneRequest(coordinator, source, with: cloudTranslator)
+        let request = try await startedImageTranslation(cloudTranslator, 0)
+
+        translateInOneRequest(coordinator, source, with: cloudTranslator)
+        try await Task.sleep(for: .milliseconds(100))
+        request.send(.started(cloudInfo), .delta(tagged("Open daily", "Ouvert tous les jours")),
+                     .finished(.completed))
+
+        await waitUntil("the translation is saved") { hasSettled(coordinator, source, .translate) }
+        let translated = try await store.result(for: source, operation: .translate)
+        XCTAssertEqual(translated?.text, "Ouvert tous les jours")
+        XCTAssertNil(cloudTranslator.text.request(0), "Nothing is translated again")
+        XCTAssertNil(cloudTranslator.imageRequest(1))
+    }
+
+    func testNothingElseReadsTheImageWhileTheRequestDoes() async throws {
+        let (controller, store) = try await makeStore()
+        let recognizer = ScriptedRecognizer()
+        let coordinator = try await makeCoordinator(controller, store, recognizer)
+        let source = try await insertClip("Poster", into: controller)
+        let cloudTranslator = ScriptedImageTranslator()
+        // A recognition in the background gives way to it.
+        coordinator.extractAutomatically(source, keepingLineBreaks: true)
+        let background = try await startedSource(recognizer, 0)
+
+        translateInOneRequest(coordinator, source, with: cloudTranslator)
+
+        _ = try await startedImageTranslation(cloudTranslator, 0)
+        await waitUntil("the background recognition stops") { background.wasCancelled }
+        // Opening the text column, or what Extract text automatically asks for, reads it no more.
+        coordinator.extractTextUnlessMade(from: source, keepingLineBreaks: true)
+        coordinator.extractAutomatically(source, keepingLineBreaks: true, whileViewed: true)
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertNil(recognizer.source(1))
+        XCTAssertNil(cloudTranslator.imageRequest(1))
+    }
+
+    func testARecognitionAskedForMeanwhileTakesOverAndItsTextIsTranslated() async throws {
+        let (controller, store) = try await makeStore()
+        let recognizer = ScriptedRecognizer()
+        let coordinator = try await makeCoordinator(controller, store, recognizer)
+        let source = try await insertClip("Poster", into: controller)
+        let cloudTranslator = ScriptedImageTranslator()
+        translateInOneRequest(coordinator, source, with: cloudTranslator)
+        let request = try await startedImageTranslation(cloudTranslator, 0)
+
+        coordinator.extractText(from: source, keepingLineBreaks: true)
+
+        await waitUntil("the request stops") { request.wasCancelled }
+        try await startedSource(recognizer, 0).send(.started(info), .delta("Read on this Mac"), .finished(.completed))
+        await waitUntil("the recognition is saved") { hasSettled(coordinator, source) }
+        let read = try await store.result(for: source, operation: .extractText)
+        XCTAssertEqual(read?.text, "Read on this Mac")
+        // The translation asked for waits for the text that took over, and translates it.
+        _ = try await startedTranslation(cloudTranslator.text, 0)
+        let text = try await XCTUnwrap(cloudTranslator.text.request(0)).text()
+        XCTAssertEqual(text, "Read on this Mac")
+    }
+
+    func testStoppingTheTranslationStopsTheRequest() async throws {
+        let (controller, store) = try await makeStore()
+        let coordinator = try await makeCoordinator(controller, store, ScriptedRecognizer())
+        let source = try await insertClip("Poster", into: controller)
+        let cloudTranslator = ScriptedImageTranslator()
+        translateInOneRequest(coordinator, source, with: cloudTranslator)
+        let request = try await startedImageTranslation(cloudTranslator, 0)
+
+        coordinator.stop(source, operation: .translate)
+
+        await waitUntil("the request stops") { request.wasCancelled }
+        XCTAssertNil(coordinator.translationWaitingForText(source))
+        await waitUntil("it has ended") { coordinator.job(for: source, operation: .extractText) == nil }
+        XCTAssertNil(coordinator.outcome(for: source, operation: .translate))
+    }
+
+    func testClosingTheLibraryWhileWhatWasKeptIsReadSendsNothing() async throws {
+        let (controller, store) = try await makeStore()
+        let coordinator = try await makeCoordinator(controller, store, ScriptedRecognizer())
+        let source = try await insertClip("Poster", into: controller)
+        let cloudTranslator = ScriptedImageTranslator()
+
+        // The store is read for the image's text first; the library closes meanwhile.
+        coordinator.translateText(inImage: source, to: Locale.Language(identifier: "fr"), keepingLineBreaks: false,
+                                  recognizingWith: ScriptedRecognizer(tier: .cloud), translatingWith: cloudTranslator)
+        await coordinator.stopAndDrain()
+
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertNil(cloudTranslator.imageRequest(0))
     }
 
     // MARK: What the result columns show
@@ -1632,6 +3083,98 @@ final class DerivedTextCoordinatorTests: XCTestCase {
                                                  kept: KeptResult(source: diagram, result: kept)).column, .loading)
     }
 
+    func testARequestThatCantGoEndsAtOnceWithoutWaitingForAPlaceAmongCloudRequests() async throws {
+        let (controller, store) = try await makeStore()
+        var notes: [ContentRef] = []
+        for index in 0..<4 { notes.append(try await insertClip("Note \(index)", into: controller)) }
+        let coordinator = try await makeCoordinator(controller, store, ScriptedRecognizer())
+        let french = Locale.Language(identifier: "fr")
+        // Three requests to a cloud model take every place there is.
+        let cloud = ScriptedImageTranslator()
+        for note in notes.prefix(3) { coordinator.translate(note, to: french, using: cloud) }
+        for index in 0..<3 { _ = try await startedTranslation(cloud.text, index) }
+        let earlier = try XCTUnwrap(coordinator.translate(notes[3], to: french, using: cloud), "Waiting its turn")
+        let noKey = ProviderConnections.noKey(for: .anthropic)
+
+        coordinator.translate(notes[3], to: french, using: RefusedEngine(reason: noKey))
+
+        // It says why at once, a cloud model's, and stops the request it replaces; nothing waits or says it is sent.
+        guard case .failed(let error)? = coordinator.outcome(for: notes[3], operation: .translate) else {
+            return XCTFail("\(String(describing: coordinator.outcome(for: notes[3], operation: .translate)))")
+        }
+        XCTAssertEqual(error, noKey)
+        XCTAssertNil(coordinator.job(for: notes[3], operation: .translate))
+        XCTAssertEqual(coordinator.engineName(for: notes[3], operation: .translate), GenerationInfo.cloudModel)
+        await waitUntil("the request it replaces stops") { earlier.snapshot.phase == .stopped(.superseded) }
+        XCTAssertEqual(cloud.text.request(3)?.generation.startCount, 0, "The one it replaces never went")
+
+        // One under way is replaced alike: it stops, and its item shows why at once.
+        coordinator.translate(notes[0], to: french, using: RefusedEngine(reason: noKey))
+
+        XCTAssertNil(coordinator.job(for: notes[0], operation: .translate))
+        guard case .failed? = coordinator.outcome(for: notes[0], operation: .translate) else {
+            return XCTFail("\(String(describing: coordinator.outcome(for: notes[0], operation: .translate)))")
+        }
+        await waitUntil("the request under way stops") { cloud.text.request(0)?.generation.wasCancelled == true }
+    }
+
+    func testAColumnShowingWhatTheStoreKeptSaysWhatMadeIt() async throws {
+        let (controller, store) = try await makeStore()
+        let image = try await insertClip("Diagram", into: controller)
+        let note = try await insertClip("Note", into: controller)
+        let recognizer = ScriptedRecognizer()
+        let translator = ScriptedTranslator()
+        let coordinator = try await makeCoordinator(controller, store, recognizer, translator: translator)
+        let claude = GenerationInfo(engine: "Claude Haiku 5.5", model: "claude-haiku-5-5")
+        let keptText = try await store.save(GenerationSnapshot(phase: .finished(.completed), info: claude,
+                                                               texts: [.main: "Kept diagram"]),
+                                            for: DerivedTextRequest(source: image, operation: .extractText,
+                                                                    keepsLineBreaks: false))
+        let keptTranslation = try await store.save(GenerationSnapshot(phase: .finished(.completed), info: claude,
+                                                                      texts: [.main: "Note gardée"]),
+                                                   for: DerivedTextRequest(source: note, operation: .translate,
+                                                                           targetLanguage: "fr"))
+        func text() -> ResultColumnContents.Contents<TextColumn> {
+            ResultColumnContents.text(for: image, in: coordinator, kept: KeptResult(source: image, result: keptText))
+        }
+        func translation() -> ResultColumnContents.Contents<TranslationColumn> {
+            ResultColumnContents.translation(for: note, isImage: false, in: coordinator,
+                                             kept: KeptResult(source: note, result: keptTranslation))
+        }
+
+        // Shown as it was kept, each is said to be what made it.
+        XCTAssertEqual(text().keptBy, "Claude Haiku 5.5")
+        XCTAssertEqual(translation().keptBy, "Claude Haiku 5.5")
+
+        // Tried again on this Mac, each fails: what was kept still shows, still said to be Claude's, beside a failure
+        // that is this Mac's.
+        coordinator.extractText(from: image, keepingLineBreaks: true)
+        try await started(recognizer, 0).end(throwing: GenerationError(kind: .engineUnavailable,
+                                                                       message: "Synthetic failure."))
+        coordinator.translate(note, to: Locale.Language(identifier: "ja"))
+        try await startedTranslation(translator, 0).end(throwing: GenerationError(kind: .engineUnavailable,
+                                                                                  message: "Synthetic failure."))
+        await waitUntil("both failed") {
+            guard case .failedAgain = text().column, case .failedAgain = translation().column else { return false }
+            return true
+        }
+        XCTAssertEqual(text().keptBy, "Claude Haiku 5.5")
+        XCTAssertEqual(translation().keptBy, "Claude Haiku 5.5")
+        XCTAssertEqual(coordinator.engineName(for: image, operation: .extractText), GenerationInfo.onThisMac)
+        XCTAssertEqual(coordinator.engineName(for: note, operation: .translate), GenerationInfo.onThisMac)
+
+        // Made in this session, the text is said to be nothing kept: the library knows what made it.
+        coordinator.extractText(from: image, keepingLineBreaks: true)
+        try await started(recognizer, 1).send(.started(info), .delta("Quarterly plan"), .finished(.completed))
+        await waitUntil("the result is saved") {
+            if case .saved? = coordinator.outcome(for: image, operation: .extractText) { return true }
+            return false
+        }
+        XCTAssertEqual(text().column, .text("Quarterly plan", keepsLineBreaks: true, status: .complete))
+        XCTAssertNil(text().keptBy)
+        XCTAssertEqual(coordinator.engineName(for: image, operation: .extractText), "On this Mac")
+    }
+
     func testWhatTheTranslationColumnShowsIsWorkedOutFromTheJobsAndWhatWasKept() async throws {
         let (controller, store) = try await makeStore()
         let source = try await insertClip("Note", into: controller)
@@ -1667,6 +3210,1042 @@ final class DerivedTextCoordinatorTests: XCTestCase {
 
     // MARK: Helpers
 
+    // MARK: Extract text automatically
+
+    func testANewImageIsRecognizedInTheBackgroundBehindWhatThePersonAskedFor() async throws {
+        let (controller, store) = try await makeStore()
+        let asked = try await insertClip("Asked", into: controller)
+        let new = try await insertClip("New", into: controller)
+        let recognizer = ScriptedRecognizer()
+        let coordinator = try await makeCoordinator(controller, store, recognizer)
+        coordinator.extractText(from: asked, keepingLineBreaks: true)
+        let first = try await started(recognizer, 0)
+
+        coordinator.extractAutomatically(new, keepingLineBreaks: false)
+
+        await waitUntil("the background recognition waits") { coordinator.job(for: new, operation: .extractText) != nil }
+        XCTAssertEqual(coordinator.job(for: new, operation: .extractText)?.priority, .automatic)
+        XCTAssertEqual(coordinator.job(for: new, operation: .extractText)?.hasStarted, false, "Behind the person's")
+        XCTAssertNil(coordinator.outcome(for: new, operation: .extractText))
+        first.send(.started(info), .delta("Asked text"), .finished(.completed))
+        let second = try await started(recognizer, 1)
+        XCTAssertEqual(recognizer.layouts, [true, false], "In the layout asked for")
+        second.send(.started(info), .delta("Quarterly plan"), .finished(.completed))
+        await waitUntil("the text is saved") { hasSettled(coordinator, new) }
+        let saved = try await store.result(for: new, operation: .extractText)
+        XCTAssertEqual(saved?.text, "Quarterly plan", "Kept as any recognized text is")
+    }
+
+    func testABackgroundRecognitionThatFailsSaysNothingAndKeepsNothing() async throws {
+        let (controller, store) = try await makeStore()
+        let new = try await insertClip("New", into: controller)
+        let recognizer = ScriptedRecognizer()
+        let coordinator = try await makeCoordinator(controller, store, recognizer)
+
+        coordinator.extractAutomatically(new, keepingLineBreaks: true)
+        try await started(recognizer, 0).end(throwing: GenerationError(
+            kind: .engineUnavailable, message: "Text couldn't be recognized in this image."))
+
+        await waitUntil("the job ends") { coordinator.job(for: new, operation: .extractText) == nil }
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertNil(coordinator.outcome(for: new, operation: .extractText), "Nobody asked, so nothing is said")
+        XCTAssertNil(coordinator.failure(for: new, operation: .extractText))
+        let saved = try await store.result(for: new, operation: .extractText)
+        XCTAssertNil(saved)
+    }
+
+    func testBackgroundRecognitionNeverReplacesWhatThePersonAskedForOrWhatWasMadeOrKept() async throws {
+        let (controller, store) = try await makeStore()
+        let asked = try await insertClip("Asked", into: controller)
+        let kept = try await insertClip("Kept", into: controller)
+        try await store.save(GenerationSnapshot(phase: .finished(.completed), info: info, texts: [.main: "Kept text"]),
+                             for: DerivedTextRequest(source: kept, operation: .extractText))
+        let recognizer = ScriptedRecognizer()
+        let coordinator = try await makeCoordinator(controller, store, recognizer)
+        coordinator.extractText(from: asked, keepingLineBreaks: true)
+        let personal = try await started(recognizer, 0)
+
+        coordinator.extractAutomatically(asked, keepingLineBreaks: false)
+        XCTAssertEqual(coordinator.job(for: asked, operation: .extractText)?.priority, .user, "While it runs")
+        personal.send(.started(info), .delta("Asked text"), .finished(.completed))
+        await waitUntil("the text is saved") { hasSettled(coordinator, asked) }
+        coordinator.extractAutomatically(asked, keepingLineBreaks: false)
+        coordinator.extractAutomatically(kept, keepingLineBreaks: false)
+
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertNil(recognizer.source(1), "Made, or kept from before")
+        XCTAssertNil(coordinator.job(for: kept, operation: .extractText))
+    }
+
+    func testABackgroundRecognitionGivesWayToWhatThePersonAsksForAndIsAskedAgainAfter() async throws {
+        let (controller, store) = try await makeStore()
+        let new = try await insertClip("New", into: controller)
+        let asked = try await insertClip("Asked", into: controller)
+        let recognizer = ScriptedRecognizer()
+        let coordinator = try await makeCoordinator(controller, store, recognizer)
+        coordinator.extractAutomatically(new, keepingLineBreaks: true)
+        let background = try await started(recognizer, 0)
+
+        coordinator.extractText(from: asked, keepingLineBreaks: true)
+
+        let personal = try await started(recognizer, 1)
+        XCTAssertTrue(background.wasCancelled, "It doesn't make the person wait")
+        await waitUntil("it waits again") {
+            coordinator.job(for: new, operation: .extractText)?.priority == .automatic
+        }
+        XCTAssertNil(coordinator.outcome(for: new, operation: .extractText), "Nothing is said of it meanwhile")
+        personal.send(.started(info), .delta("Asked text"), .finished(.completed))
+        let again = try await started(recognizer, 2)
+        again.send(.started(info), .delta("Quarterly plan"), .finished(.completed))
+        await waitUntil("the text is saved") { hasSettled(coordinator, new) }
+        let saved = try await store.result(for: new, operation: .extractText)
+        XCTAssertEqual(saved?.text, "Quarterly plan")
+    }
+
+    func testTheSameRecognitionAskedForByThePersonTakesOverTheOneInTheBackground() async throws {
+        let (controller, store) = try await makeStore()
+        let new = try await insertClip("New", into: controller)
+        let recognizer = ScriptedRecognizer()
+        let coordinator = try await makeCoordinator(controller, store, recognizer)
+        coordinator.extractAutomatically(new, keepingLineBreaks: true)
+        _ = try await started(recognizer, 0)
+
+        coordinator.extractTextUnlessMade(from: new, keepingLineBreaks: true)
+
+        await waitUntil("it is the person's") { coordinator.job(for: new, operation: .extractText)?.priority == .user }
+    }
+
+    func testWhatThePersonAsksForWhileABackgroundRecognitionIsCheckedComesFirst() async throws {
+        let (controller, store) = try await makeStore()
+        let new = try await insertClip("New", into: controller)
+        let recognizer = ScriptedRecognizer()
+        let coordinator = try await makeCoordinator(controller, store, recognizer)
+
+        // The store is still read for the one in the background when the person asks for the same.
+        coordinator.extractAutomatically(new, keepingLineBreaks: false)
+        coordinator.extractText(from: new, keepingLineBreaks: true)
+
+        let personal = try await started(recognizer, 0)
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertFalse(personal.wasCancelled)
+        XCTAssertEqual(coordinator.job(for: new, operation: .extractText)?.priority, .user)
+        XCTAssertEqual(recognizer.layouts, [true], "Nothing is started in the background in its place")
+    }
+
+    func testTranslatingTheTextInAnImageTakesOverItsBackgroundRecognition() async throws {
+        let (controller, store) = try await makeStore()
+        let image = try await insertClip("Image", into: controller)
+        let recognizer = ScriptedRecognizer()
+        let translator = ScriptedTranslator()
+        translator.script(languages: ["en-US", "fr-FR", "zh-Hans-CN"])
+        let coordinator = try await makeCoordinator(controller, store, recognizer, translator: translator)
+        coordinator.extractAutomatically(image, keepingLineBreaks: true)
+        _ = try await started(recognizer, 0)
+
+        coordinator.translateText(inImage: image, to: Locale.Language(identifier: "zh-Hans-CN"), keepingLineBreaks: true)
+
+        // The translation waits for a recognition the person asked for, which a failure would tell them of.
+        await waitUntil("the recognition is the person's") {
+            coordinator.job(for: image, operation: .extractText)?.priority == .user
+        }
+        let personal = try await started(recognizer, 1)
+        personal.send(.started(info), .delta(Self.french), .finished(.completed))
+        _ = try await startedTranslation(translator, 0)
+        let text = try await translator.request(0)?.text()
+        XCTAssertEqual(text, Self.french)
+    }
+
+    func testTurningBackgroundRecognitionOffStopsWhatWaitsAndRunsButNotWhatThePersonAskedFor() async throws {
+        let (controller, store) = try await makeStore()
+        let running = try await insertClip("Running", into: controller)
+        let waiting = try await insertClip("Waiting", into: controller)
+        let checked = try await insertClip("Checked", into: controller)
+        let asked = try await insertClip("Asked", into: controller)
+        let recognizer = ScriptedRecognizer()
+        let coordinator = try await makeCoordinator(controller, store, recognizer)
+        coordinator.extractAutomatically(running, keepingLineBreaks: true)
+        let background = try await started(recognizer, 0)
+        coordinator.extractAutomatically(waiting, keepingLineBreaks: true)
+        await waitUntil("one waits behind it") { coordinator.job(for: waiting, operation: .extractText) != nil }
+        coordinator.extractAutomatically(checked, keepingLineBreaks: true)
+        // The one running gives way to the person's, and its end comes after Extract text automatically is turned off.
+        coordinator.extractText(from: asked, keepingLineBreaks: true)
+
+        coordinator.stopAutomaticExtraction()
+
+        XCTAssertTrue(background.wasCancelled)
+        await waitUntil("they are gone") {
+            [running, waiting, checked].allSatisfy { coordinator.job(for: $0, operation: .extractText) == nil }
+        }
+        let personal = try await started(recognizer, 2)
+        XCTAssertEqual(coordinator.job(for: asked, operation: .extractText)?.priority, .user)
+        personal.send(.started(info), .delta("Asked text"), .finished(.completed))
+        await waitUntil("the person's is saved") { hasSettled(coordinator, asked) }
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertNil(recognizer.source(3), "Nothing more is recognized in the background")
+        XCTAssertNil(coordinator.job(for: running, operation: .extractText), "Nor asked for again")
+    }
+
+    func testABackgroundRecognitionShowsNoMarkUntilItIsMade() async throws {
+        let (controller, store) = try await makeStore()
+        let new = try await insertClip("New", into: controller)
+        let recognizer = ScriptedRecognizer()
+        let coordinator = try await makeCoordinator(controller, store, recognizer)
+        coordinator.extractAutomatically(new, keepingLineBreaks: true)
+        let background = try await started(recognizer, 0)
+
+        XCTAssertNil(ResultMarks.text(for: new, kind: .image, in: coordinator, kept: [:], answered: []),
+                     "Nothing is said of it while it runs")
+
+        background.send(.started(info), .delta("Quarterly plan"), .finished(.completed))
+        await waitUntil("the text is saved") { hasSettled(coordinator, new) }
+        XCTAssertEqual(ResultMarks.text(for: new, kind: .image, in: coordinator, kept: [:], answered: []), .hasText)
+    }
+
+    func testABackgroundRecognitionReadsTheImageScaledDownAndThePersonsReadsItWhole() async throws {
+        let (controller, store) = try await makeStore()
+        let new = try await insertClip("New", into: controller)
+        let asked = try await insertClip("Asked", into: controller)
+        let recognizer = ScriptedRecognizer()
+        func picture(width: Int) throws -> CGImage {
+            try XCTUnwrap(CGContext(data: nil, width: width, height: 2, bitsPerComponent: 8, bytesPerRow: 0,
+                                    space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)?.makeImage())
+        }
+        let (whole, scaled) = (try picture(width: 8), try picture(width: 4))
+        let coordinator = try await makeCoordinator(controller, store, recognizer, image: { _ in whole },
+                                                    backgroundImage: { _ in scaled })
+
+        coordinator.extractAutomatically(new, keepingLineBreaks: true)
+        _ = try await started(recognizer, 0)
+        coordinator.extractText(from: asked, keepingLineBreaks: true)
+
+        let background = try await recognizer.image(0)()
+        XCTAssertEqual(background.width, 4, "Scaled down first in the background")
+        let personal = try await recognizer.image(1)()
+        XCTAssertEqual(personal.width, 8, "Read whole for the person")
+    }
+
+    func testOnlyATallImageIsntScaledDownInTheBackground() {
+        XCTAssertEqual(DerivedTextCoordinator.backgroundPixelLimit(for: CGSize(width: 8_064, height: 6_048)),
+                       16_000_000, "A photo")
+        XCTAssertEqual(DerivedTextCoordinator.backgroundPixelLimit(for: CGSize(width: 9_000, height: 2_000)),
+                       16_000_000, "A wide image")
+        XCTAssertNil(DerivedTextCoordinator.backgroundPixelLimit(for: CGSize(width: 3_024, height: 15_000)),
+                     "A long screenshot is read in strips at its own size, so that its small text is found")
+        XCTAssertNil(DerivedTextCoordinator.backgroundPixelLimit(for: CGSize(width: 2_000, height: 4_001)))
+        XCTAssertEqual(DerivedTextCoordinator.backgroundPixelLimit(for: CGSize(width: 2_000, height: 4_000)), 16_000_000,
+                       "Twice as tall as wide is not yet tall")
+    }
+
+    func testATranslationMadeForTheViewedCardThatTheStoreDoesntTakeSaysWhy() async throws {
+        let (controller, store) = try await makeStore()
+        let new = try await insertClip("New", into: controller)
+        let translator = ScriptedTranslator()
+        translator.script(languages: ["en-US", "fr-FR", "zh-Hans-CN"])
+        // Read in another store generation: the store takes nothing made from it.
+        let coordinator = try await makeCoordinator(controller, store, ScriptedRecognizer(), translator: translator,
+                                                    identity: StoreIdentity(storeID: UUID(), generation: UUID()),
+                                                    text: { _ in Self.french })
+        coordinator.translateAutomatically(new, fixed: nil, lastUsed: "zh-Hans", whileViewed: true)
+
+        try await startedTranslation(translator, 0).send(.started(info), .delta("季度报告将于周五提交。"), .finished(.completed))
+
+        // The person watched it being made.
+        await waitUntil("the store's answer shows") {
+            if case .failed? = coordinator.outcome(for: new, operation: .translate) { return true }
+            return false
+        }
+    }
+
+    func testABackgroundRecognitionTheStoreDoesntTakeLeavesThePersonsFailureTheLatestEnding() async throws {
+        let (controller, store) = try await makeStore()
+        let new = try await insertClip("New", into: controller)
+        let recognizer = ScriptedRecognizer()
+        let coordinator = try await makeCoordinator(controller, store, recognizer,
+                                                    identity: StoreIdentity(storeID: UUID(), generation: UUID()))
+        coordinator.extractText(from: new, keepingLineBreaks: true)
+        try await started(recognizer, 0).end(throwing: GenerationError(
+            kind: .engineUnavailable, message: "Text couldn't be recognized in this image."))
+        await waitUntil("the failure shows") { coordinator.showsLatestEnding(for: new, operation: .extractText) }
+
+        // Copied again, it is read in the background, and the store doesn't take what it makes.
+        coordinator.extractAutomatically(new, keepingLineBreaks: true)
+        try await started(recognizer, 1).send(.started(info), .delta("Quarterly plan"), .finished(.completed))
+        await waitUntil("the job ends") { coordinator.job(for: new, operation: .extractText) == nil }
+        try await Task.sleep(for: .milliseconds(300))
+
+        XCTAssertTrue(coordinator.showsLatestEnding(for: new, operation: .extractText), "The person's failure, as before")
+    }
+
+    func testTheTextColumnShowsNothingOfABackgroundRecognitionUntilItsTextIsMade() async throws {
+        let (controller, store) = try await makeStore()
+        let new = try await insertClip("New", into: controller)
+        let recognizer = ScriptedRecognizer()
+        let coordinator = try await makeCoordinator(controller, store, recognizer)
+        coordinator.extractAutomatically(new, keepingLineBreaks: true)
+        let background = try await started(recognizer, 0)
+        let none = KeptResult(source: new, result: nil)
+
+        XCTAssertEqual(ResultColumnContents.text(for: new, in: coordinator, kept: none).column, .notStarted,
+                       "It offers to extract the text, which takes the recognition over")
+
+        background.send(.started(info), .delta("Quarterly plan"), .finished(.completed))
+        await waitUntil("the text is saved") { hasSettled(coordinator, new) }
+        guard case .text(let text, _, _) = ResultColumnContents.text(for: new, in: coordinator, kept: none).column else {
+            return XCTFail("Once made, the text shows")
+        }
+        XCTAssertEqual(text, "Quarterly plan")
+    }
+
+    func testABackgroundRecognitionTheStoreDoesntTakeSaysNothing() async throws {
+        let (controller, store) = try await makeStore()
+        let new = try await insertClip("New", into: controller)
+        let recognizer = ScriptedRecognizer()
+        // Read in another store generation: the store takes nothing made from it.
+        let coordinator = try await makeCoordinator(controller, store, recognizer,
+                                                    identity: StoreIdentity(storeID: UUID(), generation: UUID()))
+        coordinator.extractAutomatically(new, keepingLineBreaks: true)
+
+        try await started(recognizer, 0).send(.started(info), .delta("Quarterly plan"), .finished(.completed))
+
+        await waitUntil("the job ends") { coordinator.job(for: new, operation: .extractText) == nil }
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertNil(coordinator.outcome(for: new, operation: .extractText), "Nobody asked, so nothing is said")
+        XCTAssertNil(coordinator.failure(for: new, operation: .extractText))
+    }
+
+    func testAnImageABackgroundRecognitionFoundNoTextInIsntReadAgainInTheBackground() async throws {
+        let (controller, store) = try await makeStore()
+        let new = try await insertClip("New", into: controller)
+        let recognizer = ScriptedRecognizer()
+        let coordinator = try await makeCoordinator(controller, store, recognizer)
+        coordinator.extractAutomatically(new, keepingLineBreaks: true)
+
+        try await started(recognizer, 0).send(.started(info), .finished(.completed))
+
+        await waitUntil("the job ends") { coordinator.job(for: new, operation: .extractText) == nil }
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertNil(coordinator.latestEnding(for: new, operation: .extractText), "Nothing found, said to nobody")
+        coordinator.extractAutomatically(new, keepingLineBreaks: true)
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertNil(recognizer.source(1), "Copied again, it isn't read again")
+        coordinator.extractText(from: new, keepingLineBreaks: true)
+        _ = try await started(recognizer, 1)
+    }
+
+    func testTheViewedCardIsRecognizedAheadOfCopiesAndShownInTheColumnButNotOnTheCard() async throws {
+        let (controller, store) = try await makeStore()
+        let copied = try await insertClip("Copied", into: controller)
+        let viewed = try await insertClip("Viewed", into: controller)
+        let recognizer = ScriptedRecognizer()
+        let coordinator = try await makeCoordinator(controller, store, recognizer)
+        coordinator.extractAutomatically(copied, keepingLineBreaks: true)
+        let fromCopy = try await started(recognizer, 0)
+
+        coordinator.extractAutomatically(viewed, keepingLineBreaks: false, whileViewed: true)
+
+        let forViewed = try await started(recognizer, 1)
+        XCTAssertTrue(fromCopy.wasCancelled, "What was copied gives way to the card shown")
+        XCTAssertEqual(coordinator.job(for: viewed, operation: .extractText)?.priority, .viewed)
+        guard case .recognizing = ResultColumnContents.text(
+            for: viewed, in: coordinator, kept: KeptResult(source: viewed, result: nil)
+        ).column else { return XCTFail("The column shows it") }
+        XCTAssertNil(ResultMarks.text(for: viewed, kind: .image, in: coordinator, kept: [:], answered: []),
+                     "No mark on its card")
+        forViewed.send(.started(info), .delta("Quarterly plan"), .finished(.completed))
+        await waitUntil("the text is saved") { hasSettled(coordinator, viewed) }
+        _ = try await started(recognizer, 2)
+        XCTAssertEqual(coordinator.job(for: copied, operation: .extractText)?.priority, .automatic,
+                       "The copied one is asked for again behind it")
+    }
+
+    func testLeavingTheViewedCardStopsItsRecognitionKeepingNothing() async throws {
+        let (controller, store) = try await makeStore()
+        let viewed = try await insertClip("Viewed", into: controller)
+        let recognizer = ScriptedRecognizer()
+        let coordinator = try await makeCoordinator(controller, store, recognizer)
+        coordinator.extractAutomatically(viewed, keepingLineBreaks: true, whileViewed: true)
+        let source = try await started(recognizer, 0)
+
+        coordinator.stopExtractionWhileViewed(viewed)
+
+        XCTAssertTrue(source.wasCancelled)
+        await waitUntil("the job ends") { coordinator.job(for: viewed, operation: .extractText) == nil }
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertNil(coordinator.outcome(for: viewed, operation: .extractText))
+        XCTAssertNil(recognizer.source(1), "Nor asked for again")
+        let saved = try await store.result(for: viewed, operation: .extractText)
+        XCTAssertNil(saved)
+    }
+
+    func testAViewedCardWhoseRecognitionThePersonSawFailKeepsSayingWhy() async throws {
+        let (controller, store) = try await makeStore()
+        let viewed = try await insertClip("Viewed", into: controller)
+        let recognizer = ScriptedRecognizer()
+        let coordinator = try await makeCoordinator(controller, store, recognizer)
+        coordinator.extractText(from: viewed, keepingLineBreaks: true)
+        try await started(recognizer, 0).end(throwing: GenerationError(
+            kind: .engineUnavailable, message: "Text couldn't be recognized in this image."))
+        await waitUntil("the failure shows") { coordinator.job(for: viewed, operation: .extractText) == nil }
+
+        coordinator.extractAutomatically(viewed, keepingLineBreaks: true, whileViewed: true)
+
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertNil(recognizer.source(1))
+    }
+
+    func testAViewedCardTheBackgroundFoundNoTextInIsntReadAgain() async throws {
+        let (controller, store) = try await makeStore()
+        let new = try await insertClip("New", into: controller)
+        let recognizer = ScriptedRecognizer()
+        let coordinator = try await makeCoordinator(controller, store, recognizer)
+        coordinator.extractAutomatically(new, keepingLineBreaks: true)
+        try await started(recognizer, 0).send(.started(info), .finished(.completed))
+        await waitUntil("the job ends") { coordinator.job(for: new, operation: .extractText) == nil }
+
+        // Shown in the text column, it isn't read again: that it has no text is kept, and the person may try again.
+        coordinator.extractAutomatically(new, keepingLineBreaks: true, whileViewed: true)
+
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertNil(recognizer.source(1))
+    }
+
+    func testAViewedCardIsReadWholeAndSaysWhenItHasNoText() async throws {
+        let (controller, store) = try await makeStore()
+        let new = try await insertClip("New", into: controller)
+        let recognizer = ScriptedRecognizer()
+        func picture(width: Int) throws -> CGImage {
+            try XCTUnwrap(CGContext(data: nil, width: width, height: 2, bitsPerComponent: 8, bytesPerRow: 0,
+                                    space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)?.makeImage())
+        }
+        let (whole, scaled) = (try picture(width: 8), try picture(width: 4))
+        let coordinator = try await makeCoordinator(controller, store, recognizer, image: { _ in whole },
+                                                    backgroundImage: { _ in scaled })
+
+        coordinator.extractAutomatically(new, keepingLineBreaks: true, whileViewed: true)
+
+        try await started(recognizer, 0).send(.started(info), .finished(.completed))
+        let read = try await recognizer.image(0)()
+        XCTAssertEqual(read.width, 8, "Read whole")
+        await waitUntil("it says so") { coordinator.outcome(for: new, operation: .extractText) == .noText }
+        XCTAssertEqual(ResultColumnContents.text(for: new, in: coordinator,
+                                                 kept: KeptResult(source: new, result: nil)).column, .noText)
+    }
+
+    func testAViewedRecognitionThatGaveWayIsAskedForAgainOnlyWhileItsCardShows() async throws {
+        let (controller, store) = try await makeStore()
+        let viewed = try await insertClip("Viewed", into: controller)
+        let asked = try await insertClip("Asked", into: controller)
+        let recognizer = ScriptedRecognizer()
+        let coordinator = try await makeCoordinator(controller, store, recognizer)
+        coordinator.extractAutomatically(viewed, keepingLineBreaks: true, whileViewed: true)
+        _ = try await started(recognizer, 0)
+
+        // It gives way to what the person asks for, and is asked for again behind it while its card shows.
+        coordinator.extractText(from: asked, keepingLineBreaks: true)
+        try await started(recognizer, 1).send(.started(info), .delta("Quarterly plan"), .finished(.completed))
+        _ = try await started(recognizer, 2)
+        XCTAssertEqual(coordinator.job(for: viewed, operation: .extractText)?.priority, .viewed)
+        // Once its card is left, it isn't.
+        coordinator.extractText(from: asked, keepingLineBreaks: false)
+        coordinator.stopExtractionWhileViewed(viewed)
+        _ = try await started(recognizer, 3)
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertNil(recognizer.source(4))
+        XCTAssertNil(coordinator.job(for: viewed, operation: .extractText))
+    }
+
+    func testAViewedRecognitionThatFailsSaysNothing() async throws {
+        let (controller, store) = try await makeStore()
+        let viewed = try await insertClip("Viewed", into: controller)
+        let recognizer = ScriptedRecognizer()
+        let coordinator = try await makeCoordinator(controller, store, recognizer)
+        coordinator.extractAutomatically(viewed, keepingLineBreaks: true, whileViewed: true)
+
+        try await started(recognizer, 0).end(throwing: GenerationError(
+            kind: .engineUnavailable, message: "Text couldn't be recognized in this image."))
+
+        await waitUntil("the job ends") { coordinator.job(for: viewed, operation: .extractText) == nil }
+        XCTAssertNil(coordinator.outcome(for: viewed, operation: .extractText))
+        XCTAssertEqual(ResultColumnContents.text(for: viewed, in: coordinator,
+                                                 kept: KeptResult(source: viewed, result: nil)).column, .notStarted,
+                       "The column offers to extract the text, as before")
+    }
+
+    func testARecognitionThePersonAsksForOnTheViewedCardGoesOnWhenItIsLeft() async throws {
+        let (controller, store) = try await makeStore()
+        let viewed = try await insertClip("Viewed", into: controller)
+        let recognizer = ScriptedRecognizer()
+        let coordinator = try await makeCoordinator(controller, store, recognizer)
+        coordinator.extractAutomatically(viewed, keepingLineBreaks: true, whileViewed: true)
+        let background = try await started(recognizer, 0)
+
+        // ⇧⌘T on the card makes it the person's: it goes on once the card is left.
+        coordinator.extractTextUnlessMade(from: viewed, keepingLineBreaks: true)
+        let asked = try await started(recognizer, 1)
+        XCTAssertTrue(background.wasCancelled)
+        coordinator.stopExtractionWhileViewed(viewed)
+
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertFalse(asked.wasCancelled)
+        XCTAssertEqual(coordinator.job(for: viewed, operation: .extractText)?.priority, .user)
+    }
+
+    func testAViewedTranslationThatFindsNothingToTranslateSaysSo() async throws {
+        let (controller, store) = try await makeStore()
+        let viewed = try await insertClip("Viewed", into: controller)
+        let translator = ScriptedTranslator()
+        translator.script(languages: ["en-US", "fr-FR", "zh-Hans-CN"])
+        let coordinator = try await makeCoordinator(controller, store, ScriptedRecognizer(), translator: translator,
+                                                    text: { _ in Self.french })
+        coordinator.translateAutomatically(viewed, fixed: nil, lastUsed: "zh-Hans", whileViewed: true)
+
+        try await startedTranslation(translator, 0).send(.started(info), .finished(.completed))
+
+        // The person watched it being made: the column says there was nothing in it to translate.
+        await waitUntil("it says so") { coordinator.outcome(for: viewed, operation: .translate) == .noText }
+    }
+
+    func testLeavingACardDoesntStopWhatIsCheckedForItsCopy() async throws {
+        let (controller, store) = try await makeStore()
+        let viewed = try await insertClip("Viewed", into: controller)
+        let translator = ScriptedTranslator()
+        translator.script(languages: ["en-US", "fr-FR", "zh-Hans-CN"])
+        let coordinator = try await makeCoordinator(controller, store, ScriptedRecognizer(), translator: translator,
+                                                    text: { _ in Self.french })
+        // Made for the card being viewed, its translation fails, which says nothing.
+        coordinator.translateAutomatically(viewed, fixed: nil, lastUsed: "zh-Hans", whileViewed: true)
+        try await startedTranslation(translator, 0).end(throwing: GenerationError(
+            kind: .engineUnavailable, message: "Translation isn't available on this Mac."))
+        await waitUntil("it ends") { coordinator.job(for: viewed, operation: .translate) == nil }
+        // Copied again meanwhile, the clip is checked for translating automatically.
+        translator.holdStatuses()
+        coordinator.translateAutomatically(viewed, fixed: nil, lastUsed: "zh-Hans")
+        await waitUntil("it is checked") { translator.waitingForStatus == 1 }
+
+        // The card is left: what the copy asked for goes on.
+        coordinator.stopTranslationWhileViewed(viewed)
+        translator.releaseStatuses()
+
+        _ = try await startedTranslation(translator, 1)
+        XCTAssertEqual(coordinator.job(for: viewed, operation: .translate)?.priority, .automatic)
+    }
+
+    func testTurningBackgroundRecognitionOffStopsTheViewedCardsToo() async throws {
+        let (controller, store) = try await makeStore()
+        let viewed = try await insertClip("Viewed", into: controller)
+        let recognizer = ScriptedRecognizer()
+        let coordinator = try await makeCoordinator(controller, store, recognizer)
+        coordinator.extractAutomatically(viewed, keepingLineBreaks: true, whileViewed: true)
+        let source = try await started(recognizer, 0)
+
+        coordinator.stopAutomaticExtraction()
+
+        XCTAssertTrue(source.wasCancelled)
+    }
+
+    func testATranslationForTheViewedCardThatGaveWayIsAskedForAgainWhileItShows() async throws {
+        let (controller, store) = try await makeStore()
+        let viewed = try await insertClip("Viewed", into: controller)
+        let asked = try await insertClip("Asked", into: controller)
+        let translator = ScriptedTranslator()
+        translator.script(languages: ["en-US", "fr-FR", "zh-Hans-CN"])
+        let coordinator = try await makeCoordinator(controller, store, ScriptedRecognizer(), translator: translator,
+                                                    text: { _ in Self.french })
+        coordinator.translateAutomatically(viewed, fixed: nil, lastUsed: "zh-Hans", whileViewed: true)
+        _ = try await startedTranslation(translator, 0)
+
+        coordinator.translate(asked, to: Locale.Language(identifier: "zh-Hans-CN"))
+
+        try await startedTranslation(translator, 1).send(.started(info), .delta("报告"), .finished(.completed))
+        _ = try await startedTranslation(translator, 2)
+        XCTAssertEqual(coordinator.job(for: viewed, operation: .translate)?.priority, .viewed)
+    }
+
+    func testATranslationForTheViewedCardGoesAheadOfRecognitionsFromCopies() async throws {
+        let (controller, store) = try await makeStore()
+        let copied = try await insertClip("Copied", into: controller)
+        let viewed = try await insertClip("Viewed", into: controller)
+        let recognizer = ScriptedRecognizer()
+        let translator = ScriptedTranslator()
+        translator.script(languages: ["en-US", "fr-FR", "zh-Hans-CN"])
+        let coordinator = try await makeCoordinator(controller, store, recognizer, translator: translator,
+                                                    text: { _ in Self.french })
+        coordinator.extractAutomatically(copied, keepingLineBreaks: true)
+        let fromCopy = try await started(recognizer, 0)
+
+        coordinator.translateAutomatically(viewed, fixed: nil, lastUsed: "zh-Hans", whileViewed: true)
+
+        _ = try await startedTranslation(translator, 0)
+        XCTAssertTrue(fromCopy.wasCancelled, "It doesn't wait behind what was copied")
+        XCTAssertEqual(coordinator.job(for: viewed, operation: .translate)?.priority, .viewed)
+    }
+
+    func testAnImageABackgroundRecognitionFoundNoTextInIsKeptAsSoForLaterSessions() async throws {
+        let (controller, store) = try await makeStore()
+        let new = try await insertClip("New", into: controller)
+        let recognizer = ScriptedRecognizer()
+        let coordinator = try await makeCoordinator(controller, store, recognizer)
+        coordinator.extractAutomatically(new, keepingLineBreaks: true)
+
+        try await started(recognizer, 0).send(.started(info), .finished(.completed))
+
+        // Nobody is told, and that the image has no text is kept.
+        await waitUntil("the job ends") { coordinator.job(for: new, operation: .extractText) == nil }
+        XCTAssertNil(coordinator.latestEnding(for: new, operation: .extractText), "Nothing found, said to nobody")
+        await coordinator.stopAndDrain()
+        let kept = try await store.result(for: new, operation: .extractText)
+        XCTAssertEqual(kept?.text, "")
+        // In a later session, copied again, it isn't read again.
+        let later = ScriptedRecognizer()
+        let next = try await makeCoordinator(controller, store, later)
+        next.extractAutomatically(new, keepingLineBreaks: true)
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertNil(later.source(0))
+    }
+
+    func testTranslatingAnImageKeptAsHavingNoTextSaysSoWithoutRecognizingItAgain() async throws {
+        let (controller, store) = try await makeStore()
+        let source = try await insertClip("Blank", into: controller)
+        _ = try await store.save(GenerationSnapshot(phase: .finished(.completed), info: info, texts: [.main: ""]),
+                                 for: DerivedTextRequest(source: source, operation: .extractText))
+        let recognizer = ScriptedRecognizer()
+        let translator = ScriptedTranslator()
+        let coordinator = try await makeCoordinator(controller, store, recognizer, translator: translator)
+
+        coordinator.translateImageUnlessMade(source, to: Locale.Language(identifier: "fr"), keepingLineBreaks: true)
+
+        await waitUntil("it says there is nothing to translate") {
+            coordinator.outcome(for: source, operation: .translate) == .noText
+        }
+        XCTAssertNil(recognizer.source(0), "Not recognized again")
+        XCTAssertNil(translator.request(0))
+    }
+
+    func testAnImageKeptAsHavingNoTextSaysSoWithNothingToTakeOrMark() async throws {
+        let (controller, store) = try await makeStore()
+        let source = try await insertClip("Blank", into: controller)
+        let coordinator = try await makeCoordinator(controller, store, ScriptedRecognizer())
+        let saved = try await store.save(GenerationSnapshot(phase: .finished(.completed), info: info,
+                                                            texts: [.main: ""]),
+                                         for: DerivedTextRequest(source: source, operation: .extractText))
+        let noText = try XCTUnwrap(saved)
+
+        let shown = ResultColumnContents.text(for: source, in: coordinator,
+                                              kept: KeptResult(source: source, result: noText))
+
+        XCTAssertEqual(shown.column, .noText)
+        XCTAssertNil(shown.result, "Nothing to paste, copy or save")
+        XCTAssertTrue(shown.column.offersTryAgain)
+        let summaries = try await store.summaries(of: [source], operation: .extractText)
+        XCTAssertNil(ResultMarks.text(for: source, kind: .image, in: coordinator, kept: summaries,
+                                      answered: [source]), "No mark on its card")
+    }
+
+    func testTheTextAPersonAsksForIsntHiddenByABackgroundFindingSavedAfterIt() async throws {
+        let (controller, store) = try await makeStore()
+        let new = try await insertClip("New", into: controller)
+        let recognizer = ScriptedRecognizer()
+        let coordinator = try await makeCoordinator(controller, store, recognizer)
+        coordinator.extractAutomatically(new, keepingLineBreaks: true)
+        let background = try await started(recognizer, 0)
+        // The store is busy as the background finds no text, and the person asks for the text meanwhile.
+        let busy = try await occupyWriter(of: controller)
+        background.send(.started(info), .finished(.completed))
+        await waitUntil("the background job ends") { coordinator.job(for: new, operation: .extractText) == nil }
+        coordinator.extractText(from: new, keepingLineBreaks: true)
+
+        try await started(recognizer, 1).send(.started(info), .delta("Quarterly plan"), .finished(.completed))
+
+        try await busy.value
+        await coordinator.stopAndDrain()
+        guard case .saved(let result)? = coordinator.outcome(for: new, operation: .extractText) else {
+            return XCTFail("\(String(describing: coordinator.outcome(for: new, operation: .extractText)))")
+        }
+        XCTAssertEqual(result.text, "Quarterly plan")
+    }
+
+    func testARecognitionThatFailsOnAnImageKeptAsHavingNoTextLeavesThatAndMarksNothing() async throws {
+        let (controller, store) = try await makeStore()
+        let source = try await insertClip("Blank", into: controller)
+        let recognizer = ScriptedRecognizer()
+        let coordinator = try await makeCoordinator(controller, store, recognizer)
+        let saved = try await store.save(GenerationSnapshot(phase: .finished(.completed), info: info,
+                                                            texts: [.main: ""]),
+                                         for: DerivedTextRequest(source: source, operation: .extractText))
+        let noText = try XCTUnwrap(saved)
+        let failure = GenerationError(kind: .engineUnavailable, message: "Text couldn't be recognized in this image.")
+        coordinator.extractText(from: source, keepingLineBreaks: true)
+
+        try await started(recognizer, 0).end(throwing: failure)
+
+        await waitUntil("it failed") { hasSettled(coordinator, source) }
+        let shown = ResultColumnContents.text(for: source, in: coordinator,
+                                              kept: KeptResult(source: source, result: noText))
+        XCTAssertEqual(shown.column, .failedAgain(.noText, failure))
+        let summaries = try await store.summaries(of: [source], operation: .extractText)
+        XCTAssertNil(ResultMarks.text(for: source, kind: .image, in: coordinator, kept: summaries, answered: [source]),
+                     "What was found stays, as when it is found in this session")
+    }
+
+    // MARK: Recognize Existing Images…
+
+    func testAnExistingImageIsKeptWithoutBeingShownAndIsDoneOnceKept() async throws {
+        let (controller, store) = try await makeStore()
+        let image = try await insertClip("Image", into: controller)
+        let recognizer = ScriptedRecognizer()
+        let coordinator = try await makeCoordinator(controller, store, recognizer)
+        let unchanged = expectation(description: "nothing a surface watches changes")
+        unchanged.isInverted = true
+        withObservationTracking {
+            _ = coordinator.outcome(for: image, operation: .extractText)
+        } onChange: {
+            unchanged.fulfill()
+        }
+
+        let reading = Task { await coordinator.readExistingImage(image, keepingLineBreaks: false) }
+        try await started(recognizer, 0).send(.started(info), .delta("Quarterly plan"), .finished(.completed))
+
+        let ended = await reading.value
+        XCTAssertEqual(ended, .done)
+        let kept = try await store.result(for: image, operation: .extractText)
+        XCTAssertEqual(kept?.text, "Quarterly plan")
+        XCTAssertEqual(kept?.keepsLineBreaks, false)
+        // Nobody asked for it or watches it: a library's worth of text isn't held here, nor shown, nor said.
+        XCTAssertNil(coordinator.outcome(for: image, operation: .extractText))
+        XCTAssertNil(coordinator.latestEnding(for: image, operation: .extractText))
+        await fulfillment(of: [unchanged], timeout: 0.2)
+    }
+
+    func testAnExistingImageWithNoTextIsKeptAsSoWithoutBeingShown() async throws {
+        let (controller, store) = try await makeStore()
+        let image = try await insertClip("Image", into: controller)
+        let recognizer = ScriptedRecognizer()
+        let coordinator = try await makeCoordinator(controller, store, recognizer)
+
+        let reading = Task { await coordinator.readExistingImage(image, keepingLineBreaks: true) }
+        try await started(recognizer, 0).send(.started(info), .finished(.completed))
+
+        let ended = await reading.value
+        XCTAssertEqual(ended, .done)
+        let kept = try await store.result(for: image, operation: .extractText)
+        XCTAssertEqual(kept?.text, "", "That it has no text is kept")
+        XCTAssertNil(coordinator.outcome(for: image, operation: .extractText))
+        XCTAssertEqual(recognizer.layouts, [true])
+    }
+
+    func testAnExistingImageWhoseTextTheStoreDoesntTakeIsLeftToBeReadAgain() async throws {
+        let (controller, store) = try await makeStore()
+        let image = try await insertClip("Image", into: controller)
+        let current = try await controller.identity()
+        let recognizer = ScriptedRecognizer()
+        // As when the library has since become another, nothing it makes is kept.
+        let another = StoreIdentity(storeID: current.storeID, generation: UUID())
+        let coordinator = try await makeCoordinator(controller, store, recognizer, identity: another)
+        let reading = Task { await coordinator.readExistingImage(image, keepingLineBreaks: true) }
+        try await started(recognizer, 0).send(.started(info), .delta("Quarterly plan"), .finished(.completed))
+
+        let ended = await reading.value
+
+        XCTAssertEqual(ended, .failed, "Not done: another run reads it")
+        XCTAssertNil(coordinator.outcome(for: image, operation: .extractText), "Nor is anything said")
+        let kept = try await store.result(for: image, operation: .extractText)
+        XCTAssertNil(kept)
+    }
+
+    func testAskingForTheTextOfImagesReadForExistingImagesShowsWhatWasKept() async throws {
+        let (controller, store) = try await makeStore()
+        let image = try await insertClip("Image", into: controller)
+        let blank = try await insertClip("Blank", into: controller)
+        let recognizer = ScriptedRecognizer()
+        let coordinator = try await makeCoordinator(controller, store, recognizer)
+        let reading = Task { await coordinator.readExistingImage(image, keepingLineBreaks: true) }
+        try await started(recognizer, 0).send(.started(info), .delta("Quarterly plan"), .finished(.completed))
+        _ = await reading.value
+        let blankReading = Task { await coordinator.readExistingImage(blank, keepingLineBreaks: true) }
+        try await started(recognizer, 1).send(.started(info), .finished(.completed))
+        _ = await blankReading.value
+
+        // A column that read the store before they were kept offers to extract their text, which shows what was kept.
+        coordinator.extractTextUnlessMade(from: image, keepingLineBreaks: true)
+        coordinator.extractTextUnlessMade(from: blank, keepingLineBreaks: true)
+
+        await waitUntil("what was kept shows") {
+            coordinator.outcome(for: image, operation: .extractText) != nil
+                && coordinator.outcome(for: blank, operation: .extractText) != nil
+        }
+        let readBefore = KeptResult(source: image, result: nil)
+        XCTAssertEqual(ResultColumnContents.text(for: image, in: coordinator, kept: readBefore).column,
+                       .text("Quarterly plan", keepsLineBreaks: true, status: .complete))
+        XCTAssertEqual(coordinator.outcome(for: blank, operation: .extractText), .noText)
+        XCTAssertNil(coordinator.latestEnding(for: image, operation: .extractText), "No ending is said")
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertNil(recognizer.source(2), "Nothing is read again")
+    }
+
+    func testTheViewedCardTakesOverTheExistingImageBeingReadForIt() async throws {
+        let (controller, store) = try await makeStore()
+        let image = try await insertClip("Image", into: controller)
+        let recognizer = ScriptedRecognizer()
+        let coordinator = try await makeCoordinator(controller, store, recognizer)
+        let reading = Task { await coordinator.readExistingImage(image, keepingLineBreaks: true) }
+        let existing = try await started(recognizer, 0)
+
+        // Meanwhile the image's card shows in the text column.
+        coordinator.extractAutomatically(image, keepingLineBreaks: true, whileViewed: true)
+
+        let viewed = try await started(recognizer, 1)
+        XCTAssertTrue(existing.wasCancelled)
+        let ended = await reading.value
+        XCTAssertEqual(ended, .stopped, "To be read again")
+        let again = await coordinator.readExistingImage(image, keepingLineBreaks: true)
+        XCTAssertEqual(again, .done, "Left to the card's")
+        XCTAssertEqual(coordinator.job(for: image, operation: .extractText)?.priority, .viewed)
+        viewed.send(.started(info), .delta("Quarterly plan"), .finished(.completed))
+        await waitUntil("the column shows it") { coordinator.outcome(for: image, operation: .extractText) != nil }
+        XCTAssertNil(recognizer.source(2))
+    }
+
+    func testTheViewedCardShowsTextKeptForItSinceItsColumnReadTheStore() async throws {
+        let (controller, store) = try await makeStore()
+        let image = try await insertClip("Image", into: controller)
+        let copy = try await insertClip("Copy", into: controller)
+        let recognizer = ScriptedRecognizer()
+        let coordinator = try await makeCoordinator(controller, store, recognizer)
+        // Read for existing images after the column read the store, their text is kept but not shown.
+        for (index, source) in [image, copy].enumerated() {
+            let reading = Task { await coordinator.readExistingImage(source, keepingLineBreaks: true) }
+            try await started(recognizer, index).send(.started(info), .delta("Quarterly plan"), .finished(.completed))
+            _ = await reading.value
+        }
+
+        coordinator.extractAutomatically(image, keepingLineBreaks: true, whileViewed: true)
+        coordinator.extractAutomatically(copy, keepingLineBreaks: true)
+
+        await waitUntil("the column shows it") { coordinator.outcome(for: image, operation: .extractText) != nil }
+        guard case .saved(let shown)? = coordinator.outcome(for: image, operation: .extractText) else {
+            return XCTFail("\(String(describing: coordinator.outcome(for: image, operation: .extractText)))")
+        }
+        XCTAssertEqual(shown.text, "Quarterly plan")
+        XCTAssertNil(coordinator.latestEnding(for: image, operation: .extractText), "No ending is said")
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertNil(coordinator.outcome(for: copy, operation: .extractText), "Nobody watches a copy's")
+        XCTAssertNil(recognizer.source(2), "Neither is read again")
+    }
+
+    func testStoppingWhatIsReadBeforeItsJobStartsStartsNone() async throws {
+        let (controller, store) = try await makeStore()
+        let image = try await insertClip("Image", into: controller)
+        let recognizer = ScriptedRecognizer()
+        let coordinator = try await makeCoordinator(controller, store, recognizer)
+        // The store is busy, so the reading waits on it before it starts.
+        let busy = try await occupyWriter(of: controller)
+        let reading = Task { await coordinator.readExistingImage(image, keepingLineBreaks: true) }
+        try await Task.sleep(for: .milliseconds(50))
+
+        coordinator.stopReadingExistingImages()
+
+        let ended = await reading.value
+        XCTAssertEqual(ended, .stopped)
+        XCTAssertNil(recognizer.source(0))
+        try await busy.value
+    }
+
+    func testTheViewedCardsCheckThatStartsWhileAnExistingImageIsReadGoesAhead() async throws {
+        let (controller, store) = try await makeStore()
+        let image = try await insertClip("Image", into: controller)
+        let recognizer = ScriptedRecognizer()
+        let coordinator = try await makeCoordinator(controller, store, recognizer)
+        let busy = try await occupyWriter(of: controller)
+        let reading = Task { await coordinator.readExistingImage(image, keepingLineBreaks: true) }
+        try await Task.sleep(for: .milliseconds(50))
+
+        // Meanwhile the image's card shows in the text column.
+        coordinator.extractAutomatically(image, keepingLineBreaks: true, whileViewed: true)
+
+        let ended = await reading.value
+        XCTAssertEqual(ended, .done, "Left to the card's")
+        _ = try await started(recognizer, 0)
+        XCTAssertEqual(coordinator.job(for: image, operation: .extractText)?.priority, .viewed)
+        try await busy.value
+    }
+
+    func testAnExistingImageTheStoreCantBeAskedAboutEndsTheRun() async throws {
+        let (controller, store) = try await makeStore()
+        let image = try await insertClip("Image", into: controller)
+        let recognizer = ScriptedRecognizer()
+        let coordinator = try await makeCoordinator(controller, store, recognizer)
+        try await controller.close()
+
+        let ended = await coordinator.readExistingImage(image, keepingLineBreaks: true)
+
+        XCTAssertEqual(ended, .unavailable)
+        XCTAssertNil(recognizer.source(0))
+    }
+
+    func testAPersonsRequestForTheImageBeingReadTakesItOver() async throws {
+        let (controller, store) = try await makeStore()
+        let image = try await insertClip("Image", into: controller)
+        let recognizer = ScriptedRecognizer()
+        let coordinator = try await makeCoordinator(controller, store, recognizer)
+        let reading = Task { await coordinator.readExistingImage(image, keepingLineBreaks: true) }
+        let existing = try await started(recognizer, 0)
+
+        coordinator.extractText(from: image, keepingLineBreaks: true)
+
+        let ended = await reading.value
+        XCTAssertEqual(ended, .stopped, "To be read again")
+        XCTAssertTrue(existing.wasCancelled)
+        // Read again, it is the person's now.
+        let again = await coordinator.readExistingImage(image, keepingLineBreaks: true)
+        XCTAssertEqual(again, .done)
+        XCTAssertEqual(coordinator.job(for: image, operation: .extractText)?.priority, .user)
+    }
+
+    func testAnExistingImageWithTextKeptOrUnderWayIsDoneWithoutReadingIt() async throws {
+        let (controller, store) = try await makeStore()
+        let kept = try await insertClip("Kept", into: controller)
+        let asked = try await insertClip("Asked", into: controller)
+        _ = try await store.save(GenerationSnapshot(phase: .finished(.completed), info: info, texts: [.main: "Plan"]),
+                                 for: DerivedTextRequest(source: kept, operation: .extractText))
+        let recognizer = ScriptedRecognizer()
+        let coordinator = try await makeCoordinator(controller, store, recognizer)
+        coordinator.extractText(from: asked, keepingLineBreaks: true)
+        let personal = try await started(recognizer, 0)
+
+        let keptReading = await coordinator.readExistingImage(kept, keepingLineBreaks: true)
+        let askedReading = await coordinator.readExistingImage(asked, keepingLineBreaks: true)
+
+        XCTAssertEqual(keptReading, .done)
+        XCTAssertEqual(askedReading, .done, "The person's goes on")
+        XCTAssertFalse(personal.wasCancelled)
+        XCTAssertNil(recognizer.source(1))
+    }
+
+    func testAnExistingImageGivesWayToThePersonsAndIsLeftToBeReadAgain() async throws {
+        let (controller, store) = try await makeStore()
+        let image = try await insertClip("Image", into: controller)
+        let asked = try await insertClip("Asked", into: controller)
+        let recognizer = ScriptedRecognizer()
+        let coordinator = try await makeCoordinator(controller, store, recognizer)
+        let reading = Task { await coordinator.readExistingImage(image, keepingLineBreaks: true) }
+        let existing = try await started(recognizer, 0)
+
+        coordinator.extractText(from: asked, keepingLineBreaks: true)
+
+        let ended = await reading.value
+        XCTAssertEqual(ended, .gaveWay)
+        XCTAssertTrue(existing.wasCancelled)
+        try await started(recognizer, 1).send(.started(info), .delta("Asked"), .finished(.completed))
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertNil(recognizer.source(2), "Not asked for again here: Recognize Existing Images… reads it again")
+    }
+
+    func testTurningExtractTextAutomaticallyOffLeavesExistingImagesBeingRead() async throws {
+        let (controller, store) = try await makeStore()
+        let image = try await insertClip("Image", into: controller)
+        let recognizer = ScriptedRecognizer()
+        let coordinator = try await makeCoordinator(controller, store, recognizer)
+        let reading = Task { await coordinator.readExistingImage(image, keepingLineBreaks: true) }
+        let existing = try await started(recognizer, 0)
+
+        coordinator.stopAutomaticExtraction()
+
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertFalse(existing.wasCancelled)
+        // What is read for existing images stops as that is stopped.
+        coordinator.stopReadingExistingImages()
+        let ended = await reading.value
+        XCTAssertEqual(ended, .stopped)
+        XCTAssertTrue(existing.wasCancelled)
+    }
+
+    func testAnExistingImageThatCantBeReadSaysSo() async throws {
+        let (controller, store) = try await makeStore()
+        let image = try await insertClip("Image", into: controller)
+        let recognizer = ScriptedRecognizer()
+        let coordinator = try await makeCoordinator(controller, store, recognizer)
+        let reading = Task { await coordinator.readExistingImage(image, keepingLineBreaks: true) }
+
+        try await started(recognizer, 0).end(throwing: GenerationError(
+            kind: .engineUnavailable, message: "Text couldn't be recognized in this image."))
+
+        let ended = await reading.value
+        XCTAssertEqual(ended, .failed)
+        let kept = try await store.result(for: image, operation: .extractText)
+        XCTAssertNil(kept)
+    }
+
+    func testAnExistingImageIsReadScaledDownAsANewCopyIs() async throws {
+        let (controller, store) = try await makeStore()
+        let image = try await insertClip("Image", into: controller)
+        let recognizer = ScriptedRecognizer()
+        func picture(width: Int) throws -> CGImage {
+            try XCTUnwrap(CGContext(data: nil, width: width, height: 2, bitsPerComponent: 8, bytesPerRow: 0,
+                                    space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)?.makeImage())
+        }
+        let (whole, scaled) = (try picture(width: 8), try picture(width: 4))
+        let coordinator = try await makeCoordinator(controller, store, recognizer, image: { _ in whole },
+                                                    backgroundImage: { _ in scaled })
+        let reading = Task { await coordinator.readExistingImage(image, keepingLineBreaks: true) }
+        _ = try await started(recognizer, 0)
+
+        let read = try await recognizer.image(0)()
+
+        XCTAssertEqual(read.width, 4)
+        coordinator.stopReadingExistingImages()
+        _ = await reading.value
+    }
+
+    func testNoExistingImageIsReadByAnEngineThatIsntThisMacsOrOnceTheLibraryCloses() async throws {
+        let (controller, store) = try await makeStore()
+        let image = try await insertClip("Image", into: controller)
+        let other = try await insertClip("Other", into: controller)
+        let cloud = try await makeCoordinator(controller, store, ScriptedRecognizer(tier: .cloud))
+        let recognizer = ScriptedRecognizer()
+        let coordinator = try await makeCoordinator(controller, store, recognizer)
+        let reading = Task { await coordinator.readExistingImage(image, keepingLineBreaks: true) }
+        _ = try await started(recognizer, 0)
+
+        let viaCloud = await cloud.readExistingImage(other, keepingLineBreaks: true)
+        await coordinator.stopAndDrain()
+        let closing = await reading.value
+        let afterClose = await coordinator.readExistingImage(other, keepingLineBreaks: true)
+
+        XCTAssertEqual(viaCloud, .unavailable)
+        XCTAssertEqual(closing, .unavailable)
+        XCTAssertEqual(afterClose, .unavailable)
+    }
+
+    func testNothingIsRecognizedInTheBackgroundByAnEngineThatIsntThisMacs() async throws {
+        let (controller, store) = try await makeStore()
+        let new = try await insertClip("New", into: controller)
+        let recognizer = ScriptedRecognizer(tier: .cloud)
+        let coordinator = try await makeCoordinator(controller, store, recognizer)
+
+        coordinator.extractAutomatically(new, keepingLineBreaks: true)
+
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertNil(recognizer.source(0), "An image copied never leaves this Mac to be read")
+        XCTAssertNil(coordinator.job(for: new, operation: .extractText))
+    }
+
+    func testNothingIsRecognizedInTheBackgroundOnceTheLibraryCloses() async throws {
+        let (controller, store) = try await makeStore()
+        let new = try await insertClip("New", into: controller)
+        let recognizer = ScriptedRecognizer()
+        let coordinator = try await makeCoordinator(controller, store, recognizer)
+        await coordinator.stopAndDrain()
+
+        coordinator.extractAutomatically(new, keepingLineBreaks: true)
+
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertNil(recognizer.source(0))
+    }
+
     private func makeStore() async throws -> (PersistenceController, DerivedTextStore) {
         let directory = SearchTestSupport.directory()
         let controller = try PersistenceController(directory: directory)
@@ -1677,6 +4256,41 @@ final class DerivedTextCoordinatorTests: XCTestCase {
         return (controller, DerivedTextStore(controller: controller))
     }
 
+    /// A coordinator whose requests to Anthropic's and OpenAI's synthetic models go without asking, as a person agreed
+    /// for images and for text, with `now` as its clock.
+    private func makeCloudCoordinator(_ controller: PersistenceController, _ store: DerivedTextStore,
+                                      _ recognizer: ScriptedRecognizer,
+                                      translator: ScriptedTranslator = ScriptedTranslator(),
+                                      now: @escaping () -> Date = { Date() }) async throws -> DerivedTextCoordinator {
+        let suiteName = "DerivedTextCoordinatorTests.cloud.\(UUID().uuidString)"
+        addTeardownBlock { UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName) }
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        let preferences = CloudModelPreferences(defaults: defaults)
+        preferences.remember(.image, to: .anthropic)
+        preferences.remember(.text, to: .anthropic)
+        preferences.remember(.image, to: .openAI)
+        preferences.remember(.text, to: .openAI)
+        let connections = ProviderConnections(defaults: defaults,
+                                              keys: KeychainCredentialStore(keychain: KeychainStandIn()),
+                                              list: ProvidersStandIn().list)
+        _ = try await connections.keep(ProviderListing(key: APIKey("sk-ant-api03-synthetic-key-for-tests-only-AbCd"),
+                                                       provider: .anthropic, models: [], listed: Date()))
+        _ = try await connections.keep(ProviderListing(key: APIKey("sk-proj-synthetic-key-for-tests-only-0123-WxYz"),
+                                                       provider: .openAI, models: [], listed: Date()))
+        let coordinator = DerivedTextCoordinator(
+            store: store, identity: try await controller.identity(), recognizer: recognizer, translator: translator,
+            preferredLanguages: { ["zh-Hans-CN", "en-US"] },
+            image: { _ in throw PreviewLoadError.couldNotDecodeImage }, text: { _ in "Synthetic text" },
+            consent: SendConsent(preferences: preferences, connections: connections), now: now)
+        addTeardownBlock { await coordinator.stopAndDrain() }
+        return coordinator
+    }
+
+    /// Anthropic's answer to too many requests, asking to wait `seconds`.
+    private func tooManyRequests(waiting seconds: Int64) -> GenerationError {
+        ProviderStream.rateLimited(retryAfter: .seconds(seconds), by: .anthropic)
+    }
+
     private func makeCoordinator(
         _ controller: PersistenceController, _ store: DerivedTextStore, _ recognizer: ScriptedRecognizer,
         translator: any TranslationEngine = ScriptedTranslator(),
@@ -1684,13 +4298,15 @@ final class DerivedTextCoordinatorTests: XCTestCase {
         image: @escaping @Sendable (ContentRef) async throws -> CGImage = { _ in
             throw PreviewLoadError.couldNotDecodeImage
         },
+        backgroundImage: (@Sendable (ContentRef) async throws -> CGImage)? = nil,
         text: @escaping @Sendable (ContentRef) async throws -> String = { _ in "Synthetic text" },
-        preferredLanguages: @escaping @Sendable () -> [String] = { ["zh-Hans-CN", "en-US"] }
+        preferredLanguages: @escaping @Sendable () -> [String] = { ["zh-Hans-CN", "en-US"] },
+        now: @escaping () -> Date = { Date() }
     ) async throws -> DerivedTextCoordinator {
         let current = try await controller.identity()
         let coordinator = DerivedTextCoordinator(store: store, identity: identity ?? current, recognizer: recognizer,
                                                  translator: translator, preferredLanguages: preferredLanguages,
-                                                 image: image, text: text)
+                                                 image: image, backgroundImage: backgroundImage, text: text, now: now)
         addTeardownBlock { await coordinator.stopAndDrain() }
         return coordinator
     }
@@ -1705,7 +4321,8 @@ final class DerivedTextCoordinatorTests: XCTestCase {
         return ContentStoreFixtures.ref(item, capture)
     }
 
-    /// Whether the latest job for `source` has ended and its result, if any, has been saved.
+    /// Whether the latest job for `source` has ended and its result, if any, has been saved. Finding no text shows at
+    /// once, before it is saved.
     private func hasSettled(_ coordinator: DerivedTextCoordinator, _ source: ContentRef,
                             _ operation: DerivedTextOperation = .extractText) -> Bool {
         switch coordinator.outcome(for: source, operation: operation) {
@@ -1719,14 +4336,15 @@ final class DerivedTextCoordinatorTests: XCTestCase {
         Thread.sleep(forTimeInterval: seconds)
     }
 
-    /// Keeps the store's one writer busy for half a second, so that a save made meanwhile waits. Returns once the
-    /// work holds the writer.
-    private func occupyWriter(of controller: PersistenceController) async throws -> Task<Void, any Error> {
+    /// Keeps the store's one writer busy for `seconds`, half a second unless said, so that a save made meanwhile
+    /// waits. Returns once the work holds the writer.
+    private func occupyWriter(of controller: PersistenceController,
+                              for seconds: TimeInterval = 0.5) async throws -> Task<Void, any Error> {
         let holding = expectation(description: "the writer is busy")
         let busy = Task.detached {
             try await controller.perform { _ in
                 holding.fulfill()
-                Thread.sleep(forTimeInterval: 0.5)
+                Thread.sleep(forTimeInterval: seconds)
             }
         }
         await fulfillment(of: [holding], timeout: 5)

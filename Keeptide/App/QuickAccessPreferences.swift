@@ -18,6 +18,7 @@ final class QuickAccessPreferences {
     static let fixedTranslationTargetKey = "translation.fixedTargetLanguage"
     static let translatesAutomaticallyKey = "translation.automatic"
     static let loadsLinkPreviewsKey = "linkPreviews.loads"
+    static let extractsTextAutomaticallyKey = "textRecognition.automatic"
 
     @ObservationIgnored private let defaults: UserDefaults
 
@@ -61,6 +62,19 @@ final class QuickAccessPreferences {
         didSet { defaults.set(fixedTranslationTarget, forKey: Self.fixedTranslationTargetKey) }
     }
 
+    /// Whether the text in new images is recognized on this Mac as they are copied, as Settings › AI's Extract text
+    /// automatically says. Absent means off: text is extracted only when the person asks. Turning it off stops what it
+    /// started, through `automaticExtractionTurnedOff`.
+    var extractsTextAutomatically: Bool {
+        didSet {
+            defaults.set(extractsTextAutomatically, forKey: Self.extractsTextAutomaticallyKey)
+            if oldValue, !extractsTextAutomatically { automaticExtractionTurnedOff?() }
+        }
+    }
+
+    /// Called as Extract text automatically is turned off. The app stops what it started.
+    @ObservationIgnored var automaticExtractionTurnedOff: (@MainActor () -> Void)?
+
     /// Whether new text in another language is translated on this Mac as it is copied, as Settings › AI's Translate
     /// automatically says. Absent means off: text is translated only when the person asks.
     var translatesAutomatically: Bool {
@@ -102,6 +116,7 @@ final class QuickAccessPreferences {
         fixedTranslationTarget = fixed?.isEmpty == false ? fixed : nil
         translatesAutomatically = defaults.object(forKey: Self.translatesAutomaticallyKey) as? Bool ?? false
         loadsLinkPreviews = defaults.object(forKey: Self.loadsLinkPreviewsKey) as? Bool ?? true
+        extractsTextAutomatically = defaults.object(forKey: Self.extractsTextAutomaticallyKey) as? Bool ?? false
     }
 
     /// Stored values are not trusted: a number is kept to 1.00–1.25 and to hundredths, and anything else gives the

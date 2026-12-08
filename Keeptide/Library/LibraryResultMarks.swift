@@ -65,6 +65,11 @@ final class LibraryResultMarks {
         asked = [:]
     }
 
+    /// Whether the store kept the text in the image `ref`, as far as the rows were read: translating it reads nothing.
+    func hasKeptText(_ ref: ContentRef) -> Bool {
+        kept[.extractText]?[ref] != nil
+    }
+
     func textMark(for entry: LibraryEntry) -> StripTextMark? {
         guard let derivedText = derivedText() else { return nil }
         return ResultMarks.text(for: entry.ref, kind: entry.kind, in: derivedText, kept: kept[.extractText] ?? [:],

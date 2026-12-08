@@ -17,12 +17,16 @@ final class LibraryResultMarksTests: XCTestCase {
         let marks = LibraryResultMarks(derivedText: { coordinator })
         let rows = [entry(image, .image), entry(note, .text), entry(link, .url)]
         XCTAssertNil(marks.textMark(for: rows[0]), "Nothing until the store has said")
+        XCTAssertFalse(marks.hasKeptText(image))
 
         marks.read(for: rows)
 
         await waitUntil("the store has said") {
             marks.textMark(for: rows[0]) == .hasText && marks.translationMark(for: rows[1]) == .translated(into: "fr")
         }
+        // The image's text is known: translating it reads nothing first.
+        XCTAssertTrue(marks.hasKeptText(image))
+        XCTAssertFalse(marks.hasKeptText(note), "A translation kept is no text in an image")
         XCTAssertNil(marks.textMark(for: rows[1]), "A text has no text in an image")
         XCTAssertNil(marks.translationMark(for: rows[2]), "A link isn't translated")
         XCTAssertNil(marks.translationMark(for: rows[0]), "Nothing was translated of the image")
@@ -48,6 +52,47 @@ final class LibraryResultMarksTests: XCTestCase {
         marks.read(for: [row])
 
         await waitUntil("the store has said") { marks.textMark(for: row) == .failed("Synthetic failure.") }
+    }
+
+    func testAFailureThatSaysHowLongToWaitIsMarkedWithoutTheWait() async throws {
+        let (controller, store) = try await makeStore()
+        let image = try await insertClip("Screenshot", into: controller)
+        let recognizer = ScriptedRecognizer()
+        let coordinator = try await makeCoordinator(controller, store, recognizer)
+        let marks = LibraryResultMarks(derivedText: { coordinator })
+        let row = entry(image, .image)
+        coordinator.extractText(from: image, keepingLineBreaks: true)
+        try await started(recognizer, 0).end(throwing: GenerationError(
+            kind: .rateLimited, message: "Too many requests. Try again in 20 seconds.", retryAfter: .seconds(20)))
+        await waitUntil("it failed") {
+            if case .failed? = coordinator.outcome(for: image, operation: .extractText) { return true }
+            return false
+        }
+
+        marks.read(for: [row])
+
+        // The mark stays as the time passes: the column counts down.
+        await waitUntil("the store has said") { marks.textMark(for: row) == .failed("Too many requests.") }
+    }
+
+    func testATranslationThatSaysHowLongToWaitIsMarkedWithoutTheWait() async throws {
+        let (controller, store) = try await makeStore()
+        let clip = try await insertClip("Quarterly plan", into: controller)
+        let translator = ScriptedTranslator()
+        let coordinator = try await makeCoordinator(controller, store, translator: translator)
+        let marks = LibraryResultMarks(derivedText: { coordinator })
+        let row = entry(clip, .text)
+        coordinator.translate(clip, to: Locale.Language(identifier: "fr"))
+        try await startedTranslation(translator, 0).end(throwing: GenerationError(
+            kind: .rateLimited, message: "Too many requests. Try again in 20 seconds.", retryAfter: .seconds(20)))
+        await waitUntil("it failed") {
+            if case .failed? = coordinator.outcome(for: clip, operation: .translate) { return true }
+            return false
+        }
+
+        marks.read(for: [row])
+
+        await waitUntil("the store has said") { marks.translationMark(for: row) == .failed("Too many requests.") }
     }
 
     func testForgettingReadsWhatWasKeptAgain() async throws {
@@ -137,11 +182,12 @@ final class LibraryResultMarksTests: XCTestCase {
     }
 
     private func makeCoordinator(_ controller: PersistenceController, _ store: DerivedTextStore,
-                                 _ recognizer: ScriptedRecognizer = ScriptedRecognizer()) async throws
+                                 _ recognizer: ScriptedRecognizer = ScriptedRecognizer(),
+                                 translator: ScriptedTranslator = ScriptedTranslator()) async throws
         -> DerivedTextCoordinator {
         let identity = try await controller.identity()
         let coordinator = DerivedTextCoordinator(store: store, identity: identity, recognizer: recognizer,
-                                                 translator: ScriptedTranslator(), preferredLanguages: { ["en-US"] },
+                                                 translator: translator, preferredLanguages: { ["en-US"] },
                                                  image: { _ in throw PreviewLoadError.couldNotDecodeImage },
                                                  text: { _ in "Synthetic text" })
         addTeardownBlock { await coordinator.stopAndDrain() }

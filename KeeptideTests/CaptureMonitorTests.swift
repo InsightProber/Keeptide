@@ -547,6 +547,18 @@ final class CaptureMonitorTests: XCTestCase {
         XCTAssertTrue(CapturePreferences(defaults: defaults).excludedApplications.isEmpty)
     }
 
+    func testTextLinksCountFromTheFirstTimeTheirStartIsAskedFor() {
+        let suite = "CapturePreferences-\(UUID())"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let first = CapturePreferences(defaults: defaults).textLinksSince(now: Date(timeIntervalSince1970: 100))
+        let later = CapturePreferences(defaults: defaults).textLinksSince(now: Date(timeIntervalSince1970: 200))
+
+        XCTAssertEqual(first, Date(timeIntervalSince1970: 100))
+        XCTAssertEqual(later, first, "Kept from then on")
+    }
+
     func testNULInCopiedTextDoesNotStopNewCopies() async throws {
         try await withMonitor { monitor, reader, _, controller in
             reader.body = Data("hello\u{0000}world".utf8)

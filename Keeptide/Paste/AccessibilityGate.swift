@@ -29,46 +29,79 @@ enum DirectPasteKeystroke {
 
 /// Whether Keeptide can paste directly, as Settings and the panel say it.
 enum DirectPasteAccessState: Equatable, Sendable {
-    /// This run of Keeptide may send ⌘V.
+    /// This run of Keeptide may send ⌘V to any app.
     case on
     case off
 }
 
-/// Where System Settings lists apps that may send keystrokes, and the least-privilege setup this Mac shows. macOS
-/// 27.0–27.2 called the list Device Control and Data Access. From 27.3, non-assistive control belongs under System &
-/// App Protection Override, where a person can restrict Keeptide to only the apps they want it to paste into.
-enum DirectPasteSettingsLocation {
-    static func path(macOSVersion: OperatingSystemVersion = ProcessInfo.processInfo.operatingSystemVersion) -> String {
-        let list: String
-        if usesSystemAppProtectionOverride(macOSVersion) {
-            list = "System & App Protection Override"
-        } else if macOSVersion.majorVersion >= 27 {
-            list = "Device Control and Data Access"
-        } else {
-            list = "Accessibility"
+/// How System Settings lets Keeptide send the ⌘C and ⌘V shortcuts it needs on this Mac, which changed twice:
+/// - up to macOS 26, Keeptide is turned on in the Accessibility list under Privacy & Security;
+/// - macOS 27 renamed that list Device Control and Data Access;
+/// - macOS 27.3 renamed it System & App Protection Override. There an app is added with + and granted Override System
+///   Protections so Keeptide can verify the permission before sending either shortcut.
+/// The settings link opens the list in each.
+enum DirectPasteSetup: Equatable, Sendable {
+    case accessibility
+    case deviceControl
+    case appProtectionOverride
+
+    static var current: DirectPasteSetup { DirectPasteSetup(ProcessInfo.processInfo.operatingSystemVersion) }
+
+    init(_ version: OperatingSystemVersion) {
+        switch (version.majorVersion, version.minorVersion) {
+        case (..<27, _): self = .accessibility
+        case (27, ..<3): self = .deviceControl
+        default: self = .appProtectionOverride
         }
-        return "System Settings › Privacy & Security › \(list)"
     }
 
-    static func setupInstructions(
-        macOSVersion: OperatingSystemVersion = ProcessInfo.processInfo.operatingSystemVersion
-    ) -> String {
-        let reopenHint = "If you have allowed Keeptide and Direct Paste still shows Off, quit and reopen Keeptide."
-        if usesSystemAppProtectionOverride(macOSVersion) {
-            return "In \(path(macOSVersion: macOSVersion)), select Keeptide when macOS asks, and choose only the apps "
-                + "you want Keeptide to paste into. " + reopenHint
+    var listName: String {
+        switch self {
+        case .accessibility: "Accessibility"
+        case .deviceControl: "Device Control and Data Access"
+        case .appProtectionOverride: "System & App Protection Override"
         }
-        return "Allow Keeptide in \(path(macOSVersion: macOSVersion)). " + reopenHint
     }
 
-    private static func usesSystemAppProtectionOverride(_ version: OperatingSystemVersion) -> Bool {
-        version.majorVersion > 27 || (version.majorVersion == 27 && version.minorVersion >= 3)
+    var path: String { "System Settings › Privacy & Security › \(listName)" }
+
+    /// What to do once System Settings opens, in order. Every macOS asks first, with a warning of its own.
+    var steps: [String] {
+        switch self {
+        case .accessibility, .deviceControl:
+            ["If macOS asks, click Open System Settings.",
+             "Turn on Keeptide in Privacy & Security › \(listName). If it’s already on, remove it with − and add it "
+                + "again with +.",
+             "Quit and reopen Keeptide."]
+        case .appProtectionOverride:
+            ["If macOS asks, click Open System Settings.",
+             "In Privacy & Security › \(listName), click + and choose Keeptide. If Keeptide is already listed, remove "
+                + "it with − first.",
+             "Click Override System Protections, confirm each item, click Allow System & App Protection Override, "
+                + "and enter your password.",
+             "Quit and reopen Keeptide."]
+        }
     }
+
+    /// What the access is for, against the warnings macOS shows while it is given. The source boundary checks keep
+    /// keystroke posting to this file, where only ⌘C and ⌘V are built, and keep the app and its clipboard reader
+    /// from reading other apps' interfaces, the screen or keystrokes.
+    var reassurance: String {
+        let warning = switch self {
+        case .accessibility, .deviceControl: "macOS warns that apps with this access can control your Mac."
+        case .appProtectionOverride: "macOS lists everything an app with this access could do."
+        }
+        return warning + " Keeptide uses it only to press ⌘C when you ask to copy a selection into Paste Queue, or "
+            + "⌘V after you choose what to paste. It never looks inside other apps or at your screen, and never "
+            + "watches what you type."
+    }
+
 }
 
 /// Everything direct paste asks of the system. Tests inject a fake or `unavailable`.
 @MainActor
 struct DirectPasteSystem {
+    var setup: DirectPasteSetup
     var frontmostTarget: () -> PasteTarget?
     var canPostEvents: () -> Bool
     var requestPostEventAccess: () -> Bool
@@ -81,6 +114,7 @@ struct DirectPasteSystem {
 
     static var live: DirectPasteSystem {
         DirectPasteSystem(
+            setup: .current,
             frontmostTarget: {
                 let ownProcessIdentifier = ProcessInfo.processInfo.processIdentifier
                 guard let app = NSWorkspace.shared.frontmostApplication, app.processIdentifier != ownProcessIdentifier
@@ -95,9 +129,12 @@ struct DirectPasteSystem {
                                                           bundleIdentifier: app.bundleIdentifier),
                                    windowNumber: window)
             },
-            // The system reports event-posting access for the current process.
+            // Only a current positive preflight result enables either shortcut. Opening Settings or merely requesting
+            // access never substitutes for this verification.
             canPostEvents: { CGPreflightPostEventAccess() },
             requestPostEventAccess: { CGRequestPostEventAccess() },
+            // The anchor opens Accessibility, Device Control and Data Access, or System & App Protection Override,
+            // whichever this macOS has.
             openAccessibilitySettings: {
                 guard let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
                 else { return }
@@ -122,8 +159,8 @@ struct DirectPasteSystem {
     }
 
     static var unavailable: DirectPasteSystem {
-        DirectPasteSystem(frontmostTarget: { nil }, canPostEvents: { false }, requestPostEventAccess: { false },
-                          openAccessibilitySettings: {}, isSecureInputEnabled: { false }, commandVKeyCode: { nil },
-                          postCommandV: { _ in false })
+        DirectPasteSystem(setup: .current, frontmostTarget: { nil }, canPostEvents: { false },
+                          requestPostEventAccess: { false }, openAccessibilitySettings: {},
+                          isSecureInputEnabled: { false }, commandVKeyCode: { nil }, postCommandV: { _ in false })
     }
 }

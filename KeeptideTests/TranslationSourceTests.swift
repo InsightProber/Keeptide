@@ -471,7 +471,8 @@ final class TranslationSourceTests: XCTestCase {
         let long = String(repeating: "word ", count: TranslationSource.characterLimit / 5 + 1)
         let source = TranslationSource(info: info, source: nil, target: simplified, translator: translator) { long }
 
-        await assertFailure(source, kind: .inputTooLarge, message: "This text is too long to translate on this Mac.")
+        await assertFailure(source, kind: .textTooLongForThisMac,
+                            message: "This text is too long to translate on this Mac.")
         XCTAssertTrue(translator.calls.isEmpty)
     }
 

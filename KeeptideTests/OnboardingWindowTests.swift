@@ -88,6 +88,140 @@ final class OnboardingWindowTests: XCTestCase {
         XCTAssertEqual(libraries, 0)
     }
 
+    func testTheWelcomeSaysHowToTurnOnDirectPasteAndOffersTheOneThingToDoNow() throws {
+        var current: DirectPasteAccessState?
+        var turnOns = 0
+        let directPaste = DirectPasteSettingsModel(setup: .deviceControl, read: { current }, turnOn: { turnOns += 1 })
+        let controller = OnboardingWindowController(actions: OnboardingActions(done: {}, openLibrary: {}),
+                                                    directPaste: directPaste, setActivationPolicy: { _ in })
+        let window = try XCTUnwrap(controller.window)
+        addTeardownBlock { window.close() }
+        controller.show()
+        let content = try XCTUnwrap(window.contentView)
+        func identified(_ identifier: String) -> (NSObject) -> Bool {
+            { self.accessibility($0, "accessibilityIdentifier") as? String == identifier }
+        }
+        func press(_ element: NSObject) {
+            let selector = NSSelectorFromString("accessibilityPerformPress")
+            XCTAssertTrue(element.responds(to: selector))
+            _ = element.perform(selector)
+        }
+        func isEnabled(_ element: NSObject) -> Bool {
+            guard element.responds(to: NSSelectorFromString("isAccessibilityEnabled")) else { return true }
+            return element.value(forKey: "accessibilityEnabled") as? Bool ?? true
+        }
+        func turnOnIs(enabled: Bool) -> ([NSObject]) -> Bool {
+            { $0.first(where: identified("OnboardingTurnOnDirectPaste")).map(isEnabled) == enabled }
+        }
+        // The window takes the height of what the guide says, once it changes, so that nothing is cut off.
+        func fitsWhatItSays(_ step: String, line: UInt = #line) {
+            let deadline = Date(timeIntervalSinceNow: 2)
+            while abs(content.frame.height - content.fittingSize.height) > 1, Date() < deadline {
+                RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+            }
+            XCTAssertEqual(content.frame.height, content.fittingSize.height, accuracy: 1, step, line: line)
+        }
+        let list = "Privacy & Security › Device Control and Data Access"
+        func namesTheList(_ elements: [NSObject]) -> Bool {
+            elements.contains { self.text(of: $0)?.contains(list) == true }
+        }
+
+        // Before the library opens, the guide reads as when direct paste is off, its button not available yet.
+        var elements = try swiftUIAccessibilityElements(in: content, until: turnOnIs(enabled: false))
+        press(try XCTUnwrap(elements.first(where: identified("OnboardingTurnOnDirectPaste"))))
+        XCTAssertEqual(turnOns, 0)
+        fitsWhatItSays("before the library opens")
+        let height = content.frame.height
+
+        // Once it opens and direct paste is off, the button is available and nothing has moved. The steps name the
+        // list System Settings shows on this Mac, and Turn On Direct Paste… does what Settings' does.
+        current = .off
+        directPaste.refresh()
+        elements = try swiftUIAccessibilityElements(in: content, until: turnOnIs(enabled: true))
+        let described = elements.map { "\(self.role(of: $0) ?? "?") \(self.text(of: $0) ?? "")" }
+        XCTAssertTrue(namesTheList(elements), "\(described)")
+        fitsWhatItSays("off")
+        XCTAssertEqual(content.frame.height, height, accuracy: 0.5)
+        press(try XCTUnwrap(elements.first(where: identified("OnboardingTurnOnDirectPaste"))))
+        XCTAssertEqual(turnOns, 1)
+
+        // Opening System Settings is not evidence that access changed. A fresh read that is still off keeps the same
+        // truthful state and action.
+        directPaste.refresh()
+        elements = try swiftUIAccessibilityElements(in: content, until: turnOnIs(enabled: true))
+        XCTAssertFalse(elements.contains(where: identified("OnboardingQuitToFinishDirectPaste")))
+        fitsWhatItSays("still off after opening settings")
+
+        // Then it is on: Return pastes, with nothing left to do.
+        current = .on
+        directPaste.refresh()
+        elements = try swiftUIAccessibilityElements(in: content) { $0.contains(where: identified("OnboardingDirectPasteOn")) }
+        XCTAssertTrue(elements.contains { self.text(of: $0) == OnboardingWords.directPasteOn })
+        XCTAssertFalse(namesTheList(elements))
+        XCTAssertEqual(elements.filter { self.role(of: $0) == NSAccessibility.Role.button.rawValue }
+            .compactMap { self.text(of: $0) }, ["Open Library", "Done"])
+        fitsWhatItSays("on")
+
+        // Keeptide taken off the list while the welcome is open, the steps come back and the window grows to them.
+        current = .off
+        directPaste.refresh()
+        elements = try swiftUIAccessibilityElements(in: content, until: turnOnIs(enabled: true))
+        XCTAssertTrue(namesTheList(elements))
+        fitsWhatItSays("off again")
+    }
+
+    func testFromMacOS27_3TheWelcomeNamesTheVerifiedSetupAndSaysWhatTheAccessIsFor() throws {
+        let directPaste = DirectPasteSettingsModel(setup: .appProtectionOverride, read: { .off })
+        directPaste.refresh()
+        let controller = OnboardingWindowController(actions: OnboardingActions(done: {}, openLibrary: {}),
+                                                    directPaste: directPaste, setActivationPolicy: { _ in })
+        let window = try XCTUnwrap(controller.window)
+        addTeardownBlock { window.close() }
+        controller.show()
+        let content = try XCTUnwrap(window.contentView)
+        func identified(_ identifier: String) -> (NSObject) -> Bool {
+            { self.accessibility($0, "accessibilityIdentifier") as? String == identifier }
+        }
+        // The window takes the height of what the guide says: this macOS's guide is the longest.
+        func fitsWhatItSays(_ step: String, line: UInt = #line) {
+            let deadline = Date(timeIntervalSinceNow: 2)
+            while abs(content.frame.height - content.fittingSize.height) > 1, Date() < deadline {
+                RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+            }
+            XCTAssertEqual(content.frame.height, content.fittingSize.height, accuracy: 1, step, line: line)
+        }
+        let setup = DirectPasteSetup.appProtectionOverride
+
+        // The steps lead through System & App Protection Override to Override System Protections and the button that
+        // confirms it; what the access is for answers the warnings macOS shows on the way.
+        let elements = try swiftUIAccessibilityElements(in: content) {
+            $0.contains(where: identified("OnboardingDirectPasteReassurance"))
+        }
+        let said = elements.compactMap { self.text(of: $0) }
+        XCTAssertTrue(said.contains { $0.contains("Privacy & Security › System & App Protection Override, click +") },
+                      "\(said)")
+        XCTAssertTrue(said.contains { $0.contains("Click Override System Protections") }, "\(said)")
+        XCTAssertTrue(said.contains { $0.contains("click Allow System & App Protection Override") }, "\(said)")
+        XCTAssertTrue(said.contains(setup.reassurance), "\(said)")
+        fitsWhatItSays("off")
+    }
+
+    func testTheWelcomeReadsWhatDirectPasteNeedsEachTimeItShows() throws {
+        var current: DirectPasteAccessState?
+        let directPaste = DirectPasteSettingsModel(read: { current })
+        let controller = OnboardingWindowController(actions: OnboardingActions(done: {}, openLibrary: {}),
+                                                    directPaste: directPaste, setActivationPolicy: { _ in })
+        let window = try XCTUnwrap(controller.window)
+        addTeardownBlock { window.close() }
+        current = .off
+        controller.show()
+        XCTAssertEqual(directPaste.state, .off)
+        // Shown again, as from Show Welcome, after direct paste was turned on.
+        current = .on
+        controller.show()
+        XCTAssertEqual(directPaste.state, .on)
+    }
+
     func testEscapeIsDone() throws {
         var dones = 0
         var libraries = 0

@@ -44,6 +44,7 @@ APPLICATION_ACTIVATION = re.compile(
     r"|\bactivate\s*\(\s*ignoringOtherApps\b|\bactivateIgnoringOtherApps\b|\.unhide\s*\("
 )
 LIVE_SYSTEM = re.compile(r"\.live\b")
+# Only the app delegate may give the capture session access to the live keystroke service.
 LIVE_WIRING = re.compile(
     r"CaptureSession\s*\(\s*preferences\s*:\s*capturePreferences\s*,"
     r"\s*directPaste\s*:\s*\.live\s*\)"
@@ -82,10 +83,51 @@ KEYCHAIN_CALLS = re.compile(r"\bSecItem(?:Add|CopyMatching|Update|Delete|Export|
 # The keychain itself, which is how a credential store reaches the real one.
 REAL_KEYCHAIN = re.compile(KEYCHAIN_CALLS.pattern + r"|\bSystemKeychain\b")
 CREDENTIAL_STORE = "Keeptide/CloudModels/Credentials.swift"
+# The Mac's keychain and the client that reaches the providers, which only the cloud module names.
+LIVE_CLOUD_SERVICES = re.compile(r"\bSystemKeychain\b|\bModelClient\b")
+# A call making cloud model connections, with its arguments.
+CONNECTIONS_MADE = re.compile(r"\bProviderConnections\s*\(((?:[^()]|\((?:[^()]|\([^()]*\))*\))*)\)")
+# Services in memory, written out as such.
+IN_MEMORY_SERVICES = re.compile(r"\bservices:\s*(?:CloudServices)?\.inMemory\s*\(")
+# Driving the connections an environment made, rather than ones a test made with stand-ins.
+ENVIRONMENT_CONNECTIONS_DRIVEN = re.compile(
+    r"(?:\.cloudConnections|\.cloudModels[?!]?\s*\.\s*connections)\s*\.\s*"
+    r"(?:keep|refresh|refreshStale|connect|remove)\b"
+    r"|\.cloudModels[?!]?\s*\.\s*(?:refreshStale|addingKey|editing|showAddingKey|showEditing)\b"
+)
+PROVIDER_CONNECTIONS = "Keeptide/CloudModels/ProviderConnections.swift"
+CLOUD_SERVICES = "Keeptide/CloudModels/CloudServices.swift"
+MODEL_CLIENT = "Keeptide/CloudModels/ModelClient.swift"
+# The two ways connections are made for a launch, each exactly as it must be.
+SYSTEM_WIRING = re.compile(
+    r"case\s+\.system:\s*(?://[^\n]*\s*)*let\s+client\s*=\s*ModelClient\(\)\s*self\.init\(defaults:\s*defaults,\s*"
+    r"keys:\s*KeychainCredentialStore\(keychain:\s*SystemKeychain\(\)\),\s*list:\s*Self\.lister\(client:\s*client\),"
+    r"\s*requests:\s*client\)"
+)
+IN_MEMORY_WIRING = re.compile(
+    r"case\s+\.inMemory\(let synthetic\):\s*self\.init\(defaults:\s*defaults,\s*keys:\s*"
+    r"KeychainCredentialStore\(keychain:\s*MemoryKeychain\(\)\),\s*list:\s*Self\.inMemoryLister\(synthetic:\s*"
+    r"synthetic\),\s*requests:\s*Self\.inMemoryRequests\(synthetic:\s*synthetic\)\)"
+)
+# What sends a person's requests from connections in memory: nothing, or in a Debug build synthetic providers on this
+# Mac, and only when asked for.
+IN_MEMORY_REQUESTS = re.compile(
+    r"static\s+func\s+inMemoryRequests\(synthetic:\s*Bool\)\s*->\s*ModelClient\?\s*\{\s*#if\s+DEBUG\s+"
+    r"if\s+synthetic\s*\{\s*return\s+ModelClient\(\s*protocolClasses:\s*\[\s*SyntheticModelService\.self\s*\]\s*\)"
+    r"\s*\}\s*#endif\s+return\s+nil\s*\}"
+)
+# Stand-ins for the network that a client is given: the app gives them only to the synthetic providers' client.
+STAND_IN_PROTOCOLS = re.compile(r"\bprotocolClasses\b")
+SYNTHETIC_SERVICE = "Keeptide/CloudModels/SyntheticModelService.swift"
+
+TEST_RUN_REFUSAL = re.compile(r"\bTestRun\.refuse\s*\(")
+# A keychain call that refuses a test run before anything else.
+KEYCHAIN_CALL_REFUSING_FIRST = re.compile(r"\bfunc\s+(?:add|copyData|delete)\s*\([^{]*\{\s*TestRun\.refuse\s*\(")
 # Reading the keyboard's state or watching other apps' events needs Input Monitoring access.
 INPUT_MONITORING = re.compile(
     r"\bCGEventSource\.keyState\b|\bCGEventSourceKeyState\b|\bCGEvent\.tapCreate\w*|\bCGEventTapCreate\w*"
     r"|\baddGlobalMonitorForEvents\b|\bCG(?:Request|Preflight)ListenEventAccess\b|\bIOHID(?:Request|Check)Access\b"
+    r"|\bIOHIDManager\w*|\bIOHIDDevice\w*|\bGetKeys\b"
 )
 
 
@@ -177,6 +219,24 @@ def code_only(source: str) -> str:
     return "".join(kept)
 
 
+def synthetic_service_problems(code: str) -> list[str]:
+    """What keeps `code`, the synthetic providers' source as `code_only` gives it, from being one Debug-only block that
+    reaches nothing: answered on this Mac, it may name a request, but nothing that sends one or reads the keychain."""
+    problems: list[str] = []
+    code = code.strip()
+    if not re.match(r"#if[ \t]+DEBUG[ \t]*\n", code):
+        problems.append("it doesn't begin with #if DEBUG alone")
+    if not code.endswith("#endif") or len(re.findall(r"^\s*#endif\b", code, re.M)) != 1:
+        problems.append("it isn't one block that ends with the file")
+    if re.search(r"^\s*#(?:else|elseif)\b", code, re.M):
+        problems.append("a branch of it is built without DEBUG")
+    reaching = {match.group(0) for match in NETWORK_ACCESS.finditer(code)} - {"URLRequest"}
+    # It reads no file and makes no address either, which a remote one could be.
+    if reaching or re.search(r"\bModelClient\b|\bcontentsOf:|\bURL\s*\(\s*string:|" + REAL_KEYCHAIN.pattern, code):
+        problems.append("it names something that reaches out")
+    return problems
+
+
 class ProductionShellBoundaryTests(unittest.TestCase):
     def test_views_do_not_access_clipboard_outside_capture_composition(self) -> None:
         violations: list[str] = []
@@ -207,26 +267,33 @@ class ProductionShellBoundaryTests(unittest.TestCase):
 
 
 class DirectPasteBoundaryTests(unittest.TestCase):
-    def test_live_wiring_pattern_allows_only_the_explicit_preference_injection_shape(self) -> None:
-        accepted = "CaptureSession(preferences: capturePreferences, directPaste: .live)"
-        self.assertIsNotNone(LIVE_WIRING.fullmatch(accepted))
+    def test_live_wiring_pattern_allows_only_the_capture_session_entry_point(self) -> None:
+        for accepted in (
+            "CaptureSession(preferences: capturePreferences, directPaste: .live)",
+            "CaptureSession(preferences: capturePreferences,\n                        directPaste: .live)",
+        ):
+            self.assertIsNotNone(LIVE_WIRING.fullmatch(accepted), accepted)
         for rejected in (
             "CaptureSession(directPaste: .live)",
             "CaptureSession(preferences: otherPreferences, directPaste: .live)",
             "CaptureSession(preferences: capturePreferences, pasteboard: board, directPaste: .live)",
+            "CaptureSession(preferences: capturePreferences, directPaste: .live(defaults: .standard))",
         ):
             self.assertIsNone(LIVE_WIRING.fullmatch(rejected), rejected)
 
     def test_no_accessibility_element_or_screen_capture_apis(self) -> None:
         self.assertEqual(
-            matching_lines(ACCESSIBILITY_ELEMENT_OR_SCREEN_CAPTURE, (APP_SOURCES,)),
+            # The clipboard reader runs as Keeptide's helper, so it would have Keeptide's access: what the setup guide
+            # says Keeptide never does, it never does either.
+            matching_lines(ACCESSIBILITY_ELEMENT_OR_SCREEN_CAPTURE, (APP_SOURCES, PASTEBOARD_READER)),
             [],
-            "Keeptide must not read other apps' interfaces or the screen",
+            "Keeptide and its clipboard reader must not read other apps' interfaces or the screen",
         )
 
     def test_keyboard_events_are_posted_only_by_the_accessibility_gate(self) -> None:
         self.assertEqual(
-            matching_lines(KEYBOARD_EVENT_CREATION_OR_POSTING, (APP_SOURCES,), frozenset({ACCESSIBILITY_GATE})),
+            matching_lines(KEYBOARD_EVENT_CREATION_OR_POSTING, (APP_SOURCES, PASTEBOARD_READER),
+                           frozenset({ACCESSIBILITY_GATE})),
             [],
             "Only the accessibility gate makes and posts keyboard events",
         )
@@ -259,11 +326,20 @@ class DirectPasteBoundaryTests(unittest.TestCase):
             "The app delegate must use .live once, in the explicit capturePreferences CaptureSession wiring",
         )
 
+    def test_the_input_monitoring_pattern_finds_each_way_to_watch_the_keyboard(self) -> None:
+        for code in ("CGEventSource.keyState(.combinedSessionState, key: 9)", "CGEvent.tapCreate(tap: .cgSessionEventTap",
+                     "NSEvent.addGlobalMonitorForEvents(matching: .keyDown)", "CGPreflightListenEventAccess()",
+                     "IOHIDCheckAccess(kIOHIDRequestTypeListenEvent)", "IOHIDManagerCreate(kCFAllocatorDefault, 0)",
+                     "IOHIDDeviceRegisterInputValueCallback(device, callback, nil)", "GetKeys(&keys)"):
+            self.assertIsNotNone(INPUT_MONITORING.search(code), code)
+        for code in ("keyStateDescription", "GetKeysFromTheMenu()"):
+            self.assertIsNone(INPUT_MONITORING.search(code), code)
+
     def test_no_input_monitoring_apis(self) -> None:
         self.assertEqual(
-            matching_lines(INPUT_MONITORING, (APP_SOURCES,)),
+            matching_lines(INPUT_MONITORING, (APP_SOURCES, PASTEBOARD_READER)),
             [],
-            "Keeptide must not read the keyboard's state or watch other apps' events",
+            "Keeptide and its clipboard reader must not read the keyboard's state or watch other apps' events",
         )
 
 
@@ -470,6 +546,114 @@ class KeychainBoundaryTests(unittest.TestCase):
             [],
             "Tests give each credential store a stand-in for the keychain",
         )
+
+    def test_the_patterns_find_the_ways_to_reach_the_macs_cloud_services(self) -> None:
+        for code in ("KeychainCredentialStore(keychain: SystemKeychain())", "ModelClient()", "ModelClient.init()"):
+            self.assertIsNotNone(LIVE_CLOUD_SERVICES.search(code), code)
+        made = CONNECTIONS_MADE.search("ProviderConnections(defaults: d, services: launch([]).cloudServices)")
+        self.assertIsNone(IN_MEMORY_SERVICES.search(made.group(1)))
+        made = CONNECTIONS_MADE.search("ProviderConnections(defaults: d,\n services: .inMemory(syntheticProviders: s))")
+        self.assertIsNotNone(IN_MEMORY_SERVICES.search(made.group(1)))
+        for code in ("environment.cloudConnections.keep(key, for: .anthropic)", "e.cloudConnections .refresh(.openAI)",
+                     "environment.settingsModel.cloudModels?.connections.keep(key, for: .openAI)",
+                     "environment.settingsModel.cloudModels!.connections.remove(.anthropic)",
+                     "settingsModel.cloudModels?.refreshStale()", "model.cloudModels?.addingKey(for: .openAI)",
+                     "settingsModel.cloudModels!.editing(.anthropic).remove()", "m.cloudModels?.showEditing(.openAI)"):
+            self.assertIsNotNone(ENVIRONMENT_CONNECTIONS_DRIVEN.search(code), code)
+        for code in ("environment.cloudConnections.services", "MemoryKeychain()", "ModelClients",
+                     "settingsModel(cloudModels: fixture.settings)", "fixture.settings.addingKey()",
+                     "fixture.settings.editing(.anthropic)"):
+            self.assertIsNone(LIVE_CLOUD_SERVICES.search(code) or ENVIRONMENT_CONNECTIONS_DRIVEN.search(code), code)
+
+    def test_only_the_cloud_module_names_the_macs_keychain_or_a_model_client(self) -> None:
+        # Anything else that made one could reach the keychain or a provider whatever services a launch chose.
+        outside = [line for line in matching_lines(LIVE_CLOUD_SERVICES, (APP_SOURCES, PASTEBOARD_READER))
+                   if not line.startswith("Keeptide/CloudModels/")]
+        self.assertEqual(outside, [], "Only the cloud module names the Mac's keychain or a model client")
+
+    def test_a_launchs_services_are_wired_once_and_in_memory_reaches_nothing(self) -> None:
+        # Tests never build connections from the system's services, so nothing else would notice either case changed.
+        code = code_only((REPOSITORY_ROOT / PROVIDER_CONNECTIONS).read_text(encoding="utf-8"))
+        self.assertEqual((len(SYSTEM_WIRING.findall(code)), len(IN_MEMORY_WIRING.findall(code))), (1, 1),
+                         "Each launch's services make the connections exactly as they must")
+        made = [line for line in matching_lines(re.compile(r"\bSystemKeychain\(\)|\bModelClient\(\)"),
+                                                (APP_SOURCES,))]
+        self.assertEqual(len(made), 2, made)
+        self.assertTrue(all(line.startswith(PROVIDER_CONNECTIONS + ":") for line in made), made)
+        stand_ins = code_only((REPOSITORY_ROOT / CLOUD_SERVICES).read_text(encoding="utf-8"))
+        self.assertIsNone(re.search(r"\bModelClient\b|lister\(client:|\bSystemKeychain\b|\bURLSession\b", stand_ins),
+                          "The stand-ins name nothing that reaches a provider or the Mac's keychain")
+
+    def test_only_a_debug_builds_ui_tests_send_requests_to_synthetic_providers(self) -> None:
+        # Connections in memory send a person's requests nowhere, or in a Debug build's UI tests to synthetic providers
+        # answered on this Mac; the app gives no other client stand-ins for the network.
+        code = code_only((REPOSITORY_ROOT / PROVIDER_CONNECTIONS).read_text(encoding="utf-8"))
+        self.assertEqual(len(IN_MEMORY_REQUESTS.findall(code)), 1,
+                         "In memory, requests reach nothing but synthetic providers")
+        given: list[str] = []
+        for source_file in sorted(APP_SOURCES.rglob("*.swift")):
+            path = source_file.relative_to(REPOSITORY_ROOT).as_posix()
+            text = code_only(source_file.read_text(encoding="utf-8"))
+            given += [f"{path}:{text.count(chr(10), 0, match.start()) + 1}"
+                      for match in STAND_IN_PROTOCOLS.finditer(text) if path != MODEL_CLIENT]
+        self.assertEqual(len(given), 1, given)
+        self.assertTrue(given[0].startswith(PROVIDER_CONNECTIONS + ":"), given)
+        synthetic = code_only((REPOSITORY_ROOT / SYNTHETIC_SERVICE).read_text(encoding="utf-8"))
+        self.assertEqual(synthetic_service_problems(synthetic), [], "The synthetic providers reach nothing")
+
+    def test_the_synthetic_provider_patterns_hold_only_a_debug_only_service_that_reaches_nothing(self) -> None:
+        wired = ("nonisolated private static func inMemoryRequests(synthetic: Bool) -> ModelClient? {\n"
+                 "    #if DEBUG\n"
+                 "    if synthetic { return ModelClient(protocolClasses: [SyntheticModelService.self]) }\n"
+                 "    #endif\n    return nil\n}")
+        self.assertIsNotNone(IN_MEMORY_REQUESTS.search(wired))
+        self.assertIsNotNone(IN_MEMORY_REQUESTS.search(wired.replace("ModelClient(protocolClasses: [", "ModelClient(\n"
+                                                                     "        protocolClasses: [")))
+        for wrong in (wired.replace("    #if DEBUG\n", ""), wired.replace("if synthetic", "if true"),
+                      wired.replace("ModelClient(protocolClasses: [SyntheticModelService.self])", "ModelClient()"),
+                      wired.replace("return nil", "return ModelClient()")):
+            self.assertIsNone(IN_MEMORY_REQUESTS.search(wrong), wrong)
+        for code in ("ModelClient(protocolClasses: [S.self])", "ModelClient.init(protocolClasses: [S.self])",
+                     ".init(protocolClasses: [S.self])", "ModelClient(hosts: Set([\"h\"]), protocolClasses: [S.self])"):
+            self.assertIsNotNone(STAND_IN_PROTOCOLS.search(code), code)
+        service = ("#if DEBUG\nimport Foundation\nfinal class S: URLProtocol {\n"
+                   "    func f(_ request: URLRequest) {}\n}\n#endif\n")
+        self.assertEqual(synthetic_service_problems(service), [])
+        for wrong in (service.replace("#if DEBUG", "#if DEBUG || true"), service.replace("#endif", "#else\n#endif"),
+                      service.replace("final class", "#endif\n#if DEBUG\nfinal class"),
+                      "import Foundation\n" + service, service.replace("import Foundation", "import Network"),
+                      service.replace("{}", "{ NWConnection(host: h, port: p, using: .tcp) }"),
+                      service.replace("{}", "{ URLSession.shared.dataTask(with: request) }"),
+                      service.replace("{}", "{ _ = ModelClient() }"), service.replace("{}", "{ SecItemAdd(q, nil) }"),
+                      service.replace("{}", "{ _ = try? Data(contentsOf: request.url!) }"),
+                      service.replace("{}", "{ _ = URL(string: s) }")):
+            self.assertNotEqual(synthetic_service_problems(wrong), [], wrong)
+
+    def test_a_debug_build_that_runs_tests_refuses_the_macs_keychain_and_providers(self) -> None:
+        # Whatever a test was given, the Mac's keychain and a client without a stand-in stop it before reaching out.
+        keychain = code_only((REPOSITORY_ROOT / CREDENTIAL_STORE).read_text(encoding="utf-8"))
+        system = keychain[keychain.index("struct SystemKeychain"):keychain.index("struct KeychainCredentialStore")]
+        self.assertEqual(len(TEST_RUN_REFUSAL.findall(system)), 3, "Each of the keychain's calls refuses")
+        self.assertEqual(len(KEYCHAIN_CALL_REFUSING_FIRST.findall(system)), 3,
+                         "Each of the keychain's calls refuses before it reaches the keychain")
+        client = code_only((REPOSITORY_ROOT / MODEL_CLIENT).read_text(encoding="utf-8"))
+        send = client[client.index("func send("):client.index("session.bytes")]
+        self.assertEqual(len(TEST_RUN_REFUSAL.findall(send)), 1, "A client without a stand-in refuses to send")
+
+    def test_tests_drive_only_in_memory_connections_they_make(self) -> None:
+        # Unit tests run inside Keeptide: connections from the system's services would keep keys in the Mac's keychain
+        # and send them to the providers, and an environment's own connections are only as safe as its default.
+        made: list[str] = []
+        for directory in (UNIT_TESTS, UI_TESTS):
+            for source_file in sorted(directory.rglob("*.swift")):
+                code = code_only(source_file.read_text(encoding="utf-8"))
+                for match in CONNECTIONS_MADE.finditer(code):
+                    if "services:" in match.group(1) and not IN_MEMORY_SERVICES.search(match.group(1)):
+                        line = code.count("\n", 0, match.start()) + 1
+                        made.append(f"{source_file.relative_to(REPOSITORY_ROOT).as_posix()}:{line}")
+        self.assertEqual(made, [], "Tests make cloud model connections only from services in memory, written out")
+        self.assertEqual(matching_lines(ENVIRONMENT_CONNECTIONS_DRIVEN, (UNIT_TESTS, UI_TESTS)), [],
+                         "Tests drive only connections they made with stand-ins")
 
 
 class EntitlementTests(unittest.TestCase):

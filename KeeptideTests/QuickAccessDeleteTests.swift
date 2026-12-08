@@ -221,6 +221,29 @@ final class QuickAccessDeleteTests: XCTestCase {
         XCTAssertEqual(state.selection.selectedRow?.title, "a")
     }
 
+    func testAClipUsedLastAndMovedToRecentlyDeletedElsewhereIsNotListedAgain() async throws {
+        let fixture = try await makeFixture(["a", "b", "c"])
+        let state = fixture.state
+        let ref = try XCTUnwrap(state.selection.rows.first { $0.title == "a" }?.ref)
+        // Used from Keeptide after the others were copied, "a" leads the clips the next time the panel opens.
+        try await LocalUsageStore(controller: fixture.harness.controller).record(
+            UseReceipt(ref: ref, occurredAt: Date(), outcome: .success))
+        state.close()
+        state.open()
+        try await SearchTestSupport.waitUntil { state.phase == .results }
+        XCTAssertEqual(state.selection.rows.map(\.title), ["a", "c", "b"])
+
+        // Moved to Recently Deleted while the panel is closed, it keeps its use, and is not listed.
+        state.close()
+        let moved = await fixture.maintenance.moveToRecentlyDeleted(ref)
+        XCTAssertNotNil(moved)
+        let used = try await LocalUsageStore(controller: fixture.harness.controller).recentlyUsed(limit: 1)
+        XCTAssertEqual(used.map(\.itemID), [ref.itemID])
+        state.open()
+        try await SearchTestSupport.waitUntil { state.phase == .results }
+        XCTAssertEqual(state.selection.rows.map(\.title), ["c", "b"])
+    }
+
     func testAFrequentClipMovedToRecentlyDeletedStaysOutOfTheWingWhenTheListIsReadAgain() async throws {
         let fixture = try await makeFixture(["a", "b", "c", "d", "e"], frequent: ["a": 3], firstScreen: 2)
         let state = fixture.state
@@ -401,6 +424,7 @@ final class QuickAccessDeleteTests: XCTestCase {
                                  lastCopiedAt: now.addingTimeInterval(Double(offset - titles.count) * 60), copyCount: 1)
             try await ContentStoreFixtures.insert(item, capture, into: harness.controller)
             items[title] = item.id
+            // Used an hour before the clips were copied, so that the uses make the wing without placing the clips.
             for use in 0..<(uses[title] ?? 0) {
                 try await LocalUsageStore(controller: harness.controller).record(UseReceipt(
                     ref: ContentStoreFixtures.ref(item, capture),

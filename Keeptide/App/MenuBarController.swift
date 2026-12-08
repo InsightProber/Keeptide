@@ -144,7 +144,9 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         menu.delegate = self
         menu.addItem(withTitle: "Open Quick Access", action: #selector(openQuickAccess), keyEquivalent: "")
         menu.addItem(withTitle: "Open Library", action: #selector(openLibrary), keyEquivalent: "")
-        menu.addItem(withTitle: "Settings…", action: #selector(openSettings), keyEquivalent: ",")
+        // AppKit gives an item whose action is one it knows, such as openSettings, an image of its own: here a gear,
+        // which would be the only image in this menu. It gives none to an action of Keeptide's own.
+        menu.addItem(withTitle: "Settings…", action: #selector(openKeeptideSettings), keyEquivalent: ",")
         menu.addItem(withTitle: "Show Welcome", action: #selector(openWelcome), keyEquivalent: "")
 
         menu.addItem(.separator())
@@ -204,7 +206,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         showLibrary()
     }
 
-    @objc private func openSettings() {
+    @objc private func openKeeptideSettings() {
         showSettings()
     }
 

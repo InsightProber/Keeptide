@@ -583,7 +583,7 @@ final class SearchServiceTests: XCTestCase {
             history: ContentRef(itemID: itemID, facet: .history, version: ContentVersion(rawValue: captureID),
                                 digest: Data(repeating: 1, count: 32)),
             memo: memoProjection, captureID: captureID, representationTypes: ["public.utf8-plain-text"],
-            hasLocalReference: false,
+            hasLocalReference: false, itemCount: 1, textLinksSince: .distantPast,
             textRepresentations: [TextRepresentation(
                 itemIndex: 0, representationIndex: 0, typeIdentifier: "public.utf8-plain-text",
                 byteCount: Int64(bytes.count), digest: ContentDigest.sha256(bytes), bytes: bytes

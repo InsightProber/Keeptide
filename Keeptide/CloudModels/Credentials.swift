@@ -69,17 +69,20 @@ protocol Keychain: Sendable {
 /// The keychain itself.
 struct SystemKeychain: Keychain {
     func add(_ item: [String: Any]) -> OSStatus {
-        SecItemAdd(item as CFDictionary, nil)
+        TestRun.refuse("the Mac's keychain")
+        return SecItemAdd(item as CFDictionary, nil)
     }
 
     func copyData(matching query: [String: Any]) -> (status: OSStatus, data: Data?) {
+        TestRun.refuse("the Mac's keychain")
         var result: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &result)
         return (status, result as? Data)
     }
 
     func delete(matching query: [String: Any]) -> OSStatus {
-        SecItemDelete(query as CFDictionary)
+        TestRun.refuse("the Mac's keychain")
+        return SecItemDelete(query as CFDictionary)
     }
 }
 

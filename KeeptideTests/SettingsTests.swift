@@ -7,6 +7,29 @@ import XCTest
 
 @MainActor
 final class SettingsTests: XCTestCase {
+    func testClearingSavedResultsSaysHowItWent() async throws {
+        var calls = 0
+        let clearing = SavedResultsClearing {
+            calls += 1
+            return 3
+        }
+        XCTAssertEqual(SavedResultsWords.status(clearing.phase), "Text read from images, and translations")
+
+        clearing.start()
+        clearing.start()
+
+        XCTAssertEqual(SavedResultsWords.status(clearing.phase), "Clearing…")
+        try await SearchTestSupport.waitUntil { clearing.phase == .cleared(3) }
+        XCTAssertEqual(calls, 1, "Once at a time")
+        XCTAssertEqual(SavedResultsWords.status(.cleared(3)), "Cleared 3 saved results.")
+        XCTAssertEqual(SavedResultsWords.status(.cleared(1)), "Cleared 1 saved result.")
+        XCTAssertEqual(SavedResultsWords.status(.cleared(0)), "There were no saved results.")
+        let failing = SavedResultsClearing { throw CancellationError() }
+        failing.start()
+        try await SearchTestSupport.waitUntil { failing.phase == .failed }
+        XCTAssertEqual(SavedResultsWords.status(failing.phase), "Saved results couldn't be cleared. Try again.")
+    }
+
     func testSettingsTabsHaveTheProductOrder() {
         XCTAssertEqual(SettingsTab.allCases.map(\.title), [
             "General", "Shortcuts", "Privacy", "AI", "iCloud",
@@ -69,6 +92,84 @@ final class SettingsTests: XCTestCase {
         XCTAssertEqual(model.languages.map(\.status), ["Not Downloaded", "Not Available on This Mac", "Downloaded"])
         XCTAssertEqual(model.languages.map(\.spokenName),
                        ["Japanese, not downloaded", "French, not available on this Mac", "English, downloaded"])
+    }
+
+    func testALanguageNotDownloadedOffersDownloadAndThePageReadsItAgainAfter() async throws {
+        let translator = ScriptedTranslator()
+        translator.script(languages: ["en-US", "ja-JP", "fr-FR", "zh-Hans-CN"], statuses: [
+            ("ja-JP", "zh-Hans-CN", .needsDownload), ("fr-FR", "zh-Hans-CN", .unsupported),
+        ])
+        let model = AISettingsModel(preferences: QuickAccessPreferences(defaults: try makeDefaults()),
+                                    translator: translator, appleIntelligence: { .notOnThisMac },
+                                    preferredLanguages: { ["zh-Hans-CN", "ja-JP", "fr-FR"] })
+        await model.refresh()
+        let rows = Dictionary(uniqueKeysWithValues: model.languages.map { ($0.name, $0) })
+        let japanese = try XCTUnwrap(rows["Japanese"])
+
+        // Only a language not downloaded offers Download…, for the pair whose status the row says.
+        XCTAssertEqual(model.languages.map(\.offersDownload), [true, false, false], "\(model.languages.map(\.name))")
+        XCTAssertEqual(japanese.pair, TranslationPair(source: Locale.Language(identifier: "ja-JP"),
+                                                      target: Locale.Language(identifier: "zh-Hans-CN")))
+        model.download(try XCTUnwrap(rows["French"]))
+        XCTAssertNil(model.languageDownload, "Nothing to download where this Mac can't translate")
+        model.download(japanese)
+        let download = try XCTUnwrap(model.languageDownload)
+        XCTAssertEqual(download.pair, japanese.pair)
+
+        // The person downloads Japanese: the page reads what each language needs again.
+        translator.script(languages: ["en-US", "ja-JP", "fr-FR", "zh-Hans-CN"],
+                          statuses: [("fr-FR", "zh-Hans-CN", .unsupported)])
+        await model.languageDownloadEnded(download)
+
+        XCTAssertNil(model.languageDownload)
+        XCTAssertEqual(model.languages.map(\.status), ["Downloaded", "Not Available on This Mac", "Downloaded"])
+        model.download(try XCTUnwrap(model.languages.first))
+        XCTAssertNil(model.languageDownload, "Downloaded already")
+
+        // An answer to a request another replaced reads nothing again.
+        model.download(japanese)
+        let replaced = try XCTUnwrap(model.languageDownload)
+        model.download(japanese)
+        let current = try XCTUnwrap(model.languageDownload)
+        translator.script(languages: ["en-US", "ja-JP", "fr-FR", "zh-Hans-CN"], statuses: [
+            ("ja-JP", "zh-Hans-CN", .needsDownload), ("fr-FR", "zh-Hans-CN", .unsupported),
+        ])
+        await model.languageDownloadEnded(replaced)
+        XCTAssertTrue(model.languageDownload === current)
+        XCTAssertEqual(model.languages.map(\.status), ["Downloaded", "Not Available on This Mac", "Downloaded"])
+    }
+
+    func testTheAIPagesDownloadAsksOverSettingsAndTheRowStillReadsWhatItNeeds() throws {
+        let preferences = QuickAccessPreferences(defaults: try makeDefaults())
+        let translator = ScriptedTranslator()
+        translator.script(languages: ["en-US", "ja-JP", "zh-Hans-CN"], statuses: [("ja-JP", "zh-Hans-CN", .needsDownload)])
+        let ai = AISettingsModel(preferences: preferences, translator: translator, appleIntelligence: { .notOnThisMac },
+                                 preferredLanguages: { ["zh-Hans-CN", "ja-JP"] })
+        let (hosting, window, status) = showAIPage(makeSettingsModel(quickAccess: preferences, ai: ai))
+        defer { window.close() }
+        func elements() -> [NSObject] { accessibilityElements(in: hosting) }
+        func download() -> NSObject? { elements().first { role(of: $0) == .button && name(of: $0) == "Download Japanese" } }
+        // Asked, the person downloads Japanese. The stand-in never reaches the system's sheet.
+        translator.asked = { translator.script(languages: ["en-US", "ja-JP", "zh-Hans-CN"]) }
+
+        if waitUntil({ download() != nil }) {
+            let described = elements().map { "\(role(of: $0)?.rawValue ?? "?") \(name(of: $0) ?? "")" }
+            // The row reads what it needs as one without Download… does, and the button is its own.
+            XCTAssertTrue(elements().contains(where: reads("Japanese, not downloaded")), "\(described)")
+            XCTAssertFalse(elements().contains { role(of: $0) != .button && name(of: $0) == "Not Downloaded" },
+                           "\(described)")
+            press(try XCTUnwrap(download()))
+        } else {
+            XCTAssertNotEqual(status, .success, "The row offers Download…")
+            // Without accessibility, the page is asked as the row's button asks it: the page still runs the request.
+            XCTAssertTrue(waitUntil { ai.languages.contains { $0.name == "Japanese" } })
+            ai.download(try XCTUnwrap(ai.languages.first { $0.name == "Japanese" }))
+        }
+
+        XCTAssertTrue(waitUntil { ai.languages.first { $0.name == "Japanese" }?.status == "Downloaded" },
+                      "\(ai.languages.map(\.status))")
+        XCTAssertEqual(translator.downloadsAsked.count, 1)
+        XCTAssertNil(ai.languageDownload)
     }
 
     func testTheAIPageSpeaksOfTheLanguageFixedInSettingsElseTheLastUsedOne() async throws {
@@ -278,6 +379,36 @@ final class SettingsTests: XCTestCase {
         XCTAssertFalse(QuickAccessPreferences(defaults: defaults).translatesAutomatically)
     }
 
+    func testExtractingTextAutomaticallyIsOffUntilTurnedOnAndIsKept() throws {
+        let defaults = try makeDefaults()
+        let preferences = QuickAccessPreferences(defaults: defaults)
+        XCTAssertFalse(preferences.extractsTextAutomatically)
+        XCTAssertEqual(QuickAccessPreferences.extractsTextAutomaticallyKey, "textRecognition.automatic")
+
+        preferences.extractsTextAutomatically = true
+
+        XCTAssertTrue(QuickAccessPreferences(defaults: defaults).extractsTextAutomatically)
+        // What is stored is not trusted: anything but a flag reads as off.
+        defaults.set("yes", forKey: QuickAccessPreferences.extractsTextAutomaticallyKey)
+        XCTAssertFalse(QuickAccessPreferences(defaults: defaults).extractsTextAutomatically)
+    }
+
+    func testExtractTextAutomaticallyGivesNewImagesTheLayoutSettingsChose() throws {
+        let preferences = QuickAccessPreferences(defaults: try makeDefaults())
+        let environment = AppEnvironment(quickAccessPreferences: preferences)
+        func layout() -> Bool? { environment.captureSession.automaticExtraction?() ?? nil }
+        XCTAssertNil(layout(), "Off at first, so no image copied is read")
+
+        preferences.extractsTextAutomatically = true
+        preferences.keepsLineBreaks = false
+
+        XCTAssertEqual(layout(), false)
+        preferences.keepsLineBreaks = true
+        XCTAssertEqual(layout(), true)
+        preferences.extractsTextAutomatically = false
+        XCTAssertNil(layout())
+    }
+
     func testTranslateAutomaticallyGivesNewTextTheLanguagesQuickAccessUses() throws {
         let preferences = QuickAccessPreferences(defaults: try makeDefaults())
         let environment = AppEnvironment(quickAccessPreferences: preferences)
@@ -292,6 +423,181 @@ final class SettingsTests: XCTestCase {
         XCTAssertEqual(languages()?.lastUsed, "fr")
         preferences.translatesAutomatically = false
         XCTAssertNil(languages())
+    }
+
+    func testTheAIPageOffersToExtractTextAutomaticallyAndSaysHow() throws {
+        let preferences = QuickAccessPreferences(defaults: try makeDefaults())
+        let ai = AISettingsModel(preferences: preferences, translator: ScriptedTranslator(),
+                                 appleIntelligence: { .notOnThisMac }, preferredLanguages: { ["en-US"] })
+        let (hosting, window, status) = showAIPage(makeSettingsModel(quickAccess: preferences, ai: ai))
+        defer { window.close() }
+        func elements() -> [NSObject] { accessibilityElements(in: hosting) }
+        let title = "Extract text automatically"
+        func toggle() -> NSObject? { elements().first { role(of: $0) == .checkBox && name(of: $0)?.hasPrefix(title) == true } }
+        let built = waitUntil { toggle() != nil }
+        if !built, status != .success {
+            throw XCTSkip("Accessibility is not available to the test host (AXError \(status.rawValue))")
+        }
+        let described = elements().map {
+            "\(role(of: $0)?.rawValue ?? "?") \(name(of: $0) ?? "") \(attribute(of: $0, "accessibilityValue") ?? "")"
+        }
+        func isOn() -> Int? { (toggle()?.value(forKey: "accessibilityValue") as? NSNumber)?.intValue }
+
+        XCTAssertEqual(isOn(), 0, "Off to begin with: \(described)")
+        XCTAssertEqual(toggle().flatMap { attribute(of: $0, "accessibilityIdentifier") as? String },
+                       "ExtractTextAutomaticallyToggle")
+        XCTAssertTrue(elements().contains(where: reads(
+            "Recognizes text in new images on this Mac, so it's ready and searchable. When off, text is extracted "
+                + "only when you ask.")), "\(described)")
+        preferences.extractsTextAutomatically = true
+        XCTAssertTrue(waitUntil { isOn() == 1 })
+    }
+
+    func testTheAIPageCountsTheImagesWithoutTextAndRecognizesThemOnceAsked() async throws {
+        let preferences = QuickAccessPreferences(defaults: try makeDefaults())
+        let ai = AISettingsModel(preferences: preferences, translator: ScriptedTranslator(),
+                                 appleIntelligence: { .notOnThisMac }, preferredLanguages: { ["en-US"] })
+        let images = SettingsImages(3)
+        images.holdsLists = true
+        let recognition = ExistingImageRecognition(services: images.services, powerCheckInterval: .milliseconds(20))
+        let (hosting, window, status) = showAIPage(makeSettingsModel(quickAccess: preferences, ai: ai,
+                                                                     existingImages: recognition))
+        defer {
+            recognition.stop()
+            images.holdsLists = false
+            images.releaseLists()
+            if let sheet = window.attachedSheet { window.endSheet(sheet) }
+            window.close()
+            withExtendedLifetime(images) {}
+        }
+        func elements() -> [NSObject] { accessibilityElements(in: hosting) }
+        func says(_ text: String) -> Bool { elements().contains(where: reads(text)) }
+        func button(_ title: String) -> NSObject? {
+            elements().first { role(of: $0) == .button && name(of: $0) == title }
+        }
+        // The bar's sentence is what VoiceOver reads as its value; until the images are listed, it can't say how far
+        // it has got.
+        func bar(_ text: String, _ kind: NSAccessibility.Role = .progressIndicator) -> Bool {
+            elements().contains { role(of: $0) == kind && valueDescription(of: $0) == text }
+        }
+        let built = waitUntil { says("Extract text automatically") }
+        if !built, status != .success {
+            throw XCTSkip("Accessibility is not available to the test host (AXError \(status.rawValue))")
+        }
+        // While the page counts them it says so, with nothing to recognize yet.
+        await KeeptideTests.waitUntil("it counts") { images.isHoldingAList && says("Counting images without text…") }
+        XCTAssertEqual(isEnabled(try XCTUnwrap(button("Recognize Existing Images…"))), false)
+        images.holdsLists = false
+        images.releaseLists()
+        await KeeptideTests.waitUntil("they are counted") { says("3 images have no extracted text.") }
+        let recognize = try XCTUnwrap(button("Recognize Existing Images…"))
+        XCTAssertEqual(isEnabled(recognize), true)
+
+        // It asks before it reads anything.
+        window.orderFrontRegardless()
+        press(recognize)
+        await KeeptideTests.waitUntil("it asks") { sheetButton("Recognize", in: window) != nil }
+        XCTAssertEqual(recognition.phase, .idle)
+        images.holdsLists = true
+        press(try XCTUnwrap(sheetButton("Recognize", in: window)))
+
+        // Under way, the bar says how far it has got, with Pause and Stop. The run reads on the main actor, so the
+        // waits let it.
+        await KeeptideTests.waitUntil("it looks for them") {
+            images.isHoldingAList && bar("Looking for images without text…", .busyIndicator)
+        }
+        images.holdsLists = false
+        images.releaseLists()
+        await KeeptideTests.waitUntil("the run shows") { bar("Recognizing 1 of 3 images…") }
+        XCTAssertNotNil(button("Stop"))
+        let toggle = try XCTUnwrap(button("Pause"))
+        XCTAssertEqual(help(of: toggle)?.contains("existing images"), true)
+        press(toggle)
+        await KeeptideTests.waitUntil("the pause shows") { bar("Paused after 0 of 3 images.") }
+        XCTAssertEqual(recognition.phase, .paused(.person))
+        // One button pauses and resumes, so that the focus stays where it is.
+        XCTAssertEqual(name(of: toggle), "Resume")
+        let read = images.reads
+        press(toggle)
+        await KeeptideTests.waitUntil("it reads on") { images.reads == read + 1 }
+        press(try XCTUnwrap(button("Stop")))
+        await KeeptideTests.waitUntil("it stops") { recognition.phase == .idle }
+        await KeeptideTests.waitUntil("the count shows again") { says("3 images have no extracted text.") }
+    }
+
+    func testTheAIPageSaysWhenNothingIsLeftToRecognizeTheCountFailsOrARunStoppedEarly() async throws {
+        let preferences = QuickAccessPreferences(defaults: try makeDefaults())
+        let ai = AISettingsModel(preferences: preferences, translator: ScriptedTranslator(),
+                                 appleIntelligence: { .notOnThisMac }, preferredLanguages: { ["en-US"] })
+        let images = SettingsImages(0)
+        let recognition = ExistingImageRecognition(services: images.services, powerCheckInterval: .milliseconds(20))
+        let (hosting, window, status) = showAIPage(makeSettingsModel(quickAccess: preferences, ai: ai,
+                                                                     existingImages: recognition))
+        defer {
+            recognition.stop()
+            window.close()
+            withExtendedLifetime(images) {}
+        }
+        func elements() -> [NSObject] { accessibilityElements(in: hosting) }
+        func says(_ text: String) -> Bool { elements().contains(where: reads(text)) }
+        func recognize() throws -> NSObject {
+            try XCTUnwrap(elements().first { role(of: $0) == .button && name(of: $0) == "Recognize Existing Images…" })
+        }
+        let built = waitUntil { says("Extract text automatically") }
+        if !built, status != .success {
+            throw XCTSkip("Accessibility is not available to the test host (AXError \(status.rawValue))")
+        }
+        await KeeptideTests.waitUntil("they are counted") { says("Every image has its text extracted.") }
+        XCTAssertEqual(isEnabled(try recognize()), false, "There is nothing to recognize")
+
+        images.failsToList = true
+        await recognition.refreshCount()
+
+        await KeeptideTests.waitUntil("it says it can't count") { says("The images without text couldn't be counted.") }
+        XCTAssertEqual(isEnabled(try recognize()), false)
+        // A run the library can't go on with says so once it ends.
+        images.failsToList = false
+        images.images = SettingsImages.make(1)
+        await recognition.refreshCount()
+        recognition.start()
+        await KeeptideTests.waitUntil("it reads") { images.reads == 1 }
+        images.end(.unavailable)
+        await KeeptideTests.waitUntil("it says it stopped early") {
+            says("Recognition stopped early because the images couldn't be read.")
+        }
+    }
+
+    func testTheWindowCountsTheImagesWithoutTextOnlyOnTheAIPageAndOnceAtATime() async throws {
+        let preferences = QuickAccessPreferences(defaults: try makeDefaults())
+        let ai = AISettingsModel(preferences: preferences, translator: ScriptedTranslator(),
+                                 appleIntelligence: { .notOnThisMac }, preferredLanguages: { ["en-US"] })
+        let images = SettingsImages(3)
+        images.holdsLists = true
+        let recognition = ExistingImageRecognition(services: images.services, powerCheckInterval: .milliseconds(20))
+        let model = makeSettingsModel(quickAccess: preferences, ai: ai, existingImages: recognition)
+        let controller = SettingsWindowController(model: model, setActivationPolicy: { _ in })
+        defer {
+            images.holdsLists = false
+            images.releaseLists()
+            controller.window?.close()
+            withExtendedLifetime(images) {}
+        }
+
+        // On another page, opening the window and coming back to Keeptide count nothing.
+        controller.show()
+        controller.refreshIfOpen()
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertEqual(images.lists, 0)
+
+        // On the AI page, the page's own count, the window's and Keeptide's coming back are one.
+        model.selectedTab = .ai
+        controller.refreshIfOpen()
+        controller.refreshIfOpen()
+        await KeeptideTests.waitUntil("it counts") { images.lists > 0 }
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertEqual(images.lists, 1)
+        images.releaseLists()
+        await KeeptideTests.waitUntil("they are counted") { recognition.count == .counted(3) }
     }
 
     func testTheAIPageOffersToTranslateNewTextAutomaticallyAndSaysHow() throws {
@@ -462,6 +768,7 @@ final class SettingsTests: XCTestCase {
         directPaste.refresh()
         XCTAssertTrue(waitUntil { statusSays("On") }, described())
         XCTAssertFalse(shows("TurnOnDirectPasteButton"), described())
+        XCTAssertFalse(shows("TurnOffDirectPasteButton"), described())
 
         // Without a library to paste from, the page says nothing about it.
         current = nil
@@ -469,6 +776,30 @@ final class SettingsTests: XCTestCase {
         XCTAssertTrue(waitUntil { !shows("DirectPasteStatus") }, described())
 
         XCTAssertEqual(turnOns, 1)
+    }
+
+    func testTheDirectPasteFooterSaysWhereAndHowOnThisMacOS() {
+        for setup in [DirectPasteSetup.accessibility, .deviceControl, .appProtectionOverride] {
+            let footer = SettingsView.directPasteFooter(setup)
+            XCTAssertTrue(footer.contains(setup.path), footer)
+            XCTAssertTrue(footer.contains("only to press ⌘C when you ask to copy a selection"), footer)
+            XCTAssertTrue(footer.contains("⌘V after you choose what to paste"), footer)
+        }
+        // From 27.3, the guide names the system override and says that Keeptide stays in copy mode until the current
+        // permission read verifies access.
+        let footer = SettingsView.directPasteFooter(.appProtectionOverride)
+        XCTAssertTrue(footer.contains("click Override System Protections"), footer)
+        XCTAssertTrue(footer.contains("stays in copy mode until macOS verifies this permission"), footer)
+        XCTAssertTrue(footer.contains("Choose Turn On Direct Paste…, then"), footer)
+    }
+
+    func testTheAlertExplainsTheVerifiedSetupWithoutClaimingARequestGrantedAccess() {
+        let turnOn = AppEnvironment.enableDirectPasteAlert(setup: .appProtectionOverride)
+        XCTAssertEqual(turnOn.messageText, "Turn On Direct Paste")
+        XCTAssertTrue(turnOn.informativeText.contains("click Allow System & App Protection Override"))
+        XCTAssertTrue(turnOn.informativeText.contains(DirectPasteSetup.appProtectionOverride.reassurance))
+        XCTAssertTrue(turnOn.informativeText.contains("stays in copy mode until macOS verifies the permission"))
+        XCTAssertEqual(turnOn.buttons.map(\.title), ["Open System Settings", "Cancel"])
     }
 
     func testSettingsModelKeepsSharedReferencesAndCanReleaseAStoreScopedLifecycle() throws {
@@ -1011,7 +1342,8 @@ final class SettingsTests: XCTestCase {
 
     private func makeSettingsModel(directPaste: DirectPasteSettingsModel = DirectPasteSettingsModel(),
                                    quickAccess: QuickAccessPreferences? = nil,
-                                   ai: AISettingsModel? = nil) -> SettingsModel {
+                                   ai: AISettingsModel? = nil,
+                                   existingImages: ExistingImageRecognition? = nil) -> SettingsModel {
         let defaults = UserDefaults(suiteName: "SettingsModelTests-\(UUID().uuidString)")!
         defaults.set(QuickAccessShortcut.disabled.rawValue, forKey: GlobalShortcutPreferences.selectionKey)
         return SettingsModel(
@@ -1021,7 +1353,8 @@ final class SettingsTests: XCTestCase {
             shortcut: GlobalShortcutCoordinator(preferences: GlobalShortcutPreferences(defaults: defaults)),
             launchAtLogin: SettingsLaunchAtLoginFake(),
             directPaste: directPaste,
-            ai: ai
+            ai: ai,
+            existingImages: existingImages
         )
     }
 
@@ -1058,6 +1391,27 @@ final class SettingsTests: XCTestCase {
 
     private func label(of element: NSObject) -> String? {
         element.value(forKey: "accessibilityLabel") as? String
+    }
+
+    private func valueDescription(of element: NSObject) -> String? {
+        element.value(forKey: "accessibilityValueDescription") as? String
+    }
+
+    private func isEnabled(_ element: NSObject) -> Bool? {
+        element.value(forKey: "accessibilityEnabled") as? Bool
+    }
+
+    private func help(of element: NSObject) -> String? {
+        attribute(of: element, "accessibilityHelp") as? String
+    }
+
+    /// A button of the sheet the window shows, as a Mac shows a confirmation dialog, found as VoiceOver finds it.
+    private func sheetButton(_ title: String, in window: NSWindow) -> NSObject? {
+        guard let content = window.attachedSheet?.contentView else { return nil }
+        return ([content] + accessibilityElements(in: content)).first { element in
+            role(of: element) == .button
+                && (name(of: element) == title || attribute(of: element, "accessibilityTitle") as? String == title)
+        }
     }
 
     /// What VoiceOver names an element by: its label, or where it has none, the text of the element that titles it.
@@ -1179,4 +1533,65 @@ private final class SettingsLaunchAtLoginFake: LaunchAtLoginControlling {
     var isBusy = false
     func refresh() {}
     func setEnabled(_ enabled: Bool) async { state = enabled ? .enabled : .disabled }
+}
+
+/// A library of images without text for the AI page: listing them can be held, and each read waits until the test
+/// ends it or it is stopped.
+@MainActor
+private final class SettingsImages {
+    var images: [ContentRef]
+    var failsToList = false
+    /// Whether listing the images waits until `releaseLists()`.
+    var holdsLists = false
+    private(set) var lists = 0
+    private(set) var reads = 0
+    private var pending: [CheckedContinuation<ExistingImageReading, Never>] = []
+    private var heldLists: [CheckedContinuation<Void, Never>] = []
+
+    init(_ count: Int) {
+        images = Self.make(count)
+    }
+
+    var isHoldingAList: Bool { !heldLists.isEmpty }
+
+    static func make(_ count: Int) -> [ContentRef] {
+        (0..<count).map { index in
+            ContentRef(itemID: ItemID(), facet: .history, version: ContentVersion(),
+                       digest: Data(repeating: UInt8(index), count: 32))
+        }
+    }
+
+    var services: ExistingImageRecognition.Services {
+        ExistingImageRecognition.Services(
+            images: { [weak self] in
+                guard let self else { return [] }
+                lists += 1
+                if holdsLists { await withCheckedContinuation { self.heldLists.append($0) } }
+                if failsToList { throw StoreError.snapshotUnavailable }
+                return images
+            },
+            read: { [weak self] _, _ in
+                guard let self else { return .unavailable }
+                reads += 1
+                return await withCheckedContinuation { self.pending.append($0) }
+            },
+            stopReading: { [weak self] in self?.end(.stopped, all: true) },
+            keepsLineBreaks: { true },
+            powerHold: { nil },
+            avoidAppNap: { {} }
+        )
+    }
+
+    func releaseLists() {
+        let held = heldLists
+        heldLists = []
+        held.forEach { $0.resume() }
+    }
+
+    /// Ends the read under way as `reading` says, or every one.
+    func end(_ reading: ExistingImageReading, all: Bool = false) {
+        let ended = all ? pending : Array(pending.prefix(1))
+        pending.removeFirst(ended.count)
+        ended.forEach { $0.resume(returning: reading) }
+    }
 }

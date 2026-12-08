@@ -40,7 +40,7 @@ struct TextRecognitionSource: GenerationSource {
         case PreviewLoadError.couldNotDecodeImage, PreviewLoadError.invalidImageDimensions:
             GenerationError(kind: .contentUnavailable, message: "This image couldn't be read.")
         case PreviewLoadError.originalImageTooLarge:
-            GenerationError(kind: .inputTooLarge, message: "This image is too large to recognize text in.")
+            GenerationError(kind: .imageTooLarge, message: "This image is too large to recognize text in.")
         default:
             GenerationError(kind: .engineUnavailable, message: "Text couldn't be recognized in this image.")
         }

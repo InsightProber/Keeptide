@@ -45,10 +45,13 @@ struct GenerationSnapshot: Equatable, Sendable {
     var progress: Double?
     /// True when a tagged response didn't hold its text in its tags (`StreamAccumulator.TaggedChannels`).
     var separationFailed: Bool
+    /// The channels of a tagged response whose tag closed: their text is whole, however the response ended.
+    var closedChannels: Set<OutputChannel>
 
     init(
         phase: Phase, info: GenerationInfo? = nil, texts: [OutputChannel: String] = [:],
-        usage: GenerationUsage? = nil, progress: Double? = nil, separationFailed: Bool = false
+        usage: GenerationUsage? = nil, progress: Double? = nil, separationFailed: Bool = false,
+        closedChannels: Set<OutputChannel> = []
     ) {
         self.phase = phase
         self.info = info
@@ -56,6 +59,7 @@ struct GenerationSnapshot: Equatable, Sendable {
         self.usage = usage
         self.progress = progress
         self.separationFailed = separationFailed
+        self.closedChannels = closedChannels
     }
 
     func text(_ channel: OutputChannel = .main) -> String {
@@ -65,7 +69,8 @@ struct GenerationSnapshot: Equatable, Sendable {
     var hasText: Bool { texts.values.contains { !$0.isEmpty } }
 
     /// What the result store does with a generation that has ended. A whole result replaces an earlier one, and one with
-    /// nothing in it, as when an image has no text, leaves none. A result a person stopped, or one that was cut off, is
+    /// nothing in it replaces it with that: an image is kept as having no text, and a translation leaves none. A result
+    /// a person stopped, or one that was cut off, is
     /// kept only while there is no whole one. A result that a newer request replaced, that shutdown ended, that failed or
     /// that the model refused isn't saved, and leaves the earlier one.
     var saveDecision: SaveDecision {
@@ -82,8 +87,8 @@ struct GenerationSnapshot: Equatable, Sendable {
 enum SaveDecision: Equatable, Sendable {
     /// A whole result: it replaces any earlier one.
     case replace
-    /// A whole result with nothing in it: any earlier one goes, and nothing takes its place. A source that should
-    /// have made something, and made nothing, fails instead.
+    /// A whole result with nothing in it: any earlier one goes. A recognition keeps that the image has no text; a
+    /// translation keeps nothing. A source that should have made something, and made nothing, fails instead.
     case clear
     /// Part of a result: keep it, marked Stopped, only when the item has no whole result.
     case keepIfNoCompleteResult

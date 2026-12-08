@@ -29,6 +29,8 @@ struct StreamAccumulator: Sendable {
     private(set) var finishReason: FinishReason?
     /// True when a tagged response put its text in `fallback` because its tags didn't hold it.
     private(set) var separationFailed = false
+    /// The channels whose tag closed: their text is whole, whatever becomes of the rest of the response.
+    private(set) var closedChannels: Set<OutputChannel> = []
     /// True after `finish()`: the stream is over and nothing is held back any more.
     private(set) var isFinished = false
 
@@ -150,6 +152,7 @@ struct StreamAccumulator: Sendable {
                 if let range = pending.range(of: closing) {
                     place(pending[..<range.lowerBound], in: channel, trimmingEnd: true)
                     pending = String(pending[range.upperBound...])
+                    closedChannels.insert(channel)
                     openTag = nil
                     segmentStarted = false
                 } else {
@@ -198,6 +201,7 @@ struct StreamAccumulator: Sendable {
         sawTag = false
         segmentStarted = false
         separationFailed = false
+        closedChannels = []
     }
 
     /// Adds text to a channel. A run of text doesn't start with line breaks; a new run in a channel that already has

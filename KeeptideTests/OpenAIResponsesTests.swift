@@ -56,7 +56,8 @@ final class OpenAIResponsesTests: XCTestCase {
         let image = try XCTUnwrap(content.first)
         XCTAssertEqual(image["type"] as? String, "input_image")
         XCTAssertEqual(image["image_url"] as? String, "data:image/png;base64," + png.base64EncodedString())
-        XCTAssertEqual(Set(image.keys), ["type", "image_url"], "The detail is left to the model")
+        XCTAssertEqual(image["detail"] as? String, "high", "Read closely, for the small text in it")
+        XCTAssertEqual(Set(image.keys), ["type", "image_url", "detail"])
         let sent = try XCTUnwrap(StubService.requests.first?.body)
         XCTAssertFalse(String(decoding: sent, as: UTF8.self).contains(#"\/"#), "An escaped slash only adds bytes")
     }
@@ -261,7 +262,7 @@ final class OpenAIResponsesTests: XCTestCase {
             ("server_error", "The server had an error",
              GenerationError(kind: .overloaded, message: "OpenAI couldn't answer just now. Try again.")),
             ("rate_limit_exceeded", "Rate limit reached",
-             GenerationError(kind: .rateLimited, message: "Too many requests. Try again shortly.")),
+             GenerationError(kind: .rateLimited, message: "Too many requests. Try again shortly.", provider: .openAI)),
             ("image_too_large", "Image too large",
              GenerationError(kind: .inputTooLarge, message: "This image is too large for this model.")),
             ("invalid_prompt", "Invalid prompt: the input could not be read",
@@ -291,9 +292,10 @@ final class OpenAIResponsesTests: XCTestCase {
             ("server_error", "Server error",
              GenerationError(kind: .overloaded, message: "OpenAI couldn't answer just now. Try again.")),
             ("insufficient_quota", "You exceeded your current quota",
-             GenerationError(kind: .noCredit, message: "Your OpenAI account has no remaining credit.")),
+             GenerationError(kind: .noCredit, message: "Your OpenAI account has no remaining credit.",
+                             accountPage: AccountPage(provider: .openAI, kind: .billing))),
             ("rate_limit_exceeded", "Rate limit reached",
-             GenerationError(kind: .rateLimited, message: "Too many requests. Try again shortly.")),
+             GenerationError(kind: .rateLimited, message: "Too many requests. Try again shortly.", provider: .openAI)),
             ("context_length_exceeded", "Your input exceeds the context window of this model.",
              GenerationError(kind: .inputTooLarge, message: "This text is too long for this model.")),
             ("invalid_prompt", "Invalid prompt",
@@ -333,8 +335,10 @@ final class OpenAIResponsesTests: XCTestCase {
 
     func testEachHTTPErrorIsSaidAsWhatItMeans() async throws {
         let image = ModelRequest.Input.image(Data([1]), mediaType: "image/png")
-        let noCredit = GenerationError(kind: .noCredit, message: "Your OpenAI account has no remaining credit.")
-        let spendingLimit = GenerationError(kind: .noCredit, message: "Your OpenAI account reached its spending limit.")
+        let noCredit = GenerationError(kind: .noCredit, message: "Your OpenAI account has no remaining credit.",
+                                       accountPage: AccountPage(provider: .openAI, kind: .billing))
+        let spendingLimit = GenerationError(kind: .noCredit, message: "Your OpenAI account reached its spending limit.",
+                                            accountPage: AccountPage(provider: .openAI, kind: .spendingLimits))
         let verify = GenerationError(kind: .verificationRequired,
                                      message: "OpenAI needs to verify your organization before you can use this model.")
         let tooLargeAMinute = "Request too large for gpt-5-mini in organization org-synthetic on tokens per min (TPM): "
@@ -356,20 +360,21 @@ final class OpenAIResponsesTests: XCTestCase {
             (429, [:], "invalid_request_error", "project_spend_limit_exceeded", "Spend limit reached",
              .text("x"), GenerationError(kind: .noCredit, message: "Your OpenAI project reached its spending limit.")),
             (429, [:], "invalid_request_error", "organization_usage_limit_exceeded", "Usage limit reached",
-             .text("x"), GenerationError(kind: .noCredit, message: "Your OpenAI account reached its usage limit.")),
+             .text("x"), GenerationError(kind: .noCredit, message: "Your OpenAI account reached its usage limit.",
+                                         accountPage: AccountPage(provider: .openAI, kind: .spendingLimits))),
             (429, ["retry-after": "20"], "requests", "rate_limit_exceeded", "Rate limit reached", .text("x"),
              GenerationError(kind: .rateLimited, message: "Too many requests. Try again in 20 seconds.",
-                             retryAfter: .seconds(20))),
+                             retryAfter: .seconds(20), provider: .openAI)),
             (429, ["retry-after": "90"], "rate_limit_error", "slow_down", "Slow down", .text("x"),
              GenerationError(kind: .rateLimited, message: "Too many requests. Try again in 2 minutes.",
-                             retryAfter: .seconds(90))),
+                             retryAfter: .seconds(90), provider: .openAI)),
             (429, [:], "requests", "rate_limit_exceeded", "Rate limit reached", .text("x"),
-             GenerationError(kind: .rateLimited, message: "Too many requests. Try again shortly.")),
+             GenerationError(kind: .rateLimited, message: "Too many requests. Try again shortly.", provider: .openAI)),
             (429, ["retry-after": "20"], "tokens", "rate_limit_exceeded", tooLargeAMinute, .text("x"),
-             GenerationError(kind: .inputTooLarge,
+             GenerationError(kind: .tooLargeForAccount,
                              message: "This text is too long for your OpenAI account's per-minute limit.")),
             (429, [:], "tokens", "rate_limit_exceeded", tooLargeAMinute, image,
-             GenerationError(kind: .inputTooLarge,
+             GenerationError(kind: .tooLargeForAccount,
                              message: "This image is too large for your OpenAI account's per-minute limit.")),
             (404, [:], "invalid_request_error", "model_not_found",
              "The model `gpt-5-mini` does not exist or you do not have access to it.", .text("x"),
@@ -413,7 +418,8 @@ final class OpenAIResponsesTests: XCTestCase {
             (403, GenerationError(kind: .requestRejected, message: "OpenAI turned the request away.")),
             (404, GenerationError(kind: .modelUnavailable, message: "GPT-5 mini isn't available with your API key.")),
             (413, GenerationError(kind: .inputTooLarge, message: "This text is too long for this model.")),
-            (429, GenerationError(kind: .rateLimited, message: "Too many requests. Try again shortly.")),
+            (429, GenerationError(kind: .rateLimited, message: "Too many requests. Try again shortly.",
+                                  provider: .openAI)),
             (500, GenerationError(kind: .overloaded, message: "OpenAI couldn't answer just now. Try again.")),
             (502, GenerationError(kind: .overloaded, message: "OpenAI couldn't answer just now. Try again.")),
             (503, GenerationError(kind: .overloaded, message: "OpenAI is busy right now. Try again.")),

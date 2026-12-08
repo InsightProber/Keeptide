@@ -50,6 +50,11 @@ struct ImagePreview: View {
     var accessibilityLabel = "Image preview"
     var isLoadingOriginal = false
     var onRequestOriginal: (() -> Void)? = nil
+    /// Where set, the image carries Live Text, and text selected in it is copied with this. Only the library's images
+    /// do: quick access's preview doesn't.
+    var copyLiveText: (@MainActor (String) -> Void)? = nil
+    /// The line pointed at in the Extract Text column, marked on the image with Live Text.
+    var liveTextLine: PointedLine? = nil
 
     @Environment(\.displayScale) private var displayScale
     @State private var scaleMode: ImagePreviewScaleMode = .fit
@@ -68,13 +73,28 @@ struct ImagePreview: View {
             Group {
                 switch scaleMode {
                 case .fit:
-                    Image(image, scale: 1, label: Text(verbatim: resolvedAccessibilityLabel))
-                        .resizable()
-                        .aspectRatio(validAspectRatio, contentMode: .fit)
-                        .padding()
+                    if let copyLiveText {
+                        LiveTextImage(image: image, pointSize: actualPointSize,
+                                      accessibilityLabel: resolvedAccessibilityLabel, onCopy: copyLiveText,
+                                      markedLine: liveTextLine)
+                            .aspectRatio(validAspectRatio, contentMode: .fit)
+                            .padding()
+                    } else {
+                        Image(image, scale: 1, label: Text(verbatim: resolvedAccessibilityLabel))
+                            .resizable()
+                            .aspectRatio(validAspectRatio, contentMode: .fit)
+                            .padding()
+                    }
                 case .actualSize:
                     ScrollView([.horizontal, .vertical]) {
-                        Image(image, scale: effectiveDisplayScale, label: Text(verbatim: resolvedAccessibilityLabel))
+                        if let copyLiveText {
+                            LiveTextImage(image: image, pointSize: actualPointSize,
+                                          accessibilityLabel: resolvedAccessibilityLabel, onCopy: copyLiveText,
+                                          markedLine: liveTextLine)
+                                .frame(width: actualPointSize.width, height: actualPointSize.height)
+                        } else {
+                            Image(image, scale: effectiveDisplayScale, label: Text(verbatim: resolvedAccessibilityLabel))
+                        }
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
@@ -128,6 +148,11 @@ struct ImagePreview: View {
 
     private var effectiveDisplayScale: CGFloat {
         displayScale.isFinite && displayScale > 0 ? displayScale : 1
+    }
+
+    /// The image's size in points at its actual size.
+    private var actualPointSize: CGSize {
+        ImagePreviewMetrics.actualPointSize(decodedPixelSize: decodedPixelSize, displayScale: effectiveDisplayScale)
     }
 
     private var validAspectRatio: CGFloat? {

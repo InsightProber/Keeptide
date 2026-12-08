@@ -2,14 +2,14 @@ import Foundation
 import Security
 @testable import Keeptide
 
-/// A keychain held in memory, which records what it was asked and whether on the main thread. It finds only items named
-/// as Keeptide's are, by their class and service as well as their identifier, as the keychain would find nothing else;
-/// `answer(_:data:to:)` makes the next call of one kind give what the test chooses.
+/// The app's keychain in memory, which also records what it was asked and whether on the main thread. It keeps items as
+/// `MemoryKeychain` does, finding only those named as Keeptide's are; `answer(_:data:to:)` makes the next call of one
+/// kind give what the test chooses instead.
 final class KeychainStandIn: Keychain, @unchecked Sendable {
     enum Call { case add, copy, delete }
 
     private let lock = NSLock()
-    private var items: [String: Data] = [:]
+    private let kept = MemoryKeychain()
     private var forced: [Call: (status: OSStatus, data: Data?)] = [:]
     private var recordedAdds: [[String: Any]] = []
     private var recordedQueries: [[String: Any]] = []
@@ -48,15 +48,12 @@ final class KeychainStandIn: Keychain, @unchecked Sendable {
             defer { meanwhileAdding = nil }
             return meanwhileAdding
         }?()
-        return lock.withLock {
+        let answer = lock.withLock {
             recordedAdds.append(item)
             recordedThreads.append(Thread.isMainThread)
-            if let answer = forced.removeValue(forKey: .add) { return answer.status }
-            guard let account = Self.account(item) else { return errSecParam }
-            guard items[account] == nil else { return errSecDuplicateItem }
-            items[account] = item[kSecValueData as String] as? Data
-            return errSecSuccess
+            return forced.removeValue(forKey: .add)
         }
+        return answer?.status ?? kept.add(item)
     }
 
     func copyData(matching query: [String: Any]) -> (status: OSStatus, data: Data?) {
@@ -64,14 +61,12 @@ final class KeychainStandIn: Keychain, @unchecked Sendable {
             defer { meanwhileCopying = nil }
             return meanwhileCopying
         }?()
-        return lock.withLock {
+        let answer = lock.withLock {
             recordedQueries.append(query)
             recordedThreads.append(Thread.isMainThread)
-            if let answer = forced.removeValue(forKey: .copy) { return answer }
-            guard let account = Self.account(query) else { return (errSecParam, nil) }
-            guard let data = items[account] else { return (errSecItemNotFound, nil) }
-            return (errSecSuccess, data)
+            return forced.removeValue(forKey: .copy)
         }
+        return answer ?? kept.copyData(matching: query)
     }
 
     func delete(matching query: [String: Any]) -> OSStatus {
@@ -79,19 +74,11 @@ final class KeychainStandIn: Keychain, @unchecked Sendable {
             defer { meanwhileDeleting = nil }
             return meanwhileDeleting
         }?()
-        return lock.withLock {
+        let answer = lock.withLock {
             recordedDeletes.append(query)
             recordedThreads.append(Thread.isMainThread)
-            if let answer = forced.removeValue(forKey: .delete) { return answer.status }
-            guard let account = Self.account(query) else { return errSecParam }
-            return items.removeValue(forKey: account) == nil ? errSecItemNotFound : errSecSuccess
+            return forced.removeValue(forKey: .delete)
         }
-    }
-
-    /// The identifier of the item `query` names, if it names one as Keeptide's are named.
-    private static func account(_ query: [String: Any]) -> String? {
-        guard query[kSecClass as String] as? String == kSecClassGenericPassword as String,
-              query[kSecAttrService as String] as? String == KeychainCredentialStore.service else { return nil }
-        return query[kSecAttrAccount as String] as? String
+        return answer?.status ?? kept.delete(matching: query)
     }
 }

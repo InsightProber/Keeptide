@@ -45,7 +45,7 @@ enum SelectionMove: Equatable {
 /// Which row is selected, and whether it may be acted on, for one query generation.
 ///
 /// A new generation keeps the old rows on screen but makes them inert: they cannot be
-/// chosen. Its first page selects the top row after the frequent wing, the newest recent
+/// chosen. Its first page selects the top row after the frequent wing, the latest recent
 /// clip; incomplete pages keep following it until the user chooses a row. After that,
 /// pages of the same search keep the chosen row even when late ranking pushes it out of
 /// the window, and a re-read that no longer contains the selection clears it rather than

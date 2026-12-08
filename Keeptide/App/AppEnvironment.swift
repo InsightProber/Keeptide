@@ -9,6 +9,11 @@ final class AppEnvironment {
     private let queueCopyToast = CopyToastController(duration: .seconds(2))
     let launchAtLogin: any LaunchAtLoginControlling
     let onboardingPreferences: OnboardingPreferences
+    /// Each provider's key and the models it lists, kept once for the whole app, for Settings and for what a person
+    /// is asked before a request goes to a cloud model.
+    let cloudConnections: ProviderConnections
+    /// What a person chose for cloud models: each task's engine, the models, the answers about sending.
+    let cloudChoices: CloudModelPreferences
     private(set) var ephemeralPreferencesSuiteName: String?
     private let makePanel: () -> PanelController
     private let makeLibrary: () -> LibraryWindowController
@@ -36,13 +41,16 @@ final class AppEnvironment {
          launchAtLogin: (any LaunchAtLoginControlling)? = nil,
          onboardingPreferences: OnboardingPreferences? = nil,
          linkPreviews: LinkPreviewCenter? = nil,
+         cloudConnections: ProviderConnections? = nil,
+         cloudChoices: CloudModelPreferences? = nil,
          makePanel: (() -> PanelController)? = nil,
          makeLibrary: (() -> LibraryWindowController)? = nil,
          makeSettings: (() -> SettingsWindowController)? = nil,
          makeOnboarding: ((OnboardingActions) -> OnboardingWindowController)? = nil,
          showLibrary: (() -> Void)? = nil) {
         let needsEphemeralDefaults = captureSession == nil || quickAccessPreferences == nil
-            || shortcutCoordinator == nil || onboardingPreferences == nil
+            || shortcutCoordinator == nil || onboardingPreferences == nil || cloudConnections == nil
+            || cloudChoices == nil
         let ephemeralSuiteName = needsEphemeralDefaults
             ? "Keeptide.AppEnvironment.\(UUID().uuidString)" : nil
         let ephemeralDefaults = ephemeralSuiteName.flatMap(UserDefaults.init(suiteName:))
@@ -60,6 +68,15 @@ final class AppEnvironment {
         self.launchAtLogin = launchAtLogin ?? LaunchAtLoginModel(service: InertLaunchAtLoginService())
         self.onboardingPreferences = onboardingPreferences
             ?? OnboardingPreferences(defaults: ephemeralDefaults!)
+        // Made for a test, the cloud models keep keys in memory and reach no provider.
+        let cloudConnections = cloudConnections
+            ?? ProviderConnections(defaults: ephemeralDefaults!, services: .inMemory(syntheticProviders: false))
+        let cloudChoices = cloudChoices ?? CloudModelPreferences(defaults: ephemeralDefaults!)
+        self.cloudConnections = cloudConnections
+        self.cloudChoices = cloudChoices
+        // What a person is asked before a request goes to a cloud model, in every library the session opens from now
+        // on: a session made here opens none before this.
+        captureSession.sendConsent = SendConsent(preferences: cloudChoices, connections: cloudConnections)
         ephemeralPreferencesSuiteName = ephemeralSuiteName
         self.makePanel = makePanel ?? { [weak captureSession] in
             // The panel reads the same preferences the Settings window edits.
@@ -109,6 +126,19 @@ final class AppEnvironment {
             guard !loads, let linkPreviews else { return }
             Task { await linkPreviews.clear() }
         }
+        // New images are read in the background where Extract text automatically is on, in the layout Settings gives,
+        // and what it started stops as it is turned off.
+        captureSession.automaticExtraction = { [weak self] in
+            guard let preferences = self?.quickAccessPreferences, preferences.extractsTextAutomatically else { return nil }
+            return preferences.keepsLineBreaks
+        }
+        quickAccessPreferences.automaticExtractionTurnedOff = { [weak captureSession] in
+            captureSession?.stopAutomaticExtraction()
+        }
+        // Recognize Existing Images… reads in the layout Settings gives as each image is read.
+        captureSession.keepsLineBreaks = { [weak self] in self?.quickAccessPreferences.keepsLineBreaks ?? true }
+        // Quick access reads again what its cards and column show of saved results, once Settings cleared them.
+        captureSession.onSavedResultsCleared = { [weak self] in self?.panel?.state.savedResultsCleared() }
         captureSession.onServicesChanged = { [weak self] in
             guard let self else { return }
             self.pasteQueueShortcut?.reconnect()
@@ -119,7 +149,11 @@ final class AppEnvironment {
             self.panel?.state.servicesDidChange()
             let lifecycle = self.captureSession.maintenance?.settings
             self.settingsModel.updateLifecycle(lifecycle)
+            self.settingsModel.updateExistingImages(self.captureSession.existingImages)
+            self.settingsModel.updateSavedResults(self.captureSession.savedResults)
             self.settingsWindow?.updateLifecycle(lifecycle)
+            // What direct paste needs is known once the library opens: the welcome, shown before, says it then.
+            self.settingsModel.directPaste.refresh()
         }
         captureSession.onTemplateUseRequested = { [weak self] coordinator in
             self?.showPromptTemplate(coordinator)
@@ -141,9 +175,13 @@ final class AppEnvironment {
         queueCopyShortcut: queueCopyShortcut,
         launchAtLogin: launchAtLogin,
         directPaste: DirectPasteSettingsModel(
+            setup: captureSession.directPasteSetup,
             read: { [weak self] in self?.directPasteAccessState() },
             turnOn: { [weak self] in self?.showEnableDirectPaste() }
         ),
+        existingImages: captureSession.existingImages,
+        savedResults: captureSession.savedResults,
+        cloudModels: CloudModelsSettings(connections: cloudConnections, choices: cloudChoices),
         actions: SettingsActions(
             showWelcome: { [weak self] in self?.showOnboarding() },
             exportArchive: { [weak self] in self?.exportLibrary() }
@@ -186,6 +224,8 @@ final class AppEnvironment {
             self?.libraryWindowController.newSnippet(in: collection.map { .collection($0) } ?? .allSnippets)
         }
         panel.onOpenSettings = { [weak self] in self?.showSettings() }
+        panel.onOpenAISettings = { [weak self] in self?.showSettings(tab: .ai) }
+        panel.onOpenAccountPage = { NSWorkspace.shared.open($0) }
         panel.onEnableDirectPaste = { [weak self] in self?.showEnableDirectPaste() }
         panel.onShowPasteQueue = { [weak self] in self?.showPasteQueue() }
         panel.onShowPromptTemplate = { [weak self] in self?.showPromptTemplate($0) }
@@ -224,7 +264,7 @@ final class AppEnvironment {
         if let onboardingWindow { return onboardingWindow }
         let actions = onboardingActions
         let onboardingWindow = onboardingFactory?(actions) ?? OnboardingWindowController(
-            actions: actions
+            actions: actions, directPaste: settingsModel.directPaste
         )
         self.onboardingWindow = onboardingWindow
         onboardingWindow.shouldRestoreAccessory = { [weak self, weak onboardingWindow] in
@@ -242,10 +282,13 @@ final class AppEnvironment {
         libraryWindowController.show()
     }
 
-    func showSettings() {
+    /// Shows Settings, on `tab` where one is given.
+    func showSettings(tab: SettingsTab? = nil) {
+        if let tab { settingsModel.selectedTab = tab }
         panel?.close()
         launchAtLogin.refresh()
-        settingsModel.directPaste.refresh()
+        // Do not infer permission from opening System Settings. macOS only exposes the new
+        // decision after Keeptide becomes active again; applicationDidBecomeActive refreshes it.
         let lifecycle = captureSession.maintenance?.settings
         settingsModel.updateLifecycle(lifecycle)
         settingsWindowController.updateLifecycle(lifecycle)
@@ -375,28 +418,34 @@ final class AppEnvironment {
         return captureSession.pasteService?.accessState()
     }
 
-    /// Enable Direct Paste… from the panel's menu, once the panel has closed, and Turn On Direct Paste… in Settings.
-    /// Keeptide comes to the front and says what turning direct paste on takes. Open System Settings asks the system
-    /// for access, which shows its own prompt the first time, and opens Accessibility settings where it does not grant
-    /// it. Settings then checks the permission for the running app again.
+    /// Enable Direct Paste… from the panel, Settings or Welcome. The alert explains this macOS's setup before asking.
+    /// Opening System Settings is not evidence that permission changed, so the current state is not refreshed here.
     func showEnableDirectPaste() {
         panel?.close()
         activateApp()
-        guard runDirectPasteAlert(Self.enableDirectPasteAlert()) == .alertFirstButtonReturn else { return }
+        // The paste service that asks is the panel's, as for the state; both have the same system.
+        let setup = panel?.state.directPasteSetup ?? captureSession.directPasteSetup
+        let alert = Self.enableDirectPasteAlert(setup: setup)
+        guard runDirectPasteAlert(alert) == .alertFirstButtonReturn else { return }
         if let panel {
             panel.state.requestDirectPasteAccess()
         } else {
             captureSession.pasteService?.requestDirectPasteAccess()
         }
-        settingsModel.directPaste.refresh()
+        // Do not refresh here: opening System Settings is not evidence that permission changed.
     }
 
-    /// What Enable Direct Paste… shows before anything is asked of the system.
-    static func enableDirectPasteAlert() -> NSAlert {
+    /// What Enable Direct Paste… shows before anything is asked of the system: this macOS's steps and why access is
+    /// needed. The request itself never changes the displayed state.
+    static func enableDirectPasteAlert(setup: DirectPasteSetup) -> NSAlert {
         let alert = NSAlert()
         alert.messageText = "Turn On Direct Paste"
-        alert.informativeText = "Keeptide pastes by sending ⌘V to the app you were using. "
-            + DirectPasteSettingsLocation.setupInstructions()
+        let steps = setup.steps.enumerated().map { "\($0.offset + 1). \($0.element)" }.joined(separator: "\n")
+        alert.informativeText = [
+            "Keeptide pastes by pressing ⌘V in the app you were using. Click Open System Settings, then:\n\n" + steps,
+            setup.reassurance,
+            "Keeptide stays in copy mode until macOS verifies the permission."
+        ].joined(separator: "\n\n")
         alert.addButton(withTitle: "Open System Settings")
         alert.addButton(withTitle: "Cancel")
         return alert
@@ -420,6 +469,18 @@ extension CaptureSession {
     /// wing reads the same usage store that the session's copies and pastes record their uses in.
     var quickAccessServices: QuickAccessServices? {
         guard let contentRepository, let pasteService else { return nil }
+        // Each request's engine is made as it is asked for, and With menus offer the engines as they are then.
+        var requestEngine: (@MainActor (DerivedTextOperation) -> Result<(any ChosenEngine)?, GenerationError>)?
+        var engineChoices: (@MainActor (DerivedTextOperation) -> [RequestEngineOption])?
+        var offersEngineChoice: (@MainActor (DerivedTextOperation) -> Bool)?
+        var providerEngine: (@MainActor (DerivedTextOperation, ProviderPreset.ID)
+            -> Result<any ChosenEngine, GenerationError>)?
+        if let engines = requestEngines {
+            requestEngine = { operation in engines.engine(for: operation).map { $0 } }
+            engineChoices = { operation in engines.choices(for: operation) }
+            offersEngineChoice = { operation in engines.offersChoice(for: operation) }
+            providerEngine = { operation, provider in engines.engine(for: operation, from: provider).map { $0 } }
+        }
         return QuickAccessServices(
             repository: contentRepository,
             search: searchService,
@@ -438,7 +499,44 @@ extension CaptureSession {
             synchronizeSearch: { [weak self] in
                 guard let self else { return }
                 try await self.synchronizeSearch()
-            }
+            },
+            requestEngine: requestEngine,
+            engineChoices: engineChoices,
+            offersEngineChoice: offersEngineChoice,
+            providerEngine: providerEngine
         )
+    }
+
+    /// What the Library's result column reads and acts through while the library is open; nil while it is not. Its
+    /// requests go to the same engines quick access's do, made as they are asked for. `preferences` are quick
+    /// access's, which Settings edits: recognized text is laid out, and translations made in the languages, they say.
+    func libraryResultColumnServices(preferences: QuickAccessPreferences?,
+                                     announce: @escaping @MainActor (String) -> Void) -> LibraryResultColumn.Services? {
+        guard let derivedText, let paste = pasteService, let library = libraryService else { return nil }
+        var services = LibraryResultColumn.Services(
+            derivedText: derivedText,
+            copyText: { paste.copyText($0) },
+            saveSnippet: { [weak self] text in
+                let identity = try await library.controller.identity()
+                _ = try await library.create(MemoDraft(body: text), expecting: identity)
+                // The lists and their counts show the new snippet.
+                await self?.libraryWorkspace?.reload()
+            },
+            keepsLineBreaks: { preferences?.keepsLineBreaks ?? true },
+            announce: announce,
+            translationTargets: { (preferences?.fixedTranslationTarget, preferences?.translationTarget) },
+            keepLastUsed: { preferences?.translationTarget = $0 },
+            openAISettings: { NSApp.sendAction(#selector(AppDelegate.showAISettings(_:)), to: nil, from: nil) },
+            openAccountPage: { NSWorkspace.shared.open($0) }
+        )
+        if let engines = requestEngines {
+            services.requestEngine = { operation in engines.engine(for: operation).map { $0 } }
+            services.providerEngine = { operation, provider in
+                engines.engine(for: operation, from: provider).map { $0 }
+            }
+            services.engineChoices = { operation in engines.choices(for: operation) }
+            services.offersEngineChoice = { operation in engines.offersChoice(for: operation) }
+        }
+        return services
     }
 }

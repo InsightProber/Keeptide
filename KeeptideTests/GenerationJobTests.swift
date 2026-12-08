@@ -208,6 +208,51 @@ final class GenerationJobTests: XCTestCase {
         XCTAssertEqual(automaticB.startCount, 0, "The one in the background still waits behind")
     }
 
+    func testWorkForAViewedCardGoesAheadOfWorkFromCopiesAndGivesWayToThePersons() async {
+        let center = makeCenter()
+        let copied = ControlledSource()
+        let alsoCopied = ControlledSource()
+        let viewed = ControlledSource()
+        let alsoViewed = ControlledSource()
+        let person = ControlledSource()
+        let a = center.start(item("a"), lane: .onDevice, priority: .automatic, options: options(), source: copied) { _ in }
+        let b = center.start(item("b"), lane: .onDevice, priority: .automatic, options: options(), source: alsoCopied) { _ in }
+        await waitUntil("the first job starts") { copied.startCount == 1 }
+
+        // Work for the card a result column shows doesn't wait for work from copies: that gives way.
+        let v = center.start(item("v"), lane: .onDevice, priority: .viewed, options: options(), source: viewed) { _ in }
+        await waitUntil("the viewed card's job starts") { viewed.startCount == 1 }
+        XCTAssertEqual(a.snapshot.phase, .stopped(.yielded))
+        XCTAssertEqual(b.snapshot.phase, .queued)
+        // Another viewed card's waits for it, and the person's doesn't wait for either.
+        let w = center.start(item("w"), lane: .onDevice, priority: .viewed, options: options(), source: alsoViewed) { _ in }
+        XCTAssertEqual(w.snapshot.phase, .queued)
+        XCTAssertFalse(viewed.wasCancelled)
+        center.start(item("p"), lane: .onDevice, priority: .user, options: options(), source: person) { _ in }
+        await waitUntil("the person's job starts") { person.startCount == 1 }
+        XCTAssertEqual(v.snapshot.phase, .stopped(.yielded))
+
+        person.send(.delta("Done"), .finished(.completed))
+        await waitUntil("the viewed card's goes next") { alsoViewed.startCount == 1 }
+        XCTAssertEqual(alsoCopied.startCount, 0, "Ahead of what was copied")
+    }
+
+    func testOfSeveralRunningTheOneThatMattersLeastGivesWay() async {
+        let center = makeCenter()
+        let sources = (0..<4).map { _ in ControlledSource() }
+        center.start(item("0"), lane: .cloud, priority: .viewed, options: options(), source: sources[0]) { _ in }
+        let copied = center.start(item("1"), lane: .cloud, priority: .automatic, options: options(), source: sources[1]) { _ in }
+        center.start(item("2"), lane: .cloud, priority: .viewed, options: options(), source: sources[2]) { _ in }
+        await waitUntil("three requests start") { sources.prefix(3).allSatisfy { $0.startCount == 1 } }
+
+        center.start(item("3"), lane: .cloud, priority: .user, options: options(), source: sources[3]) { _ in }
+
+        await waitUntil("the person's starts") { sources[3].startCount == 1 }
+        XCTAssertEqual(copied.snapshot.phase, .stopped(.yielded))
+        XCTAssertFalse(sources[0].wasCancelled)
+        XCTAssertFalse(sources[2].wasCancelled)
+    }
+
     func testJobsOfTheSamePriorityStartInTheOrderTheyCame() async {
         let center = makeCenter()
         let sources = (0..<3).map { _ in ControlledSource() }

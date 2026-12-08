@@ -1164,6 +1164,307 @@ final class QuickAccessStateTests: XCTestCase {
         XCTAssertNil(state.textColumnRef)
     }
 
+    func testTheImageCardMovedToWhileTheTextColumnIsOpenIsRecognizedUntilItIsLeft() async throws {
+        let (fixture, recognizer) = try await makeTextFixture()
+        try await insert("Earlier", types: [("public.png", try png(width: 40, height: 30))], at: 1, into: fixture)
+        try await insert("Newer", types: [("public.png", try png(width: 30, height: 40))], at: 2, into: fixture)
+        let state = QuickAccessState(services: { fixture.services })
+        state.extractsTextAutomatically = true
+        state.viewedTextDelay = .zero
+        state.open()
+        try await settled(state)
+        let derivedText = try XCTUnwrap(fixture.services.derivedText)
+        state.showTextInImage()
+        try await startedSource(recognizer, 0).send(.started(GenerationInfo(engine: "On this Mac")),
+                                                    .delta("Newer text"), .finished(.completed))
+        try await SearchTestSupport.waitUntil {
+            state.textColumn == .text("Newer text", keepsLineBreaks: true, status: .complete)
+        }
+
+        // Moved to while the column is open, an image with no text is read in the background, and the column shows it
+        // being read, though its card says nothing of it.
+        XCTAssertEqual(state.moveSelection(by: 1), .moved)
+
+        let viewed = try await startedSource(recognizer, 1)
+        let earlier = try XCTUnwrap(state.selection.selectedRow)
+        XCTAssertEqual(derivedText.job(for: earlier.ref, operation: .extractText)?.priority, .viewed)
+        guard case .recognizing? = state.textColumn else { return XCTFail("The column shows it being read") }
+        XCTAssertNil(state.textMark(for: earlier))
+        // Left, it stops, and nothing of it is kept or said.
+        XCTAssertEqual(state.moveSelection(by: -1), .moved)
+        try await SearchTestSupport.waitUntil { viewed.wasCancelled }
+        try await SearchTestSupport.waitUntil { derivedText.job(for: earlier.ref, operation: .extractText) == nil }
+        XCTAssertNil(derivedText.outcome(for: earlier.ref, operation: .extractText))
+        // So it does as the column closes.
+        XCTAssertEqual(state.moveSelection(by: 1), .moved)
+        let again = try await startedSource(recognizer, 2)
+        state.closeResultColumn()
+        try await SearchTestSupport.waitUntil { again.wasCancelled }
+    }
+
+    func testAnImageCardMovedToIsRecognizedOnlyWhereExtractTextAutomaticallyIsOnAndNothingWasKept() async throws {
+        let (fixture, recognizer) = try await makeTextFixture()
+        try await insert("Earliest", types: [("public.png", try png(width: 40, height: 30))], at: 0, into: fixture)
+        try await insert("Earlier", types: [("public.png", try png(width: 40, height: 30))], at: 1, into: fixture)
+        try await insert("Newer", types: [("public.png", try png(width: 30, height: 40))], at: 2, into: fixture)
+        let state = QuickAccessState(services: { fixture.services })
+        state.viewedTextDelay = .zero
+        state.open()
+        try await settled(state)
+        let earlier = try XCTUnwrap(state.selection.rows.first { $0.title == "Earlier" })
+        state.showTextInImage()
+        try await startedSource(recognizer, 0).send(.started(GenerationInfo(engine: "On this Mac")),
+                                                    .delta("Newer text"), .finished(.completed))
+        try await SearchTestSupport.waitUntil {
+            state.textColumn == .text("Newer text", keepsLineBreaks: true, status: .complete)
+        }
+
+        // Off, an image moved to has its text extracted only when asked.
+        XCTAssertEqual(state.moveSelection(by: 1), .moved)
+        try await SearchTestSupport.waitUntil { state.textColumn == .notStarted }
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertNil(recognizer.source(1), "Off, text is extracted only when asked")
+
+        // On, an image with text kept from before shows it, and isn't read again.
+        XCTAssertEqual(state.moveSelection(by: -1), .moved)
+        _ = try await DerivedTextStore(controller: fixture.harness.controller).save(
+            GenerationSnapshot(phase: .finished(.completed), info: GenerationInfo(engine: "On this Mac"),
+                               texts: [.main: "Kept text"]),
+            for: DerivedTextRequest(source: earlier.ref, operation: .extractText, keepsLineBreaks: true))
+        state.extractsTextAutomatically = true
+        XCTAssertEqual(state.moveSelection(by: 1), .moved)
+        try await SearchTestSupport.waitUntil {
+            state.textColumn == .text("Kept text", keepsLineBreaks: true, status: .complete)
+        }
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertNil(recognizer.source(1))
+        // Nor is an image moved to while the preview shows without the text column.
+        state.closeResultColumn()
+        XCTAssertEqual(state.moveSelection(by: 1), .moved)
+        XCTAssertEqual(state.selection.selectedRow?.title, "Earliest")
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertNil(recognizer.source(1))
+    }
+
+    func testTextThePersonAsksForAndStopsIsntRecognizedInTheBackgroundAfter() async throws {
+        let (fixture, recognizer) = try await makeTextFixture()
+        try await insert("Screenshot", types: [("public.png", try png(width: 40, height: 30))], at: 1, into: fixture)
+        let state = QuickAccessState(services: { fixture.services })
+        state.extractsTextAutomatically = true
+        state.viewedTextDelay = .milliseconds(300)
+        state.open()
+        try await settled(state)
+
+        // ⇧⌘T opens the column on the image and asks for its text, and the person stops it at once.
+        state.showTextInImage()
+        _ = try await startedSource(recognizer, 0)
+        state.stopTextRecognition()
+
+        try await SearchTestSupport.waitUntil { state.textColumn == .notStarted }
+        try await Task.sleep(for: .milliseconds(600))
+        XCTAssertNil(recognizer.source(1), "What the person stopped isn't recognized in the background")
+        XCTAssertEqual(state.textColumn, .notStarted)
+    }
+
+    func testTextThePersonAsksForOnACardMovedToIsTheirsWhileItShows() async throws {
+        let (fixture, recognizer) = try await makeTextFixture()
+        try await insert("Earlier", types: [("public.png", try png(width: 40, height: 30))], at: 1, into: fixture)
+        try await insert("Newer", types: [("public.png", try png(width: 30, height: 40))], at: 2, into: fixture)
+        let state = QuickAccessState(services: { fixture.services })
+        state.extractsTextAutomatically = true
+        state.viewedTextDelay = .milliseconds(300)
+        state.open()
+        try await settled(state)
+        state.showTextInImage()
+        try await startedSource(recognizer, 0).send(.started(GenerationInfo(engine: "On this Mac")),
+                                                    .delta("Newer text"), .finished(.completed))
+        try await SearchTestSupport.waitUntil {
+            state.textColumn == .text("Newer text", keepsLineBreaks: true, status: .complete)
+        }
+        XCTAssertEqual(state.moveSelection(by: 1), .moved)
+        try await SearchTestSupport.waitUntil { state.textColumn == .notStarted }
+
+        // Before it is read in the background, the person asks for its text with Extract Text, then stops it.
+        state.extractText()
+        _ = try await startedSource(recognizer, 1)
+        state.stopTextRecognition()
+
+        try await Task.sleep(for: .milliseconds(600))
+        XCTAssertNil(recognizer.source(2), "What the person stopped isn't recognized in the background")
+    }
+
+    func testAnImageCardOnlyPassedOverIsntRecognized() async throws {
+        let (fixture, recognizer) = try await makeTextFixture()
+        try await insert("Earlier", types: [("public.png", try png(width: 40, height: 30))], at: 1, into: fixture)
+        try await insert("Newer", types: [("public.png", try png(width: 30, height: 40))], at: 2, into: fixture)
+        let state = QuickAccessState(services: { fixture.services })
+        state.extractsTextAutomatically = true
+        state.viewedTextDelay = .milliseconds(300)
+        state.open()
+        try await settled(state)
+        state.showTextInImage()
+        try await startedSource(recognizer, 0).send(.started(GenerationInfo(engine: "On this Mac")),
+                                                    .delta("Newer text"), .finished(.completed))
+        try await SearchTestSupport.waitUntil {
+            state.textColumn == .text("Newer text", keepsLineBreaks: true, status: .complete)
+        }
+
+        // Moving through the list, an image shown only for a moment costs nothing, even once what it kept is read.
+        XCTAssertEqual(state.moveSelection(by: 1), .moved)
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(state.moveSelection(by: -1), .moved)
+
+        try await Task.sleep(for: .milliseconds(600))
+        XCTAssertNil(recognizer.source(1))
+        // One that stays is read once it has shown a moment.
+        XCTAssertEqual(state.moveSelection(by: 1), .moved)
+        _ = try await startedSource(recognizer, 1)
+    }
+
+    func testAListThatLeavesTheImageCardStopsItsRecognition() async throws {
+        let (fixture, recognizer) = try await makeTextFixture()
+        try await insert("Earlier", types: [("public.png", try png(width: 40, height: 30))], at: 1, into: fixture)
+        try await insert("Newer", types: [("public.png", try png(width: 30, height: 40))], at: 2, into: fixture)
+        let state = QuickAccessState(services: { fixture.services })
+        state.extractsTextAutomatically = true
+        state.viewedTextDelay = .zero
+        state.open()
+        try await settled(state)
+        let derivedText = try XCTUnwrap(fixture.services.derivedText)
+        let earlier = try XCTUnwrap(state.selection.rows.first { $0.title == "Earlier" })
+        state.showTextInImage()
+        try await startedSource(recognizer, 0).send(.started(GenerationInfo(engine: "On this Mac")),
+                                                    .delta("Newer text"), .finished(.completed))
+        try await SearchTestSupport.waitUntil {
+            state.textColumn == .text("Newer text", keepsLineBreaks: true, status: .complete)
+        }
+        XCTAssertEqual(state.moveSelection(by: 1), .moved)
+        let viewed = try await startedSource(recognizer, 1)
+
+        // A search that finds nothing takes the card away: its recognition stops, and nothing of it is kept.
+        state.setQuery("zzzz no synthetic match")
+
+        try await SearchTestSupport.waitUntil { viewed.wasCancelled }
+        try await SearchTestSupport.waitUntil { derivedText.job(for: earlier.ref, operation: .extractText) == nil }
+        XCTAssertNil(derivedText.outcome(for: earlier.ref, operation: .extractText))
+    }
+
+    func testAnImageKeptAsHavingNoTextShowsThatAndIsTriedAgainWhenAskedAgain() async throws {
+        let (fixture, recognizer) = try await makeTextFixture()
+        try await insert("Blank", types: [("public.png", try png(width: 40, height: 30))], at: 1, into: fixture)
+        let state = QuickAccessState(services: { fixture.services })
+        state.open()
+        try await settled(state)
+        let ref = try XCTUnwrap(state.selection.selection)
+        _ = try await DerivedTextStore(controller: fixture.harness.controller).save(
+            GenerationSnapshot(phase: .finished(.completed), info: GenerationInfo(engine: "On this Mac"),
+                               texts: [.main: ""]),
+            for: DerivedTextRequest(source: ref, operation: .extractText))
+
+        // ⇧⌘T shows what was found before, without reading the image again.
+        state.showTextInImage()
+
+        try await SearchTestSupport.waitUntil { state.textColumn == .noText }
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertNil(recognizer.source(0))
+        XCTAssertNil(state.textColumnResult, "Nothing to take")
+        // Asked again, it tries again, as Try Again does.
+        state.showTextInImage()
+        _ = try await startedSource(recognizer, 0)
+    }
+
+    func testAnImageTheBackgroundFindsNoTextInWhileItsColumnShowsSaysSoAndIsTriedAgain() async throws {
+        let (fixture, recognizer) = try await makeTextFixture()
+        try await insert("Earlier", types: [("public.png", try png(width: 40, height: 30))], at: 1, into: fixture)
+        try await insert("Newer", types: [("public.png", try png(width: 30, height: 40))], at: 2, into: fixture)
+        let state = QuickAccessState(services: { fixture.services })
+        state.open()
+        try await settled(state)
+        let derivedText = try XCTUnwrap(fixture.services.derivedText)
+        let newer = try XCTUnwrap(state.selection.selectedRow?.ref)
+        // The text column is open on the other image, and moves to this one while it is read in the background.
+        XCTAssertEqual(state.moveSelection(by: 1), .moved)
+        state.showTextInImage()
+        try await startedSource(recognizer, 0).send(.started(GenerationInfo(engine: "On this Mac")),
+                                                    .delta("Earlier text"), .finished(.completed))
+        derivedText.extractAutomatically(newer, keepingLineBreaks: true)
+        let background = try await startedSource(recognizer, 1)
+        XCTAssertEqual(state.moveSelection(by: -1), .moved)
+        try await SearchTestSupport.waitUntil { state.textColumn == .notStarted }
+
+        // It finds no text: the column says so, and ⇧⌘T tries again.
+        background.send(.started(GenerationInfo(engine: "On this Mac")), .finished(.completed))
+
+        try await SearchTestSupport.waitUntil { state.textColumn == .noText }
+        XCTAssertNil(state.textMark(for: try XCTUnwrap(state.selection.selectedRow)))
+        state.showTextInImage()
+        _ = try await startedSource(recognizer, 2)
+    }
+
+    func testAnImageKeptAsHavingNoTextHasItsLanguageToldOnceItsTextIsFound() async throws {
+        let translator = ScriptedTranslator()
+        translator.script(languages: ["en-US", "zh-Hans-CN", "fr-FR", "de-DE"],
+                          statuses: [("de", "fr-FR", .unsupported)])
+        let (fixture, recognizer) = try await makeTextFixture(translator: translator)
+        try await insert("Sign", types: [("public.png", try png(width: 40, height: 30))], at: 1, into: fixture)
+        let state = QuickAccessState(services: { fixture.services }, preferredLanguages: { ["zh-Hans-CN", "en-US"] })
+        state.open()
+        try await settled(state)
+        try await SearchTestSupport.waitUntil { state.knownTranslationLanguages.count == 4 }
+        func note(_ code: String) -> TranslationLanguageMenu.Note? {
+            let menu = state.translationLanguageMenu
+            return (menu.preferred + menu.others).first { $0.code == code }?.note
+        }
+        let ref = try XCTUnwrap(state.selection.selection)
+        _ = try await DerivedTextStore(controller: fixture.harness.controller).save(
+            GenerationSnapshot(phase: .finished(.completed), info: GenerationInfo(engine: "On this Mac"),
+                               texts: [.main: ""]),
+            for: DerivedTextRequest(source: ref, operation: .extractText))
+        // Kept as having no text, the image has no language to tell yet.
+        state.showTextInImage()
+        try await SearchTestSupport.waitUntil { state.textColumn == .noText }
+        state.readTranslationLanguages()
+        try await Task.sleep(for: .milliseconds(200))
+
+        // Tried again, its text is found, in German: its language is told from it.
+        state.showTextInImage()
+        try await startedSource(recognizer, 0).send(
+            .started(GenerationInfo(engine: "On this Mac")),
+            .delta("Das Museum ist täglich von neun bis achtzehn Uhr geöffnet, außer am Montag."), .finished(.completed))
+        try await SearchTestSupport.waitUntil { state.textColumnResult != nil }
+        state.readTranslationLanguages()
+
+        try await SearchTestSupport.waitUntil { note("fr") != nil }
+        XCTAssertEqual(note("fr"), .notAvailable)
+    }
+
+    func testChangingTheLineBreaksWhileTheTextIsRecognizedInTheBackgroundTakesItOver() async throws {
+        let (fixture, recognizer) = try await makeTextFixture()
+        try await insert("Earlier", types: [("public.png", try png(width: 40, height: 30))], at: 1, into: fixture)
+        try await insert("Newer", types: [("public.png", try png(width: 30, height: 40))], at: 2, into: fixture)
+        let state = QuickAccessState(services: { fixture.services })
+        state.open()
+        try await settled(state)
+        let derivedText = try XCTUnwrap(fixture.services.derivedText)
+        let newer = try XCTUnwrap(state.selection.selectedRow?.ref)
+        derivedText.extractAutomatically(newer, keepingLineBreaks: true)
+        _ = try await startedSource(recognizer, 0)
+        // The text column is open on the other image, and moves to this one while it is read in the background.
+        XCTAssertEqual(state.moveSelection(by: 1), .moved)
+        state.showTextInImage()
+        try await startedSource(recognizer, 1).send(.started(GenerationInfo(engine: "On this Mac")),
+                                                    .delta("Earlier text"), .finished(.completed))
+        _ = try await startedSource(recognizer, 2)
+        XCTAssertEqual(state.moveSelection(by: -1), .moved)
+        try await SearchTestSupport.waitUntil { state.textColumn == .notStarted }
+
+        XCTAssertFalse(state.toggleKeepLineBreaks())
+
+        _ = try await startedSource(recognizer, 3)
+        XCTAssertEqual(recognizer.layouts.last, false, "In the layout chosen")
+        XCTAssertEqual(derivedText.job(for: newer, operation: .extractText)?.priority, .user)
+    }
+
     func testChangingTheLineBreaksRecognizesTheTextAgainInTheNewLayout() async throws {
         let (fixture, recognizer) = try await makeTextFixture()
         try await insert("Screenshot", types: [("public.png", try png(width: 40, height: 30))], at: 1, into: fixture)
@@ -1355,6 +1656,1169 @@ final class QuickAccessStateTests: XCTestCase {
         return (state, fixture)
     }
 
+    // MARK: Cloud requests
+
+    /// A translation panel whose person asks for translations as Settings › AI chose their engines: `engine` gives each
+    /// request's, and a person is asked before one goes to a cloud model, as Settings says, unless they `answered`
+    /// already for Anthropic. Each clip's text is `text`; the key is synthetic. A With menu offers `choices`, and a
+    /// provider chosen there gives the engine `chosen` does.
+    private func makeCloudPanel(answered: Bool = false, translator: ScriptedTranslator = ScriptedTranslator(),
+                                text: @escaping @Sendable (ContentRef) async throws -> String
+                                    = { _ in "Synthetic text" },
+                                choices: (@MainActor (DerivedTextOperation) -> [RequestEngineOption])? = nil,
+                                offers: (@MainActor (DerivedTextOperation) -> Bool)? = nil,
+                                chosen: (@MainActor (DerivedTextOperation, ProviderPreset.ID)
+                                    -> Result<any ChosenEngine, GenerationError>)? = nil,
+                                now: @escaping () -> Date = { Date() },
+                                engine: @escaping @MainActor (DerivedTextOperation)
+                                    -> Result<(any ChosenEngine)?, GenerationError>)
+        async throws -> (QuickAccessState, CloudModelPreferences) {
+        let (consent, preferences) = try await makeConsent(answered: answered ? [.text] : [])
+        let (made, _) = try await makeTextFixture(translator: translator, text: text, consent: consent, now: now)
+        var services = made.services
+        services.requestEngine = engine
+        services.engineChoices = choices
+        services.offersEngineChoice = offers
+        services.providerEngine = chosen
+        let fixture = Fixture(harness: made.harness, board: made.board, services: services)
+        try await insert("Notes", body: "Second synthetic note.", at: 0, into: fixture)
+        try await insert("Quarterly plan", body: "The quarterly plan is due on Friday.", at: 1, into: fixture)
+        let state = QuickAccessState(services: { fixture.services }, preferredLanguages: { ["zh-Hans-CN", "en-US"] },
+                                     now: now)
+        state.open()
+        try await settled(state)
+        return (state, preferences)
+    }
+
+    /// What a person is asked before a request goes to a cloud model, from Settings › AI's answers kept in a suite of
+    /// the test's own, with Anthropic's key kept: answered already for the kinds of content in `answered`.
+    private func makeConsent(answered: [SentContent]) async throws -> (SendConsent, CloudModelPreferences) {
+        let suiteName = "QuickAccessStateTests.cloud.\(UUID().uuidString)"
+        addTeardownBlock { UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName) }
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        let preferences = CloudModelPreferences(defaults: defaults)
+        for content in answered { preferences.remember(content, to: .anthropic) }
+        let connections = ProviderConnections(defaults: defaults,
+                                              keys: KeychainCredentialStore(keychain: KeychainStandIn()),
+                                              list: ProvidersStandIn().list)
+        _ = try await connections.keep(ProviderListing(key: APIKey("sk-ant-api03-synthetic-key-for-tests-only-AbCd"),
+                                                       provider: .anthropic, models: [], listed: Date()))
+        return (SendConsent(preferences: preferences, connections: connections), preferences)
+    }
+
+    func testChoosingTheLanguageThatWasTurnedAwayWaitsAndAnotherLanguageGoes() async throws {
+        let clock = TestClock(Date(timeIntervalSinceReferenceDate: 800_000_000))
+        let cloud = SendingImageTranslator()
+        let (state, _) = try await makeCloudPanel(answered: true, now: { clock.now }) {
+            .success($0 == .translate ? cloud : nil)
+        }
+        _ = state.chooseTranslationLanguage("fr")
+        try await startedTranslation(cloud.text, 0).end(throwing: ProviderStream.rateLimited(retryAfter: .seconds(20),
+                                                                                              by: .anthropic))
+        try await SearchTestSupport.waitUntil { state.translationColumn?.isFailed == true }
+        XCTAssertEqual(state.tooSoonToTranslate(into: Locale.Language(identifier: "fr")), .seconds(20))
+        XCTAssertNil(state.tooSoonToTranslate(into: Locale.Language(identifier: "de")))
+
+        // The language menu's French asks for the same request.
+        _ = state.chooseTranslationLanguage("fr")
+
+        XCTAssertEqual(state.translationColumn?.isFailed, true, "Nothing started")
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertNil(cloud.text.request(1))
+        // Another language is a new request, which goes.
+        _ = state.chooseTranslationLanguage("de")
+        _ = try await startedTranslation(cloud.text, 1)
+    }
+
+    func testATranslationGoesToTheEngineSettingsChoseForIt() async throws {
+        let translator = ScriptedTranslator()
+        let cloud = SendingImageTranslator()
+        let (state, _) = try await makeCloudPanel(answered: true, translator: translator) {
+            .success($0 == .translate ? cloud : nil)
+        }
+
+        state.showTranslation()
+
+        _ = try await startedTranslation(cloud.text, 0)
+        XCTAssertNil(translator.request(0), "Nothing is translated on this Mac")
+    }
+
+    func testATranslationThatCantGoSaysWhyInItsColumn() async throws {
+        let noKey = ProviderConnections.noKey(for: .anthropic)
+        let (state, _) = try await makeCloudPanel { _ in .failure(noKey) }
+
+        state.showTranslation()
+
+        try await SearchTestSupport.waitUntil {
+            if case .failed(let error, _)? = state.translationColumn { return error == noKey }
+            return false
+        }
+        XCTAssertNil(state.shownQuestion)
+    }
+
+    func testTheColumnAsksBeforeATranslationGoesToACloudModelAndSendsItOnceAnswered() async throws {
+        let cloud = SendingImageTranslator()
+        let (state, preferences) = try await makeCloudPanel { .success($0 == .translate ? cloud : nil) }
+
+        state.showTranslation()
+
+        try await SearchTestSupport.waitUntil { state.shownQuestion != nil }
+        XCTAssertEqual(state.shownQuestion?.title, "Send this text to Anthropic?")
+        guard case .asking? = state.translationColumn else {
+            return XCTFail("Asking: \(String(describing: state.translationColumn))")
+        }
+        XCTAssertTrue(state.keepsAnswer, "Don't ask again starts on")
+        XCTAssertNil(cloud.text.request(0), "Nothing is sent before the person answers")
+
+        state.answerQuestionByDefault()
+
+        _ = try await startedTranslation(cloud.text, 0)
+        XCTAssertNil(state.shownQuestion)
+        XCTAssertFalse(preferences.needsAsking(before: .text, to: .anthropic), "The answer is kept")
+    }
+
+    func testAnAnswerSentWithDontAskAgainOffIsntKept() async throws {
+        let cloud = SendingImageTranslator()
+        let (state, preferences) = try await makeCloudPanel { .success($0 == .translate ? cloud : nil) }
+        state.showTranslation()
+        try await SearchTestSupport.waitUntil { state.shownQuestion != nil }
+
+        state.setKeepsAnswer(false)
+        XCTAssertFalse(state.keepsAnswer)
+        state.answerQuestion(send: true)
+
+        _ = try await startedTranslation(cloud.text, 0)
+        XCTAssertTrue(preferences.needsAsking(before: .text, to: .anthropic), "Asked again next time")
+    }
+
+    func testCancellingTheColumnsQuestionSendsNothing() async throws {
+        let cloud = SendingImageTranslator()
+        let (state, _) = try await makeCloudPanel { .success($0 == .translate ? cloud : nil) }
+        state.showTranslation()
+        try await SearchTestSupport.waitUntil { state.shownQuestion != nil }
+
+        state.answerQuestion(send: false)
+
+        XCTAssertNil(state.shownQuestion)
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertNil(cloud.text.request(0))
+    }
+
+    func testTextThatLooksLikeAKeyIsCancelledByDefault() async throws {
+        let cloud = SendingImageTranslator()
+        let key = "sk-" + "ant-api03-" + String(repeating: "q", count: 40)
+        let (state, _) = try await makeCloudPanel(text: { _ in "the key is " + key }) {
+            .success($0 == .translate ? cloud : nil)
+        }
+        state.showTranslation()
+        try await SearchTestSupport.waitUntil { state.shownQuestion != nil }
+        XCTAssertEqual(state.shownQuestion?.sendIsDefault, false)
+        XCTAssertFalse(state.keepsAnswer, "There is no answer to keep for this text")
+
+        state.answerQuestionByDefault()
+
+        XCTAssertNil(state.shownQuestion)
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertNil(cloud.text.request(0))
+    }
+
+    /// A panel over one image whose person's requests go to the engine `engine` gives each task, asking first as
+    /// Settings says, unless they answered already for the kinds of content in `answered`. A provider chosen in a With
+    /// menu gives the engine `chosen` does.
+    private func makeCloudImagePanel(answered: [SentContent] = [], kept: String? = nil,
+                                     choices: (@MainActor (DerivedTextOperation) -> [RequestEngineOption])? = nil,
+                                     chosen: (@MainActor (DerivedTextOperation, ProviderPreset.ID)
+                                         -> Result<any ChosenEngine, GenerationError>)? = nil,
+                                     engine: @escaping @MainActor (DerivedTextOperation)
+                                         -> Result<(any ChosenEngine)?, GenerationError>)
+        async throws -> (QuickAccessState, ScriptedRecognizer, CloudModelPreferences) {
+        let (consent, preferences) = try await makeConsent(answered: answered)
+        let (fixture, recognizer) = try await makeTextFixture(consent: consent)
+        var services = fixture.services
+        services.requestEngine = engine
+        services.engineChoices = choices
+        services.providerEngine = chosen
+        let cloudFixture = Fixture(harness: fixture.harness, board: fixture.board, services: services)
+        try await insert("Screenshot", types: [("public.png", try png(width: 40, height: 30))], at: 0,
+                         into: cloudFixture)
+        let state = QuickAccessState(services: { cloudFixture.services })
+        state.open()
+        try await settled(state)
+        if let kept {
+            let ref = try XCTUnwrap(state.selection.selection)
+            _ = try await DerivedTextStore(controller: cloudFixture.harness.controller).save(
+                GenerationSnapshot(phase: .finished(.completed), info: GenerationInfo(engine: "On this Mac"),
+                                   texts: [.main: kept]),
+                for: DerivedTextRequest(source: ref, operation: .extractText))
+            // Read with the card's details.
+            state.loadDetails(for: [ref], frameSize: CGSize(width: 200, height: 200))
+            try await SearchTestSupport.waitUntil { state.keptAnswered[.extractText]?.contains(ref) == true }
+        }
+        return (state, recognizer, preferences)
+    }
+
+    func testTheTextColumnAsksBeforeAnImageGoesToACloudModelAndEachRecognitionGoesThere() async throws {
+        let cloud = SendingImageTranslator()
+        let (state, recognizer, _) = try await makeCloudImagePanel { _ in .success(cloud) }
+
+        state.showTextInImage()
+
+        try await SearchTestSupport.waitUntil { state.shownQuestion != nil }
+        XCTAssertEqual(state.shownQuestion?.title, "Send this image to Anthropic?")
+        guard case .asking? = state.textColumn else {
+            return XCTFail("Asking: \(String(describing: state.textColumn))")
+        }
+        XCTAssertNil(cloud.recognizer.source(0))
+        state.answerQuestionByDefault()
+        try await SearchTestSupport.waitUntil { (cloud.recognizer.source(0)?.startCount ?? 0) > 0 }
+        XCTAssertNil(state.shownQuestion)
+
+        // Asked for again, it goes to the same engine, now without asking: the answer was kept.
+        state.extractText()
+
+        try await SearchTestSupport.waitUntil { (cloud.recognizer.source(1)?.startCount ?? 0) > 0 }
+        XCTAssertNil(recognizer.source(0), "Nothing is recognized on this Mac")
+    }
+
+    func testAnImagesTranslationGoesToTheEnginesSettingsChoseForBothTasks() async throws {
+        let cloud = SendingImageTranslator()
+        let (state, recognizer, _) = try await makeCloudImagePanel(answered: [.image]) { _ in .success(cloud) }
+
+        state.showTranslation()
+
+        // A cloud model reads the image, and the translator reads images too: one request reads and translates it.
+        _ = try await startedImageTranslation(cloud, 0)
+        XCTAssertNil(recognizer.source(0))
+    }
+
+    func testAnImagesTextAndItsTranslationGoEachToTheEngineChosenForIt() async throws {
+        let reader = SendingImageTranslator()
+        let translator = SendingImageTranslator()
+        let (state, _, _) = try await makeCloudImagePanel(answered: [.image]) {
+            .success($0 == .extractText ? reader : translator)
+        }
+
+        state.showTranslation()
+
+        // A cloud model reads the image, so the translator, which reads images, reads and translates it at once.
+        _ = try await startedImageTranslation(translator, 0)
+        XCTAssertNil(reader.imageRequest(0))
+        XCTAssertNil(reader.recognizer.source(0))
+    }
+
+    func testEachRequestIsGivenTheEngineAsItIsMade() async throws {
+        let cloud = SendingImageTranslator()
+        let noKey = ProviderConnections.noKey(for: .anthropic)
+        let asked = AskedCount()
+        let (state, _) = try await makeCloudPanel(answered: true) { _ in
+            asked.note()
+            // A key added between the two requests.
+            return asked.count == 1 ? .failure(noKey) : .success(cloud)
+        }
+        state.showTranslation()
+        try await SearchTestSupport.waitUntil {
+            if case .failed(let error, _)? = state.translationColumn { return error == noKey }
+            return false
+        }
+
+        state.translate()
+
+        _ = try await startedTranslation(cloud.text, 0)
+    }
+
+    func testLayingTheTextOutAnewAsksAgainForTheNewLayout() async throws {
+        let cloud = SendingImageTranslator()
+        let (state, _, preferences) = try await makeCloudImagePanel { _ in .success(cloud) }
+        state.showTextInImage()
+        try await SearchTestSupport.waitUntil { state.shownQuestion != nil }
+        let layout = state.isKeepLineBreaksOn
+        state.setKeepsAnswer(false)
+
+        state.toggleKeepLineBreaks()
+
+        try await SearchTestSupport.waitUntil { state.shownQuestion != nil }
+        XCTAssertFalse(state.keepsAnswer, "Asked again, Don't ask again stays as the person left it")
+        state.answerQuestionByDefault()
+        try await SearchTestSupport.waitUntil { (cloud.recognizer.source(0)?.startCount ?? 0) > 0 }
+        XCTAssertEqual(cloud.recognizer.layouts, [!layout], "Sent in the layout chosen while it was asked about")
+        XCTAssertTrue(preferences.needsAsking(before: .image, to: .anthropic), "Nothing was kept")
+    }
+
+    func testTheTextInAnImageGoesOnlyToTheEngineChosenForReadingIt() async throws {
+        let reader = SendingImageTranslator()
+        let translator = SendingImageTranslator()
+        let (state, recognizer, _) = try await makeCloudImagePanel(answered: [.image]) {
+            .success($0 == .extractText ? reader : translator)
+        }
+
+        state.showTextInImage()
+        try await SearchTestSupport.waitUntil { (reader.recognizer.source(0)?.startCount ?? 0) > 0 }
+        state.extractText()
+
+        try await SearchTestSupport.waitUntil { (reader.recognizer.source(1)?.startCount ?? 0) > 0 }
+        XCTAssertNil(translator.recognizer.source(0))
+        XCTAssertNil(recognizer.source(0))
+    }
+
+    func testAnImageReadOnThisMacIsTranslatedWithoutSendingTheImage() async throws {
+        let translator = SendingImageTranslator()
+        let (state, recognizer, _) = try await makeCloudImagePanel(answered: [.image]) {
+            .success($0 == .translate ? translator : nil)
+        }
+
+        state.showTranslation()
+
+        // This Mac reads the image first; only its text would go to the cloud model.
+        try await SearchTestSupport.waitUntil { (recognizer.source(0)?.startCount ?? 0) > 0 }
+        try await SearchTestSupport.waitUntil { state.translationColumn?.isRecognizingText == true }
+        XCTAssertEqual(state.translationColumnEngine, .onThisMac, "Named for where the text is read first")
+        XCTAssertNil(translator.imageRequest(0))
+        XCTAssertNil(translator.recognizer.source(0))
+    }
+
+    func testEachCardsQuestionKeepsItsOwnDontAskAgain() async throws {
+        let cloud = SendingImageTranslator()
+        let (state, _) = try await makeCloudPanel { .success($0 == .translate ? cloud : nil) }
+        state.showTranslation()
+        try await SearchTestSupport.waitUntil { state.shownQuestion != nil }
+        state.setKeepsAnswer(false)
+        let first = state.translationColumnRef
+
+        _ = state.moveSelection(by: 1)
+        state.showTranslation()
+        try await SearchTestSupport.waitUntil { state.shownQuestion != nil && state.translationColumnRef != first }
+
+        XCTAssertTrue(state.keepsAnswer, "Another card's question starts on")
+        _ = state.moveSelection(by: -1)
+        try await SearchTestSupport.waitUntil { state.translationColumnRef == first && state.shownQuestion != nil }
+        XCTAssertFalse(state.keepsAnswer, "The first card's stays as the person left it")
+    }
+
+    func testAQuestionUnderTheReviewCardIsntShownOrAnswered() async throws {
+        let fake = FakeDirectPasteSystem()
+        fake.front = .terminal
+        let cloud = SendingImageTranslator()
+        let (consent, _) = try await makeConsent(answered: [])
+        let (made, _) = try await makeTextFixture(system: fake.system, consent: consent)
+        var services = made.services
+        services.requestEngine = { .success($0 == .translate ? cloud : nil) }
+        let fixture = Fixture(harness: made.harness, board: made.board, services: services)
+        try await insert("gamma", body: Self.multiLine, at: 1, into: fixture)
+        let state = QuickAccessState(services: { fixture.services })
+        let events = PasteEvents(state)
+        state.open()
+        try await settled(state)
+        state.showTranslation()
+        try await SearchTestSupport.waitUntil { state.shownQuestion != nil }
+
+        // The clip itself is taken meanwhile, as a double-click takes it: a command opens the review card in the
+        // preview's place.
+        try await pressReturn(state)
+
+        XCTAssertNotNil(state.commandReview)
+        XCTAssertEqual(events.reviewChanges, 1)
+        XCTAssertNil(state.shownQuestion, "The question isn't on screen")
+        XCTAssertFalse(state.keepsAnswer)
+        state.answerQuestionByDefault()
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertNil(cloud.text.request(0), "Nothing is sent from under the review")
+    }
+
+    func testClosingThePanelPutsItsQuestionAway() async throws {
+        let cloud = SendingImageTranslator()
+        let (consent, _) = try await makeConsent(answered: [])
+        let (made, _) = try await makeTextFixture(consent: consent)
+        let derivedText = try XCTUnwrap(made.services.derivedText)
+        var services = made.services
+        services.requestEngine = { .success($0 == .translate ? cloud : nil) }
+        let fixture = Fixture(harness: made.harness, board: made.board, services: services)
+        try await insert("Quarterly plan", body: "The quarterly plan is due on Friday.", at: 1, into: fixture)
+        let state = QuickAccessState(services: { fixture.services })
+        state.open()
+        try await settled(state)
+        state.showTranslation()
+        try await SearchTestSupport.waitUntil { state.shownQuestion != nil }
+        let ref = try XCTUnwrap(state.translationColumnRef)
+
+        state.close()
+
+        XCTAssertNil(derivedText.question(for: ref, operation: .translate))
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertNil(cloud.text.request(0))
+    }
+
+    func testTheTranslationColumnNamesTheCloudModelThatMakesItsTranslation() async throws {
+        let cloud = SendingImageTranslator()
+        let (state, _) = try await makeCloudPanel(answered: true) { .success($0 == .translate ? cloud : nil) }
+        XCTAssertEqual(state.translationColumnEngine, .cloud("Claude Haiku 5.5"), "The model chosen, before asking")
+
+        state.showTranslation()
+
+        let source = try await startedTranslation(cloud.text, 0)
+        XCTAssertEqual(state.translationColumnEngine, .cloud("Claude Haiku 5.5"))
+        // Sent, it waits for the provider to take it.
+        try await SearchTestSupport.waitUntil {
+            guard case .translating(let snapshot, _)? = state.translationColumn else { return false }
+            return snapshot.phase == .waiting
+        }
+        let sending = try XCTUnwrap(state.translationColumn)
+        XCTAssertEqual(TranslationColumnWords.subtitle(for: sending, engine: state.translationColumnEngine),
+                       "Sending to Claude Haiku 5.5…")
+        // Taken, the model is at work, before its first text comes.
+        source.send(.started(GenerationInfo(engine: "Claude Haiku 5.5 (2026-10)", model: "claude-haiku-5-5")))
+        try await SearchTestSupport.waitUntil { state.translationColumnEngine == .cloud("Claude Haiku 5.5 (2026-10)") }
+        let taken = try XCTUnwrap(state.translationColumn)
+        XCTAssertEqual(TranslationColumnWords.subtitle(for: taken, engine: state.translationColumnEngine),
+                       "Translating with Claude Haiku 5.5 (2026-10)…")
+        source.send(.delta("Plan"))
+        try await SearchTestSupport.waitUntil {
+            guard case .translating(let snapshot, _)? = state.translationColumn else { return false }
+            return snapshot.hasText
+        }
+        let translating = try XCTUnwrap(state.translationColumn)
+        XCTAssertEqual(TranslationColumnWords.subtitle(for: translating, engine: state.translationColumnEngine),
+                       "Translating with Claude Haiku 5.5 (2026-10)…")
+        XCTAssertNil(state.translationColumnUsage, "Nothing is said of it until it is made")
+        source.send(.usage(GenerationUsage(inputTokens: 12_000, outputTokens: 1_800)), .finished(.completed))
+        try await SearchTestSupport.waitUntil { state.translationColumnResult != nil }
+        XCTAssertEqual(state.translationColumnEngine, .cloud("Claude Haiku 5.5 (2026-10)"), "As the result names it")
+        let made = try XCTUnwrap(state.translationColumn)
+        XCTAssertEqual(TranslationColumnWords.subtitle(for: made, engine: state.translationColumnEngine),
+                       "Translated with Claude Haiku 5.5 (2026-10)")
+        XCTAssertEqual(TranslationColumnWords.spokenTitle(engine: state.translationColumnEngine),
+                       "Translation, with Claude Haiku 5.5 (2026-10)")
+        // What it took, as the model reported it, priced as the list prices the model.
+        XCTAssertEqual(state.translationColumnUsage, "13,800 tokens, about $0.002")
+    }
+
+    func testATranslationThatWaitedForAnImageNoCloudModelCouldBeAskedToReadIsSaidToBeACloudModels() async throws {
+        let noKey = ProviderConnections.noKey(for: .anthropic)
+        let (state, recognizer, _) = try await makeCloudImagePanel {
+            $0 == .extractText ? .failure(noKey) : .success(nil)
+        }
+
+        state.showTranslation()
+
+        try await SearchTestSupport.waitUntil {
+            if case .failed? = state.translationColumn { true } else { false }
+        }
+        guard case .failed(let error, _)? = state.translationColumn else { return XCTFail("Not failed") }
+        XCTAssertEqual(error, noKey)
+        // The cloud model chosen to read the image couldn't be asked; nothing went anywhere, nor was read on this Mac.
+        XCTAssertEqual(state.translationColumnEngine, .cloud(nil))
+        XCTAssertNil(recognizer.source(0))
+    }
+
+    func testARequestNobodyCouldBeAskedAboutIsNamedForTheModelItWasFor() async throws {
+        let luna = SendingImageTranslator(model: CatalogModel(provider: .openAI, id: "gpt-6-luna",
+                                                               displayName: "GPT-6 Luna", outputLimit: 8_192))
+        let choice = ChosenForTask()
+        choice.engine = luna
+        let (state, _) = try await makeCloudPanel { .success($0 == .translate ? choice.engine : nil) }
+
+        // Only Anthropic's key is kept: nobody can be asked before the text goes to OpenAI, so nothing goes.
+        state.showTranslation()
+
+        try await SearchTestSupport.waitUntil {
+            if case .failed? = state.translationColumn { true } else { false }
+        }
+        choice.engine = nil
+        XCTAssertEqual(state.translationColumnEngine, .cloud("GPT-6 Luna"))
+        XCTAssertNil(luna.text.request(0))
+    }
+
+    func testUseOnThisMacTranslatesHereWhatACloudModelCouldntWhereThePersonIs() async throws {
+        let translator = ScriptedTranslator()
+        let cloud = SendingImageTranslator()
+        let (state, _) = try await makeCloudPanel(answered: true, translator: translator) {
+            .success($0 == .translate ? cloud : nil)
+        }
+        state.chooseTranslationLanguage("fr")
+        let region = GenerationError(kind: .regionUnavailable, message: "Anthropic isn't available in your region.")
+        try await startedTranslation(cloud.text, 0).end(throwing: region)
+        try await SearchTestSupport.waitUntil {
+            if case .failed? = state.translationColumn { true } else { false }
+        }
+
+        state.useOnThisMac()
+
+        // On this Mac, into the language asked for, and so are this text's translations while the panel is open;
+        // Settings still chooses the cloud model for other clips.
+        _ = try await startedTranslation(translator, 0)
+        XCTAssertTrue(translator.request(0)?.target.isSameLanguage(as: Locale.Language(identifier: "fr")) == true)
+        state.translate()
+        _ = try await startedTranslation(translator, 1)
+        XCTAssertNil(cloud.text.request(1))
+        state.moveSelection(by: 1)
+        state.showTranslation()
+        _ = try await startedTranslation(cloud.text, 1)
+    }
+
+    func testUseOnThisMacReadsAnImagesTextHereRatherThanSendingTheImageAgain() async throws {
+        let cloud = SendingImageTranslator()
+        let (state, recognizer, _) = try await makeCloudImagePanel(answered: [.image]) { _ in .success(cloud) }
+        state.showTranslation()
+        let region = GenerationError(kind: .regionUnavailable, message: "Anthropic isn't available in your region.")
+        try await startedImageTranslation(cloud, 0).end(throwing: region)
+        try await SearchTestSupport.waitUntil { state.translationColumn?.isFailed == true }
+
+        state.useOnThisMac()
+
+        // The image is read on this Mac first; nothing more goes to the cloud model, whatever Settings chooses.
+        _ = try await startedSource(recognizer, 0)
+        XCTAssertNil(cloud.imageRequest(1))
+        XCTAssertNil(cloud.recognizer.source(0))
+    }
+
+    func testUseOnThisMacReadsHereTheTextACloudModelCouldntWhereThePersonIs() async throws {
+        let cloud = SendingImageTranslator()
+        let (state, recognizer, _) = try await makeCloudImagePanel(answered: [.image]) {
+            .success($0 == .extractText ? cloud : nil)
+        }
+        state.showTextInImage()
+        let region = GenerationError(kind: .regionUnavailable, message: "Anthropic isn't available in your region.")
+        try await startedSource(cloud.recognizer, 0).end(throwing: region)
+        try await SearchTestSupport.waitUntil {
+            if case .failed? = state.textColumn { true } else { false }
+        }
+
+        state.useOnThisMac()
+
+        _ = try await startedSource(recognizer, 0)
+        XCTAssertNil(cloud.recognizer.source(1))
+    }
+
+    // MARK: Choosing an engine for one item
+
+    /// A provider chosen in a With menu: Anthropic's gives `cloud` for `operation`, and no other has a key.
+    private func anthropic(_ cloud: SendingImageTranslator, for operation: DerivedTextOperation)
+        -> @MainActor (DerivedTextOperation, ProviderPreset.ID) -> Result<any ChosenEngine, GenerationError> {
+        { asked, provider in
+            asked == operation && provider == .anthropic ? .success(cloud)
+                : .failure(ProviderConnections.noKey(for: provider))
+        }
+    }
+
+    private let overloaded = GenerationError(kind: .overloaded, message: "Anthropic is busy. Try again in a moment.")
+
+    func testExtractTextWithAProviderMakesTheImagesTextThereAgainAndTryAgainGoesThereToo() async throws {
+        let cloud = SendingImageTranslator()
+        let (state, recognizer, _) = try await makeCloudImagePanel(answered: [.image],
+                                                                    chosen: anthropic(cloud, for: .extractText)) { _ in
+            .success(nil)
+        }
+        state.showTextInImage()
+        try await startedSource(recognizer, 0).send(.started(GenerationInfo(engine: "On this Mac")),
+                                                    .delta("Quarterly plan"), .finished(.completed))
+        try await SearchTestSupport.waitUntil { state.textColumnResult != nil }
+        state.togglePreview()
+
+        // Chosen for the image, Anthropic's model makes its text again, in the column it opens.
+        state.extractText(with: .cloud(.anthropic))
+
+        XCTAssertNotNil(state.textColumnRef)
+        try await startedSource(cloud.recognizer, 0).end(throwing: overloaded)
+        try await SearchTestSupport.waitUntil { state.textColumn?.offersTryAgain == true }
+        // Trying again goes there too, whatever Settings chooses.
+        state.extractText()
+        _ = try await startedSource(cloud.recognizer, 1)
+        XCTAssertNil(recognizer.source(1), "Nothing more is recognized on this Mac")
+        // This Mac, chosen in turn, makes it here.
+        state.extractText(with: .onThisMac)
+        _ = try await startedSource(recognizer, 1)
+    }
+
+    func testTranslateWithAProviderTranslatesThereAndAnotherLanguageGoesThereToo() async throws {
+        let translator = ScriptedTranslator()
+        let cloud = SendingImageTranslator()
+        let (state, _) = try await makeCloudPanel(answered: true, translator: translator,
+                                                  chosen: anthropic(cloud, for: .translate)) { _ in .success(nil) }
+        let ref = try XCTUnwrap(state.selection.selectedRow?.ref)
+        state.extractText(with: .cloud(.anthropic))
+        XCTAssertFalse(state.isPreviewExpanded, "A text has no text in an image")
+
+        state.translate(with: .cloud(.anthropic))
+
+        XCTAssertEqual(state.translationColumnRef, ref)
+        _ = try await startedTranslation(cloud.text, 0)
+        // Another language for the same text goes there too, chosen from the language menu or asked for again.
+        state.chooseTranslationLanguage("fr")
+        _ = try await startedTranslation(cloud.text, 1)
+        state.translate(into: Locale.Language(identifier: "de"))
+        _ = try await startedTranslation(cloud.text, 2)
+        XCTAssertNil(translator.request(0), "Nothing is translated on this Mac")
+        // Another clip's goes where Settings chose.
+        state.moveSelection(by: 1)
+        state.showTranslation()
+        _ = try await startedTranslation(translator, 0)
+        XCTAssertNil(cloud.text.request(3))
+    }
+
+    func testAnEngineChosenForAClipIsForgottenAsThePanelOpensAgain() async throws {
+        let translator = ScriptedTranslator()
+        let cloud = SendingImageTranslator()
+        let (state, _) = try await makeCloudPanel(answered: true, translator: translator,
+                                                  chosen: anthropic(cloud, for: .translate)) { _ in .success(nil) }
+        state.translate(with: .cloud(.anthropic))
+        try await startedTranslation(cloud.text, 0).end(throwing: overloaded)
+        try await SearchTestSupport.waitUntil { state.translationColumn?.isFailed == true }
+
+        state.close()
+        state.open()
+        try await settled(state)
+        state.showTranslation()
+
+        _ = try await startedTranslation(translator, 0)
+        XCTAssertNil(cloud.text.request(1))
+    }
+
+    func testTranslateWithAProviderReadsAnImagesTextWhereSettingsChoseAndSendsOnlyTheText() async throws {
+        let cloud = SendingImageTranslator()
+        let (state, recognizer, _) = try await makeCloudImagePanel(answered: [.text],
+                                                                    chosen: anthropic(cloud, for: .translate)) { _ in
+            .success(nil)
+        }
+
+        state.translate(with: .cloud(.anthropic))
+
+        try await startedSource(recognizer, 0).send(.started(GenerationInfo(engine: "On this Mac")),
+                                                    .delta("Quarterly plan"), .finished(.completed))
+        _ = try await startedTranslation(cloud.text, 0)
+        XCTAssertNil(cloud.imageRequest(0), "The image stays here")
+        XCTAssertNil(cloud.recognizer.source(0))
+    }
+
+    func testAnImagesTextIsReadForItsTranslationWhereItsTextWasChosenToBeMade() async throws {
+        let cloud = SendingImageTranslator()
+        let (state, recognizer, _) = try await makeCloudImagePanel(answered: [.image],
+                                                                    chosen: anthropic(cloud, for: .extractText)) { _ in
+            .success(nil)
+        }
+        state.extractText(with: .cloud(.anthropic))
+        try await startedSource(cloud.recognizer, 0).end(throwing: overloaded)
+        try await SearchTestSupport.waitUntil { state.textColumn?.offersTryAgain == true }
+
+        state.showTranslation()
+
+        _ = try await startedSource(cloud.recognizer, 1)
+        XCTAssertNil(recognizer.source(0))
+    }
+
+    func testTheItemThatMakesARequestNamesTheCloudModelItGoesTo() async throws {
+        let cloud = SendingImageTranslator()
+        let options = [
+            RequestEngineOption(choice: .onThisMac, title: "On This Mac", isDefault: false),
+            RequestEngineOption(choice: .cloud(.anthropic), title: "Claude Haiku 5.5", isDefault: true),
+        ]
+        let (state, _) = try await makeCloudPanel(answered: true, choices: { $0 == .translate ? options : [] },
+                                                  chosen: anthropic(cloud, for: .translate)) {
+            .success($0 == .translate ? cloud : nil)
+        }
+        let row = try XCTUnwrap(state.selection.selectedRow)
+
+        XCTAssertEqual(state.engineOptions(for: .translate), options)
+        XCTAssertEqual(state.currentEngine(for: .translate, of: row.ref), .cloud(.anthropic))
+        XCTAssertEqual(state.requestDestination(for: .translate, of: row),
+                       RequestDestination(models: ["Claude Haiku 5.5"]))
+        XCTAssertEqual(state.requestDestination(for: .extractText, of: row), RequestDestination(), "Only this Mac")
+        // Chosen for one clip, this Mac makes its translations; another's still go where Settings chose.
+        state.translate(with: .onThisMac)
+        XCTAssertEqual(state.currentEngine(for: .translate, of: row.ref), .onThisMac)
+        XCTAssertEqual(state.requestDestination(for: .translate, of: row), RequestDestination())
+        state.moveSelection(by: 1)
+        XCTAssertEqual(state.requestDestination(for: .translate, of: state.selection.selectedRow),
+                       RequestDestination(models: ["Claude Haiku 5.5"]))
+    }
+
+    func testThePanelAsksWhetherThereIsAChoiceWithoutCountingTheEngines() async throws {
+        let options = [RequestEngineOption(choice: .onThisMac, title: "On This Mac", isDefault: true),
+                       RequestEngineOption(choice: .cloud(.anthropic), title: "Claude Haiku 5.5", isDefault: false)]
+        let (state, _) = try await makeCloudPanel(choices: { _ in options }, offers: { $0 == .translate }) { _ in
+            .success(nil)
+        }
+
+        XCTAssertTrue(state.offersEngineChoice(for: .translate))
+        XCTAssertFalse(state.offersEngineChoice(for: .extractText), "As it was told, without counting")
+    }
+
+    func testEachClipKeepsTheEngineChosenForIt() async throws {
+        let translator = ScriptedTranslator()
+        let cloud = SendingImageTranslator()
+        let settings = SendingImageTranslator()
+        let (state, _) = try await makeCloudPanel(answered: true, translator: translator,
+                                                  chosen: anthropic(cloud, for: .translate)) {
+            .success($0 == .translate ? settings : nil)
+        }
+        // The first clip is kept on this Mac, then another is sent to Anthropic's model.
+        state.translate(with: .onThisMac)
+        _ = try await startedTranslation(translator, 0)
+        state.moveSelection(by: 1)
+        state.translate(with: .cloud(.anthropic))
+        _ = try await startedTranslation(cloud.text, 0)
+
+        // Back on the first, another language is still made on this Mac, not where Settings sends translations.
+        state.moveSelection(by: -1)
+        state.chooseTranslationLanguage("fr")
+
+        _ = try await startedTranslation(translator, 1)
+        XCTAssertNil(settings.text.request(0))
+        // And the other clip still goes to the model chosen for it.
+        state.moveSelection(by: 1)
+        state.translate(into: Locale.Language(identifier: "de"))
+        _ = try await startedTranslation(cloud.text, 1)
+        XCTAssertNil(settings.text.request(0))
+    }
+
+    func testTranslatingAnImageOnThisMacReadsItHereWhereverItsTextWasChosenToBeMade() async throws {
+        let cloud = SendingImageTranslator()
+        let (state, recognizer, _) = try await makeCloudImagePanel(answered: [.image],
+                                                                    chosen: anthropic(cloud, for: .extractText)) { _ in
+            .success(nil)
+        }
+        state.extractText(with: .cloud(.anthropic))
+        try await startedSource(cloud.recognizer, 0).end(throwing: overloaded)
+        try await SearchTestSupport.waitUntil { state.textColumn?.offersTryAgain == true }
+
+        state.translate(with: .onThisMac)
+
+        _ = try await startedSource(recognizer, 0)
+        XCTAssertNil(cloud.recognizer.source(1), "The image stays on this Mac")
+    }
+
+    func testTranslatingAnImageNamesTheModelThatReadsItWhileItsTextIsUnknown() async throws {
+        let offered = OfferedEngines()
+        let haiku = RequestEngineOption(choice: .cloud(.anthropic), title: "Claude Haiku 5.5", isDefault: true,
+                                        readsImages: true)
+        offered.options[.extractText] = [RequestEngineOption(choice: .onThisMac, title: "On This Mac",
+                                                             isDefault: false), haiku]
+        offered.options[.translate] = [RequestEngineOption(choice: .onThisMac, title: "On This Mac", isDefault: true)]
+        let (state, recognizer, _) = try await makeCloudImagePanel(choices: { offered.options[$0] ?? [] }) { _ in
+            .success(nil)
+        }
+        let row = try XCTUnwrap(state.selection.selectedRow)
+
+        // Translated on this Mac, the image goes to the model that reads it first.
+        XCTAssertEqual(state.requestDestination(for: .translate, of: row),
+                       RequestDestination(models: ["Claude Haiku 5.5"]))
+        // Translated by a model that doesn't read images, it goes to both, the reader first.
+        let luna = RequestEngineOption(choice: .cloud(.openAI), title: "GPT-6 Luna", isDefault: true)
+        offered.options[.translate] = [luna]
+        XCTAssertEqual(state.requestDestination(for: .translate, of: row),
+                       RequestDestination(models: ["Claude Haiku 5.5", "GPT-6 Luna"]))
+        // One that reads images reads and translates it in one request.
+        offered.options[.translate] = [RequestEngineOption(choice: .cloud(.anthropic), title: "Claude Sonnet 5.5",
+                                                           isDefault: true, readsImages: true)]
+        XCTAssertEqual(state.requestDestination(for: .translate, of: row),
+                       RequestDestination(models: ["Claude Sonnet 5.5"]))
+        // Once its text is known, only the translator gets it.
+        offered.options[.translate] = [luna]
+        state.showTextInImage()
+        try await startedSource(recognizer, 0).send(.started(GenerationInfo(engine: "On this Mac")),
+                                                    .delta("Quarterly plan"), .finished(.completed))
+        try await SearchTestSupport.waitUntil { state.textColumnResult != nil }
+        XCTAssertEqual(state.requestDestination(for: .translate, of: row), RequestDestination(models: ["GPT-6 Luna"]))
+        // With this Mac chosen for its text, Extract Text names nothing.
+        state.extractText(with: .onThisMac)
+        XCTAssertEqual(state.requestDestination(for: .extractText, of: row), RequestDestination())
+    }
+
+    func testAnImageTranslatedOnThisMacNamesNothingAndOneThatCantGoSaysWhy() async throws {
+        let offered = OfferedEngines()
+        offered.options[.extractText] = [
+            RequestEngineOption(choice: .onThisMac, title: "On This Mac", isDefault: false),
+            RequestEngineOption(choice: .cloud(.anthropic), title: "Claude Haiku 5.5", isDefault: true),
+        ]
+        offered.options[.translate] = [
+            RequestEngineOption(choice: .onThisMac, title: "On This Mac", isDefault: false),
+            RequestEngineOption(choice: .cloud(.openAI), title: "OpenAI", isDefault: true,
+                                help: "Add an API key for OpenAI in Settings › AI."),
+        ]
+        let (state, _, _) = try await makeCloudImagePanel(choices: { offered.options[$0] ?? [] }) { _ in .success(nil) }
+        let row = try XCTUnwrap(state.selection.selectedRow)
+
+        // A translator that can't be reached ends the request before the image is read: it says why.
+        XCTAssertEqual(state.requestDestination(for: .translate, of: row),
+                       RequestDestination(models: ["OpenAI"],
+                                          unavailable: "Add an API key for OpenAI in Settings › AI."))
+        // A reader that can't be reached says why too, where the image would be read first.
+        offered.options[.extractText] = [
+            RequestEngineOption(choice: .onThisMac, title: "On This Mac", isDefault: false),
+            RequestEngineOption(choice: .cloud(.anthropic), title: "Anthropic", isDefault: true,
+                                help: "Choose which Anthropic model to use in Settings › AI."),
+        ]
+        offered.options[.translate] = [RequestEngineOption(choice: .onThisMac, title: "On This Mac", isDefault: true)]
+        XCTAssertEqual(state.requestDestination(for: .translate, of: row),
+                       RequestDestination(unavailable: "Choose which Anthropic model to use in Settings › AI."))
+        // Chosen to be translated on this Mac, the image is read here too: nothing is named.
+        offered.options[.extractText] = [
+            RequestEngineOption(choice: .onThisMac, title: "On This Mac", isDefault: false),
+            RequestEngineOption(choice: .cloud(.anthropic), title: "Claude Haiku 5.5", isDefault: true),
+        ]
+        state.translate(with: .onThisMac)
+        XCTAssertEqual(state.requestDestination(for: .translate, of: row), RequestDestination())
+    }
+
+    func testTranslatingAnImageWhoseTextWasKeptBeforeNamesOnlyTheTranslator() async throws {
+        let offered = OfferedEngines()
+        offered.options[.extractText] = [
+            RequestEngineOption(choice: .onThisMac, title: "On This Mac", isDefault: false),
+            RequestEngineOption(choice: .cloud(.anthropic), title: "Claude Haiku 5.5", isDefault: true),
+        ]
+        offered.options[.translate] = [RequestEngineOption(choice: .cloud(.openAI), title: "GPT-6 Luna",
+                                                           isDefault: true)]
+        let (state, _, _) = try await makeCloudImagePanel(kept: "Quarterly plan",
+                                                          choices: { offered.options[$0] ?? [] }) { _ in .success(nil) }
+
+        // Its text is translated as it was kept: the image isn't read again.
+        XCTAssertEqual(state.requestDestination(for: .translate, of: state.selection.selectedRow),
+                       RequestDestination(models: ["GPT-6 Luna"]))
+    }
+
+    func testATextNamesNoModelToReadIt() async throws {
+        let options: [DerivedTextOperation: [RequestEngineOption]] = [
+            .extractText: [RequestEngineOption(choice: .onThisMac, title: "On This Mac", isDefault: false),
+                           RequestEngineOption(choice: .cloud(.anthropic), title: "Claude Haiku 5.5", isDefault: true)],
+            .translate: [RequestEngineOption(choice: .onThisMac, title: "On This Mac", isDefault: true)],
+        ]
+        let (state, _) = try await makeCloudPanel(choices: { options[$0] ?? [] }) { _ in .success(nil) }
+
+        XCTAssertEqual(state.requestDestination(for: .translate, of: state.selection.selectedRow), RequestDestination())
+    }
+
+    func testAProviderChosenForAClipThatLostItsKeyIsStillNamedAndSaysWhy() async throws {
+        let cloud = SendingImageTranslator()
+        let offered = OfferedEngines()
+        offered.options[.translate] = [
+            RequestEngineOption(choice: .onThisMac, title: "On This Mac", isDefault: true),
+            RequestEngineOption(choice: .cloud(.anthropic), title: "Claude Haiku 5.5", isDefault: false),
+        ]
+        let (state, _) = try await makeCloudPanel(answered: true, choices: { offered.options[$0] ?? [] },
+                                                  chosen: { operation, provider in
+            offered.options[operation]?.contains { $0.choice == .cloud(provider) } == true ? .success(cloud)
+                : .failure(ProviderConnections.noKey(for: provider))
+        }) { _ in .success(nil) }
+        let row = try XCTUnwrap(state.selection.selectedRow)
+        state.translate(with: .cloud(.anthropic))
+        _ = try await startedTranslation(cloud.text, 0)
+
+        // Its key removed, Anthropic is offered no more; the clip's requests still go there, and the item says why
+        // they can't.
+        offered.options[.translate] = [RequestEngineOption(choice: .onThisMac, title: "On This Mac", isDefault: true)]
+
+        XCTAssertEqual(state.currentEngine(for: .translate, of: row.ref), .cloud(.anthropic))
+        XCTAssertEqual(state.requestDestination(for: .translate, of: row),
+                       RequestDestination(models: ["Anthropic"],
+                                          unavailable: "Add an API key for Anthropic in Settings › AI."))
+    }
+
+    func testTheModelsAnImagesTranslationNamesAreTheOnesItReaches() async throws {
+        let reader = SendingImageTranslator()
+        let translator = SendingImageTranslator(readsImages: false, model: CatalogModel(
+            provider: .anthropic, id: "claude-text-1", displayName: "Claude Text 1", outputLimit: 8_192))
+        let options: [DerivedTextOperation: [RequestEngineOption]] = [
+            .extractText: [RequestEngineOption(choice: .onThisMac, title: "On This Mac", isDefault: false),
+                           RequestEngineOption(choice: .cloud(.anthropic), title: "Claude Haiku 5.5", isDefault: true,
+                                               readsImages: true)],
+            .translate: [RequestEngineOption(choice: .onThisMac, title: "On This Mac", isDefault: false),
+                         RequestEngineOption(choice: .cloud(.anthropic), title: "Claude Text 1", isDefault: true)],
+        ]
+        let (state, recognizer, _) = try await makeCloudImagePanel(answered: [.image, .text],
+                                                                    choices: { options[$0] ?? [] }) {
+            .success($0 == .extractText ? reader : translator)
+        }
+        XCTAssertEqual(state.requestDestination(for: .translate, of: state.selection.selectedRow),
+                       RequestDestination(models: ["Claude Haiku 5.5", "Claude Text 1"]))
+
+        state.showTranslation()
+
+        // The image goes to the model that reads it, and only its text to the one that translates it.
+        try await startedSource(reader.recognizer, 0).send(.started(GenerationInfo(engine: "Claude Haiku 5.5")),
+                                                           .delta("Quarterly plan"), .finished(.completed))
+        _ = try await startedTranslation(translator.text, 0)
+        XCTAssertNil(translator.imageRequest(0))
+        XCTAssertNil(translator.recognizer.source(0))
+        XCTAssertNil(reader.imageRequest(0))
+        XCTAssertNil(recognizer.source(0), "Nothing is read on this Mac")
+    }
+
+    func testALayoutChosenWhileTheColumnReadsWhatWasKeptGoesWhereTheImagesTextIsMade() async throws {
+        let cloud = SendingImageTranslator()
+        let (state, recognizer, _) = try await makeCloudImagePanel(answered: [.image]) {
+            .success($0 == .extractText ? cloud : nil)
+        }
+        state.showTextInImage()
+        XCTAssertEqual(state.textColumn, .loading)
+
+        XCTAssertFalse(state.toggleKeepLineBreaks())
+
+        // The recognition asked for goes in the new layout, to the engine the image's text is made with.
+        _ = try await startedSource(cloud.recognizer, 0)
+        XCTAssertEqual(cloud.recognizer.layouts, [false])
+        XCTAssertNil(recognizer.source(0), "Nothing is recognized on this Mac")
+    }
+
+    func testAColumnThatOffersToTranslateNamesTheEngineChosenForTheClip() async throws {
+        let cloud = SendingImageTranslator()
+        let (state, _) = try await makeCloudPanel(chosen: anthropic(cloud, for: .translate)) { _ in .success(nil) }
+        state.translate(with: .cloud(.anthropic))
+        try await SearchTestSupport.waitUntil { state.shownQuestion != nil }
+
+        state.answerQuestion(send: false)
+
+        // Nothing was sent: the column offers to translate with the model chosen for the clip, as Translate would.
+        XCTAssertNil(cloud.text.request(0))
+        XCTAssertEqual(state.translationColumnEngine, .cloud("Claude Haiku 5.5"))
+    }
+
+    func testTheTextACloudModelReadInAnImageSaysWhatItTook() async throws {
+        let cloud = SendingImageTranslator()
+        let (state, _, _) = try await makeCloudImagePanel(answered: [.image]) {
+            .success($0 == .extractText ? cloud : nil)
+        }
+        state.showTextInImage()
+
+        try await startedSource(cloud.recognizer, 0).send(
+            .started(GenerationInfo(engine: "Claude Haiku 5.5", model: "claude-haiku-5-5")), .delta("Quarterly plan"),
+            .usage(GenerationUsage(inputTokens: 12_000, outputTokens: 1_800)), .finished(.completed))
+
+        try await SearchTestSupport.waitUntil { state.textColumnResult != nil }
+        XCTAssertEqual(state.textColumnUsage, "13,800 tokens, about $0.002")
+    }
+
+    func testAColumnWorkingOnThisMacSaysSo() async throws {
+        let translator = ScriptedTranslator()
+        let (state, _) = try await makeTranslationPanel(translator)
+
+        state.showTranslation()
+
+        try await startedTranslation(translator, 0).send(.started(GenerationInfo(engine: GenerationInfo.onThisMac)),
+                                                         .delta("翻译"))
+        try await SearchTestSupport.waitUntil { state.translationColumn?.isTranslating == true }
+        XCTAssertEqual(state.translationColumnEngine, .onThisMac)
+        let column = try XCTUnwrap(state.translationColumn)
+        XCTAssertEqual(TranslationColumnWords.subtitle(for: column, engine: state.translationColumnEngine),
+                       "Translating on this Mac…")
+    }
+
+    func testWhatThisMacMakesIsNamedSoWhateverSettingsChoosesNext() async throws {
+        let cloud = SendingImageTranslator()
+        let choice = ChosenForTask()
+        let (state, recognizer, _) = try await makeCloudImagePanel { _ in .success(choice.engine) }
+        state.showTextInImage()
+        let source = try await startedSource(recognizer, 0)
+
+        // Settings chooses a cloud model for the task while this Mac reads the image, before it says anything.
+        choice.engine = cloud
+
+        XCTAssertEqual(state.textColumnEngine, .onThisMac, "Named for what reads it")
+        source.send(.started(GenerationInfo(engine: GenerationInfo.onThisMac)), .finished(.completed))
+        try await SearchTestSupport.waitUntil { state.textColumn == .noText }
+        XCTAssertEqual(state.textColumnEngine, .onThisMac, "Named for what found no text")
+        XCTAssertEqual(TextColumnWords.subtitle(for: .noText, engine: state.textColumnEngine), "Recognized on this Mac")
+    }
+
+    func testAColumnWhoseRequestCantGoNamesNoModel() async throws {
+        let (state, _) = try await makeCloudPanel { _ in .failure(ProviderConnections.noKey(for: .anthropic)) }
+
+        XCTAssertEqual(state.translationColumnEngine, .cloud(nil))
+        XCTAssertEqual(TranslationColumnWords.subtitle(for: .notStarted, engine: .cloud(nil)), "With a cloud model")
+        XCTAssertEqual(ColumnEngine(named: GenerationInfo.onThisMac), .onThisMac)
+        XCTAssertEqual(ColumnEngine(named: nil), .onThisMac)
+        XCTAssertEqual(TextColumnWords.subtitle(for: .noText, engine: .onThisMac), "Recognized on this Mac")
+    }
+
+    func testAQuestionNamesTheModelItAsksAboutWhateverSettingsChoosesMeanwhile() async throws {
+        let haiku = SendingImageTranslator()
+        let sonnet = SendingImageTranslator(model: CatalogModel(
+            provider: .anthropic, id: "claude-sonnet-5-5", displayName: "Claude Sonnet 5.5", outputLimit: 8_192))
+        let choice = ChosenForTask()
+        choice.engine = haiku
+        let (state, _) = try await makeCloudPanel { .success($0 == .translate ? choice.engine : nil) }
+        state.showTranslation()
+        try await SearchTestSupport.waitUntil { state.shownQuestion != nil }
+
+        // Settings chooses another model for the task while the question waits.
+        choice.engine = sonnet
+
+        XCTAssertEqual(state.translationColumnEngine, .cloud("Claude Haiku 5.5"), "The model the question asks about")
+        state.answerQuestionByDefault()
+        _ = try await startedTranslation(haiku.text, 0)
+        XCTAssertEqual(state.translationColumnEngine, .cloud("Claude Haiku 5.5"))
+        XCTAssertNil(sonnet.text.request(0))
+    }
+
+    func testAnImageReadAndTranslatedInOneRequestIsNamedForTheModelItWentTo() async throws {
+        let reader = SendingImageTranslator(model: CatalogModel(
+            provider: .anthropic, id: "claude-sonnet-5-5", displayName: "Claude Sonnet 5.5", outputLimit: 8_192))
+        let cloud = SendingImageTranslator()
+        let readsImages = ChosenForTask()
+        let translates = ChosenForTask()
+        readsImages.engine = reader
+        translates.engine = cloud
+        let (state, _, _) = try await makeCloudImagePanel(answered: [.image]) {
+            .success($0 == .extractText ? readsImages.engine : translates.engine)
+        }
+        state.showTranslation()
+        // The translator reads images: the one request goes to it, and the model chosen to read images gets nothing.
+        let source = try await startedImageTranslation(cloud, 0)
+        XCTAssertNil(reader.recognizer.source(0))
+
+        // Settings chooses this Mac for both tasks while the request waits for the model to answer.
+        readsImages.engine = nil
+        translates.engine = nil
+
+        XCTAssertEqual(state.translationColumnEngine, .cloud("Claude Haiku 5.5"), "Named before the model answers")
+        source.end(throwing: GenerationError(kind: .keyRejected, message: "Anthropic didn't accept your API key."))
+        try await SearchTestSupport.waitUntil {
+            if case .failed? = state.translationColumn { true } else { false }
+        }
+        XCTAssertEqual(state.translationColumnEngine, .cloud("Claude Haiku 5.5"), "Named for the model that failed")
+    }
+
+    func testAColumnShowingWhatWasKeptNamesWhatMadeItWhateverSettingsChoosesNow() async throws {
+        let translator = ScriptedTranslator()
+        let (state, fixture) = try await makeTranslationPanel(translator)
+        let store = DerivedTextStore(controller: fixture.harness.controller)
+        let plan = try XCTUnwrap(state.selection.selectedRow?.ref)
+        let screenshot = try XCTUnwrap(state.selection.rows.first { $0.title == "Screenshot" }?.ref)
+        let claude = GenerationInfo(engine: "Claude Haiku 5.5", model: "claude-haiku-5-5")
+        _ = try await store.save(GenerationSnapshot(phase: .finished(.completed), info: claude,
+                                                    texts: [.main: "Le plan trimestriel est dû vendredi."]),
+                                 for: DerivedTextRequest(source: plan, operation: .translate, targetLanguage: "fr"))
+        _ = try await store.save(GenerationSnapshot(phase: .finished(.completed), info: claude,
+                                                    texts: [.main: "Quarterly plan"]),
+                                 for: DerivedTextRequest(source: screenshot, operation: .extractText,
+                                                         keepsLineBreaks: true))
+
+        // Settings chooses this Mac for both tasks.
+        state.showTranslation()
+
+        try await SearchTestSupport.waitUntil { state.translationColumnResult != nil }
+        XCTAssertEqual(state.translationColumnEngine, .cloud("Claude Haiku 5.5"))
+        let translated = try XCTUnwrap(state.translationColumn)
+        XCTAssertEqual(TranslationColumnWords.subtitle(for: translated, engine: state.translationColumnEngine),
+                       "Translated with Claude Haiku 5.5")
+        state.closeResultColumn()
+        XCTAssertEqual(state.moveSelection(by: 1), .moved)
+        XCTAssertEqual(state.selection.selectedRow?.ref, screenshot)
+        state.showTextInImage()
+        try await SearchTestSupport.waitUntil {
+            state.textColumn == .text("Quarterly plan", keepsLineBreaks: true, status: .complete)
+        }
+        XCTAssertEqual(state.textColumnEngine, .cloud("Claude Haiku 5.5"))
+        XCTAssertNil(translator.request(0), "Nothing is made again")
+    }
+
+    func testWhileAnImageIsReadInTheBackgroundItsColumnNamesWhereThePersonsRequestWouldGo() async throws {
+        let cloud = SendingImageTranslator()
+        let (consent, _) = try await makeConsent(answered: [.image])
+        let (made, recognizer) = try await makeTextFixture(consent: consent)
+        var services = made.services
+        services.requestEngine = { .success($0 == .extractText ? cloud : nil) }
+        let fixture = Fixture(harness: made.harness, board: made.board, services: services)
+        try await insert("Earlier", types: [("public.png", try png(width: 40, height: 30))], at: 1, into: fixture)
+        try await insert("Newer", types: [("public.png", try png(width: 30, height: 40))], at: 2, into: fixture)
+        let state = QuickAccessState(services: { fixture.services })
+        state.open()
+        try await settled(state)
+        let derivedText = try XCTUnwrap(fixture.services.derivedText)
+        let newer = try XCTUnwrap(state.selection.selectedRow?.ref)
+        // Read on this Mac in the background, as a copy is.
+        derivedText.extractAutomatically(newer, keepingLineBreaks: true)
+        try await startedSource(recognizer, 0).send(.started(GenerationInfo(engine: GenerationInfo.onThisMac)))
+        // The text column is open on the other image, and moves to this one while it is read in the background.
+        XCTAssertEqual(state.moveSelection(by: 1), .moved)
+        state.showTextInImage()
+        try await SearchTestSupport.waitUntil { (cloud.recognizer.source(0)?.startCount ?? 0) > 0 }
+        XCTAssertEqual(state.moveSelection(by: -1), .moved)
+        try await SearchTestSupport.waitUntil { state.textColumn == .notStarted }
+
+        // It offers to extract the text, which goes to the model Settings chose, taking over what this Mac reads.
+        XCTAssertEqual(state.textColumnEngine, .cloud("Claude Haiku 5.5"))
+    }
+
+    func testAFailedRetryLeavesWhatWasKeptNamedForWhatMadeIt() async throws {
+        let translator = ScriptedTranslator()
+        let (state, fixture) = try await makeTranslationPanel(translator)
+        let ref = try XCTUnwrap(state.selection.selectedRow?.ref)
+        _ = try await DerivedTextStore(controller: fixture.harness.controller).save(
+            GenerationSnapshot(phase: .finished(.completed),
+                               info: GenerationInfo(engine: "Claude Haiku 5.5", model: "claude-haiku-5-5"),
+                               texts: [.main: "Le plan trimestriel est dû vendredi."],
+                               usage: GenerationUsage(inputTokens: 12_000, outputTokens: 1_800)),
+            for: DerivedTextRequest(source: ref, operation: .translate, targetLanguage: "fr"))
+        state.showTranslation()
+        try await SearchTestSupport.waitUntil { state.translationColumnResult != nil }
+
+        // Translated into another language on this Mac, as Settings now chooses, which fails.
+        state.chooseTranslationLanguage("ja")
+        try await startedTranslation(translator, 0).end(throwing: GenerationError(
+            kind: .engineUnavailable, message: "This text couldn't be translated on this Mac."))
+        try await SearchTestSupport.waitUntil {
+            if case .failedAgain? = state.translationColumn { true } else { false }
+        }
+
+        // What was kept stays beside the failure, named for what made it, with what it took.
+        XCTAssertEqual(state.translationColumnEngine, .cloud("Claude Haiku 5.5"))
+        XCTAssertEqual(state.translationColumnUsage, "13,800 tokens, about $0.002")
+        let column = try XCTUnwrap(state.translationColumn)
+        XCTAssertEqual(TranslationColumnWords.subtitle(for: column, engine: state.translationColumnEngine),
+                       "Translated with Claude Haiku 5.5")
+    }
+
+    func testAnImageWithoutTextIsSaidToBeSoWhereItWasReadNotWhereItWouldBeTranslated() async throws {
+        let cloud = SendingImageTranslator()
+        let (state, recognizer, _) = try await makeCloudImagePanel { .success($0 == .translate ? cloud : nil) }
+        state.showTranslation()
+
+        // This Mac reads the image first, and finds no text: nothing goes to the cloud model.
+        try await startedSource(recognizer, 0).send(.started(GenerationInfo(engine: GenerationInfo.onThisMac)),
+                                                    .finished(.completed))
+        try await SearchTestSupport.waitUntil {
+            if case .noTextInImage? = state.translationColumn { true } else { false }
+        }
+
+        XCTAssertEqual(state.translationColumnEngine, .onThisMac)
+        XCTAssertNil(cloud.text.request(0))
+        XCTAssertNil(state.shownQuestion)
+
+        // Asked for in another language, the image known to have no text is said to have none, as this Mac found.
+        state.chooseTranslationLanguage("fr")
+
+        try await SearchTestSupport.waitUntil { state.translationColumn == .noTextInImage(into: "fr") }
+        XCTAssertEqual(state.translationColumnEngine, .onThisMac)
+        XCTAssertNil(cloud.text.request(0))
+    }
+
+    func testWhileAnImagesTextIsReadFirstTheColumnIsCalledByWhatIsToTranslateIt() async throws {
+        let cloud = SendingImageTranslator()
+        let (state, recognizer, _) = try await makeCloudImagePanel { .success($0 == .translate ? cloud : nil) }
+
+        state.showTranslation()
+
+        _ = try await startedSource(recognizer, 0)
+        try await SearchTestSupport.waitUntil { state.translationColumn?.isRecognizingText == true }
+        // The subtitle names what reads the text; VoiceOver hears the column called by what is to translate it.
+        XCTAssertEqual(state.translationColumnEngine, .onThisMac)
+        XCTAssertEqual(state.translationColumnTitleEngine, .cloud("Claude Haiku 5.5"))
+        XCTAssertEqual(TranslationColumnWords.spokenTitle(engine: state.translationColumnTitleEngine),
+                       "Translation, with Claude Haiku 5.5")
+    }
+
+    func testChoosingALanguageTranslatesWithTheEngineSettingsChose() async throws {
+        let translator = ScriptedTranslator()
+        let cloud = SendingImageTranslator()
+        let (state, _) = try await makeCloudPanel(answered: true, translator: translator) {
+            .success($0 == .translate ? cloud : nil)
+        }
+
+        state.chooseTranslationLanguage("fr")
+
+        _ = try await startedTranslation(cloud.text, 0)
+        XCTAssertTrue(cloud.text.request(0)?.target.isSameLanguage(as: Locale.Language(identifier: "fr")) == true)
+        XCTAssertNil(translator.request(0))
+    }
+
     func testShowingTheTranslationOpensItsColumnAndTranslatesOnce() async throws {
         let translator = ScriptedTranslator()
         let (state, _) = try await makeTranslationPanel(translator)
@@ -1520,7 +2984,7 @@ final class QuickAccessStateTests: XCTestCase {
         state.moveSelection(by: 1)
         XCTAssertEqual(state.selection.selectedRow?.title, "Older")
         let background = try await startedTranslation(translator, 1)
-        XCTAssertEqual(derivedText.job(for: older.ref, operation: .translate)?.priority, .automatic)
+        XCTAssertEqual(derivedText.job(for: older.ref, operation: .translate)?.priority, .viewed)
         XCTAssertNil(state.translationMark(for: older))
         background.send(.started(GenerationInfo(engine: "On this Mac")), .delta("季度报告"))
 
@@ -1684,6 +3148,64 @@ final class QuickAccessStateTests: XCTestCase {
         XCTAssertNil(translator.request(1))
     }
 
+    func testATranslationThePersonAsksForAndStopsIsntMadeInTheBackgroundAfter() async throws {
+        let translator = ScriptedTranslator()
+        translator.script(languages: ["en-US", "zh-Hans-CN", "fr-FR"])
+        let (fixture, _) = try await makeTextFixture(translator: translator, text: { _ in
+            "Le rapport trimestriel est attendu vendredi, avec les chiffres définitifs de chaque équipe."
+        })
+        try await insert("Note", body: "Synthetic French note.", at: 0, into: fixture)
+        let state = QuickAccessState(services: { fixture.services }, preferredLanguages: { ["zh-Hans-CN", "en-US"] })
+        state.translatesAutomatically = true
+        state.viewedTranslationDelay = .milliseconds(300)
+        state.open()
+        try await settled(state)
+
+        // ⌘T opens the column on the text and translates it, and the person stops it before any of it is made.
+        state.showTranslation()
+        _ = try await startedTranslation(translator, 0)
+        state.stopTranslation()
+
+        try await SearchTestSupport.waitUntil { state.translationColumn == .notStarted }
+        try await Task.sleep(for: .milliseconds(600))
+        XCTAssertNil(translator.request(1), "What the person stopped isn't translated in the background")
+    }
+
+    func testATranslationThePersonAsksForOnACardMovedToIsTheirsWhileItShows() async throws {
+        let translator = ScriptedTranslator()
+        let (state, _, _) = try await makeAutomaticTranslationPanel(translator, delay: .milliseconds(300))
+        state.moveSelection(by: 1)
+        try await SearchTestSupport.waitUntil { state.translationColumn == .notStarted }
+
+        // Before it is translated in the background, the person asks for its translation, then stops it.
+        state.translate()
+        _ = try await startedTranslation(translator, 1)
+        state.stopTranslation()
+
+        try await Task.sleep(for: .milliseconds(600))
+        XCTAssertNil(translator.request(2), "What the person stopped isn't translated in the background")
+    }
+
+    func testATranslationThePersonAsksForWhileTheCardIsCheckedIsTheirs() async throws {
+        let translator = ScriptedTranslator()
+        let (state, _, derivedText) = try await makeAutomaticTranslationPanel(translator)
+        let older = try XCTUnwrap(state.selection.rows.first { $0.title == "Older" })
+        // Moved to, the card is checked for translating in the background, which takes a moment.
+        translator.holdStatuses()
+        state.moveSelection(by: 1)
+        try await SearchTestSupport.waitUntil { translator.waitingForStatus == 1 }
+
+        // Meanwhile the person asks for its translation, and stops it.
+        state.translate()
+        _ = try await startedTranslation(translator, 1)
+        state.stopTranslation()
+        try await SearchTestSupport.waitUntil { derivedText.job(for: older.ref, operation: .translate) == nil }
+        translator.releaseStatuses()
+
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertNil(translator.request(2), "What was checked for the background stops with the person's asking")
+    }
+
     func testACardMovedToIsTranslatedOnlyWhereTranslateAutomaticallyIsOnAndNothingWasKept() async throws {
         let translator = ScriptedTranslator()
         let (state, fixture, _) = try await makeAutomaticTranslationPanel(translator, translatesAutomatically: false)
@@ -1723,7 +3245,7 @@ final class QuickAccessStateTests: XCTestCase {
         state.showTranslation()
         state.moveSelection(by: 1)
         _ = try await startedTranslation(translator, 2)
-        XCTAssertEqual(derivedText.job(for: older.ref, operation: .translate)?.priority, .automatic)
+        XCTAssertEqual(derivedText.job(for: older.ref, operation: .translate)?.priority, .viewed)
         state.close()
         try await SearchTestSupport.waitUntil { derivedText.job(for: older.ref, operation: .translate) == nil }
         XCTAssertNil(derivedText.outcome(for: older.ref, operation: .translate))
@@ -2281,6 +3803,141 @@ final class QuickAccessStateTests: XCTestCase {
         XCTAssertNil(TranslationTargets.code(of: " "))
     }
 
+    // MARK: Downloading languages
+
+    func testDownloadingTheLanguagesATranslationNeedsReadsTheMarksAgainAndTranslatesOnceTheyAreDownloaded() async throws {
+        let translator = ScriptedTranslator()
+        translator.script(languages: ["en-US", "zh-Hans-CN", "ja-JP"],
+                          statuses: [("en", "zh-Hans-CN", .needsDownload), ("en", "ja-JP", .needsDownload)])
+        let (state, _) = try await makeTranslationPanel(translator)
+        func note(_ code: String) -> TranslationLanguageMenu.Note? {
+            (state.translationLanguageMenu.preferred + state.translationLanguageMenu.others).first { $0.code == code }?
+                .note
+        }
+        let pair = TranslationPair(source: Locale.Language(identifier: "en"),
+                                   target: Locale.Language(identifier: "zh-Hans-CN"))
+        let missing = GenerationError(kind: .languageNotDownloaded,
+                                      message: "To translate from English to Chinese (Simplified) on this Mac, download both languages.",
+                                      pair: pair)
+        state.showTranslation()
+        try await startedTranslation(translator, 0).end(throwing: missing)
+        try await SearchTestSupport.waitUntil { state.translationColumn == .failed(missing, asked: "zh-Hans") }
+        state.readTranslationLanguages()
+        try await SearchTestSupport.waitUntil { note("zh-Hans") == .notDownloaded && note("ja") == .notDownloaded }
+
+        // Download… asks the system for the pair, through the engine that translates on this Mac.
+        XCTAssertEqual(state.translationColumn?.languagesToDownload, pair)
+        state.downloadLanguages(pair)
+        let download = try XCTUnwrap(state.languageDownload)
+        XCTAssertEqual(download.pair, pair)
+        XCTAssertEqual(download.configuration.source, pair.source)
+        XCTAssertEqual(download.configuration.target, pair.target)
+        XCTAssertNil(translator.request(1), "Nothing is translated while the system asks")
+        // The person downloads English and Chinese, and answers: what each language needs is read again, and the
+        // translation that needed them is made, as Try Again makes it.
+        translator.script(languages: ["en-US", "zh-Hans-CN", "ja-JP"], statuses: [("en", "ja-JP", .needsDownload)])
+        state.languageDownloadEnded(download)
+
+        XCTAssertNil(state.languageDownload)
+        _ = try await startedTranslation(translator, 1)
+        XCTAssertEqual(translator.request(1)?.target, Locale.Language(identifier: "zh-Hans-CN"))
+        try await SearchTestSupport.waitUntil { note("zh-Hans") == nil && note("ja") == .notDownloaded }
+    }
+
+    func testAnAnswerThatLeavesTheLanguagesNotDownloadedTranslatesNothingAndOnlyTheRequestUnderWayEnds() async throws {
+        let translator = ScriptedTranslator()
+        translator.script(languages: ["en-US", "zh-Hans-CN"], statuses: [("en", "zh-Hans-CN", .needsDownload)])
+        let (state, _) = try await makeTranslationPanel(translator)
+        let pair = TranslationPair(source: Locale.Language(identifier: "en"),
+                                   target: Locale.Language(identifier: "zh-Hans-CN"))
+        let missing = GenerationError(kind: .languageNotDownloaded,
+                                      message: "To translate from English to Chinese (Simplified) on this Mac, download both languages.",
+                                      pair: pair)
+        state.showTranslation()
+        try await startedTranslation(translator, 0).end(throwing: missing)
+        try await SearchTestSupport.waitUntil { state.translationColumn == .failed(missing, asked: "zh-Hans") }
+
+        // Done without downloading, or downloading still in the background: the pair needs them still.
+        state.downloadLanguages(pair)
+        state.languageDownloadEnded(try XCTUnwrap(state.languageDownload))
+        await state.checkingDownloadedPair?.value
+        XCTAssertNil(translator.request(1), "Nothing is translated before the languages are downloaded")
+        XCTAssertEqual(state.translationColumn, .failed(missing, asked: "zh-Hans"))
+
+        // Asked again for the same pair, the system asks again: the request replaces the one before, which, answered
+        // after, does nothing.
+        state.downloadLanguages(pair)
+        let first = try XCTUnwrap(state.languageDownload)
+        state.downloadLanguages(pair)
+        let second = try XCTUnwrap(state.languageDownload)
+        XCTAssertFalse(first === second)
+        XCTAssertNotEqual(first.configuration, second.configuration, "The system is asked again for the same pair")
+        XCTAssertEqual(second.pair, pair)
+        translator.script(languages: ["en-US", "zh-Hans-CN"])
+        let checked = state.checkingDownloadedPair
+        state.languageDownloadEnded(first)
+        XCTAssertTrue(state.languageDownload === second, "Only the request under way ends")
+        XCTAssertTrue(state.checkingDownloadedPair == checked, "Nothing is checked for a request that was replaced")
+
+        state.languageDownloadEnded(second)
+        _ = try await startedTranslation(translator, 1)
+    }
+
+    func testAnAnswerForAnotherClipALanguageNoLongerShownOrAClosedPanelTranslatesNothing() async throws {
+        let translator = ScriptedTranslator()
+        translator.script(languages: ["en-US", "zh-Hans-CN", "ja-JP"],
+                          statuses: [("en", "zh-Hans-CN", .needsDownload), ("en", "ja-JP", .needsDownload)])
+        let (state, _) = try await makeTranslationPanel(translator)
+        let chinese = TranslationPair(source: Locale.Language(identifier: "en"),
+                                      target: Locale.Language(identifier: "zh-Hans-CN"))
+        let japanese = TranslationPair(source: Locale.Language(identifier: "en"),
+                                       target: Locale.Language(identifier: "ja-JP"))
+        func missing(_ pair: TranslationPair) -> GenerationError {
+            GenerationError(kind: .languageNotDownloaded,
+                            message: "To translate from English to \(pair.target.displayName) on this Mac, download both languages.",
+                            pair: pair)
+        }
+        state.showTranslation()
+        try await startedTranslation(translator, 0).end(throwing: missing(chinese))
+        try await SearchTestSupport.waitUntil { state.translationColumn == .failed(missing(chinese), asked: "zh-Hans") }
+
+        // The column asked for Chinese, then failed for Japanese: the answer about Chinese isn't for what it says now.
+        state.downloadLanguages(chinese)
+        let forChinese = try XCTUnwrap(state.languageDownload)
+        state.translate(into: Locale.Language(identifier: "ja"))
+        try await startedTranslation(translator, 1).end(throwing: missing(japanese))
+        try await SearchTestSupport.waitUntil { state.translationColumn == .failed(missing(japanese), asked: "ja") }
+        translator.script(languages: ["en-US", "zh-Hans-CN", "ja-JP"], statuses: [("en", "ja-JP", .needsDownload)])
+        state.languageDownloadEnded(forChinese)
+        await state.checkingDownloadedPair?.value
+        XCTAssertNil(translator.request(2), "Nothing is translated for another language")
+
+        // Asked for one clip, answered while the column shows another that needs the same languages: nothing is
+        // translated for it.
+        state.downloadLanguages(japanese)
+        let forQuarterlyPlan = try XCTUnwrap(state.languageDownload)
+        state.moveSelection(by: 2)
+        XCTAssertEqual(state.selection.selectedRow?.title, "Notes")
+        try await SearchTestSupport.waitUntil { state.translationColumn == .notStarted }
+        state.translate(into: Locale.Language(identifier: "ja"))
+        try await startedTranslation(translator, 2).end(throwing: missing(japanese))
+        try await SearchTestSupport.waitUntil { state.translationColumn == .failed(missing(japanese), asked: "ja") }
+        translator.script(languages: ["en-US", "zh-Hans-CN", "ja-JP"])
+        state.languageDownloadEnded(forQuarterlyPlan)
+        await state.checkingDownloadedPair?.value
+        XCTAssertNil(translator.request(3), "Nothing is translated for another clip")
+
+        // Closed while the system asks: the request stays for the sheet, and its answer reads and translates nothing.
+        state.downloadLanguages(japanese)
+        let closed = try XCTUnwrap(state.languageDownload)
+        state.close()
+        XCTAssertTrue(state.languageDownload === closed, "The system's sheet may outlive the panel")
+        state.languageDownloadEnded(closed)
+        XCTAssertNil(state.languageDownload)
+        XCTAssertNil(state.checkingDownloadedPair, "A closed panel reads its marks again as it opens")
+        XCTAssertNil(translator.request(3))
+    }
+
     // MARK: Translation languages
 
     func testTheLanguageMenuReadsWhatTranslatingNeedsAgainEachTimeThePanelOpens() async throws {
@@ -2622,7 +4279,9 @@ final class QuickAccessStateTests: XCTestCase {
         XCTAssertNil(state.textColumnResult)
         XCTAssertNil(state.textMark(for: row))
         let store = DerivedTextStore(controller: fixture.harness.controller)
-        try await SearchTestSupport.waitUntil { try await store.result(for: row.ref, operation: .extractText) == nil }
+        try await SearchTestSupport.waitUntil {
+            try await store.result(for: row.ref, operation: .extractText)?.text == ""
+        }
     }
 
     func testTheTextAskedForIsRecognizedOnceWhereverTheSelectionGoes() async throws {
@@ -2662,6 +4321,57 @@ final class QuickAccessStateTests: XCTestCase {
         state.showTextInImage()
 
         _ = try await startedSource(recognizer, 1)
+    }
+
+    func testTryingAgainWaitsAsLongAsTheProviderAskedAndOnlyForIt() async throws {
+        let clock = TestClock(Date(timeIntervalSinceReferenceDate: 800_000_000))
+        let cloud = SendingImageTranslator()
+        let (state, _) = try await makeCloudPanel(answered: true, now: { clock.now }) {
+            .success($0 == .translate ? cloud : nil)
+        }
+        state.showTranslation()
+        XCTAssertNil(state.tooSoonToTranslate(into: nil), "Nothing has failed")
+        try await startedTranslation(cloud.text, 0).end(throwing: ProviderStream.rateLimited(retryAfter: .seconds(20),
+                                                                                              by: .anthropic))
+        try await SearchTestSupport.waitUntil { state.translationColumn?.isFailed == true }
+
+        XCTAssertEqual(state.tooSoonToTranslate(into: nil), .seconds(20))
+        XCTAssertEqual(state.tooSoonToTryAgain(.translate), .seconds(20))
+        XCTAssertNil(state.tooSoonToTryAgain(.extractText), "Only the task that failed waits")
+        // With the provider that asked to wait, it waits; with this Mac, or another provider, it goes.
+        XCTAssertEqual(state.tooSoon(.translate, choosing: .cloud(.anthropic)), .seconds(20))
+        XCTAssertNil(state.tooSoon(.translate, choosing: .onThisMac))
+        XCTAssertNil(state.tooSoon(.translate, choosing: .cloud(.openAI)))
+        state.closeResultColumn()
+        XCTAssertEqual(state.tooSoonToTranslate(into: nil), .seconds(20), "Whether or not the column shows it")
+        clock.now += 19.5
+        XCTAssertEqual(state.tooSoonToTranslate(into: nil), .seconds(1))
+        clock.now += 0.5
+        XCTAssertNil(state.tooSoonToTranslate(into: nil), "Once it may help, Try Again tries again")
+    }
+
+    func testClearingSavedResultsReadsTheColumnAgain() async throws {
+        let (fixture, _) = try await makeTextFixture()
+        try await insert("Screenshot", types: [("public.png", try png(width: 40, height: 30))], at: 1, into: fixture)
+        let state = QuickAccessState(services: { fixture.services })
+        state.open()
+        try await settled(state)
+        let image = try XCTUnwrap(state.selection.selectedRow?.ref)
+        let store = DerivedTextStore(controller: fixture.harness.controller)
+        _ = try await store.save(GenerationSnapshot(phase: .finished(.completed),
+                                                    info: GenerationInfo(engine: "On this Mac", model: "test"),
+                                                    texts: [.main: "Kept notes"]),
+                                 for: DerivedTextRequest(source: image, operation: .extractText, keepsLineBreaks: true))
+        state.showTextInImage()
+        try await SearchTestSupport.waitUntil {
+            if case .text("Kept notes", _, _)? = state.textColumn { true } else { false }
+        }
+        _ = try await store.removeAll()
+        fixture.services.derivedText?.forgetSavedResults()
+
+        state.savedResultsCleared()
+
+        try await SearchTestSupport.waitUntil { state.textColumn == .notStarted }
     }
 
     func testARecognitionWaitingOnTheStoreCanBeStopped() async throws {
@@ -2991,7 +4701,10 @@ final class QuickAccessStateTests: XCTestCase {
         state.select(try XCTUnwrap(rows.first { $0.title == "Kept" }?.id))
         state.extractText()
         try await startedSource(recognizer, 4).end(throwing: failure)
-        try await SearchTestSupport.waitUntil { state.textColumn?.isFailed == true }
+        try await SearchTestSupport.waitUntil {
+            if case .failedAgain? = state.textColumn { return true }
+            return false
+        }
         XCTAssertEqual(mark("Kept"), .hasText)
         state.close()
         state.open()
@@ -3031,16 +4744,21 @@ final class QuickAccessStateTests: XCTestCase {
     func testTheColumnSaysWhatItIsDoingAndHowMuchItFound() {
         let queued = GenerationSnapshot(phase: .queued, info: nil)
         let running = GenerationSnapshot(phase: .waiting, info: GenerationInfo(engine: "On this Mac"))
-        XCTAssertEqual(TextColumnWords.subtitle(for: .recognizing(queued)), "Waiting to recognize on this Mac…")
-        XCTAssertEqual(TextColumnWords.subtitle(for: .recognizing(running)), "Recognizing on this Mac…")
+        XCTAssertEqual(TextColumnWords.subtitle(for: .recognizing(queued), engine: .onThisMac),
+                       "Waiting to recognize on this Mac…")
+        XCTAssertEqual(TextColumnWords.subtitle(for: .recognizing(running), engine: .onThisMac),
+                       "Recognizing on this Mac…")
         XCTAssertEqual(TextColumnWords.subtitle(for: .text("One\nTwo\n\nThree", keepsLineBreaks: true,
-                                                           status: .complete)),
+                                                           status: .complete), engine: .onThisMac),
                        "Recognized on this Mac, 3 lines")
         XCTAssertEqual(TextColumnWords.subtitle(for: .text("One two\n\nThree", keepsLineBreaks: false,
-                                                           status: .complete)),
+                                                           status: .complete), engine: .onThisMac),
                        "Recognized on this Mac, 2 paragraphs")
-        XCTAssertEqual(TextColumnWords.subtitle(for: .unsaved("One", keepsLineBreaks: false)),
+        XCTAssertEqual(TextColumnWords.subtitle(for: .unsaved("One", keepsLineBreaks: false), engine: .onThisMac),
                        "Recognized on this Mac, 1 paragraph")
+        XCTAssertEqual(TextColumnWords.subtitle(for: .text("One", keepsLineBreaks: true, status: .complete),
+                                                engine: .cloud("Claude Haiku 5.5")),
+                       "Recognized with Claude Haiku 5.5, 1 line")
         XCTAssertEqual(TextColumnWords.recognizing(pixelSize: CGSize(width: 2880, height: 1800)),
                        "Recognizing text in a \(2880.formatted()) × \(1800.formatted()) image…")
         for size in [CGSize(width: CGFloat.nan, height: 10), CGSize(width: CGFloat.infinity, height: 10),
@@ -3578,7 +5296,7 @@ final class QuickAccessStateTests: XCTestCase {
 
     // MARK: The frequent wing
 
-    func testOpeningListsTheFrequentWingBeforeTheRecentClips() async throws {
+    func testAClipUsedFromKeeptideComesBeforeTheClipsCopiedEarlierAndShowsWhenItWasUsed() async throws {
         let fixture = try makeFixture()
         let copyBase = Date().addingTimeInterval(-3_600)
         var clips: [ItemValue] = []
@@ -3742,7 +5460,9 @@ final class QuickAccessStateTests: XCTestCase {
         try await settled(state)
 
         let calls = await usage.calls
+        let recentCalls = await usage.recentCalls
         XCTAssertEqual(calls, 1, "The read was asked for, and failed")
+        XCTAssertEqual(recentCalls, 1, "The clips used last were asked for, and the read failed")
         XCTAssertEqual(state.selection.rows.map(\.title), ["c3", "c2", "c1", "c0"])
         XCTAssertEqual(state.phase, .results)
     }
@@ -3776,12 +5496,16 @@ final class QuickAccessStateTests: XCTestCase {
         try await settled(state)
         calls = await usage.calls
         XCTAssertEqual(calls.count, 1)
+        var recentLimits = await usage.recentLimits
+        XCTAssertEqual(recentLimits, [QuickAccessState.recentLimit], "The clips used last are read once per opening")
 
         state.close()
         state.open(frequentWingFirstScreen: 3)
         try await settled(state)
         calls = await usage.calls
         XCTAssertEqual(calls.count, 2)
+        recentLimits = await usage.recentLimits
+        XCTAssertEqual(recentLimits, [QuickAccessState.recentLimit, QuickAccessState.recentLimit])
     }
 
     func testFilterPagingCountsOnlyTheRecentRows() async throws {
@@ -4759,9 +6483,12 @@ final class QuickAccessStateTests: XCTestCase {
     /// when the library has since become another, nothing it makes is kept.
     private func makeTextFixture(keepsUnderAnotherGeneration: Bool = false,
                                  translator: ScriptedTranslator = ScriptedTranslator(),
-                                 text: @escaping @Sendable (ContentRef) async throws -> String = { _ in "Synthetic text" })
+                                 text: @escaping @Sendable (ContentRef) async throws -> String
+                                     = { _ in "Synthetic text" },
+                                 system: DirectPasteSystem = .unavailable, consent: SendConsent? = nil,
+                                 now: @escaping () -> Date = { Date() })
         async throws -> (Fixture, ScriptedRecognizer) {
-        var fixture = try makeFixture()
+        var fixture = try makeFixture(system: system)
         let recognizer = ScriptedRecognizer()
         let controller = fixture.harness.controller
         let current = try await controller.identity()
@@ -4770,7 +6497,7 @@ final class QuickAccessStateTests: XCTestCase {
         let derivedText = DerivedTextCoordinator(
             store: DerivedTextStore(controller: controller), identity: identity,
             recognizer: recognizer, translator: translator, preferredLanguages: { ["zh-Hans-CN", "en-US"] },
-            image: { _ in throw PreviewLoadError.couldNotDecodeImage }, text: text)
+            image: { _ in throw PreviewLoadError.couldNotDecodeImage }, text: text, consent: consent, now: now)
         addTeardownBlock { await derivedText.stopAndDrain() }
         var services = fixture.services
         services.derivedText = derivedText
@@ -4980,12 +6707,18 @@ private struct SearchFailingAfterItsPages: QuickAccessSearch {
     }
 }
 
-/// A read of the frequent clips that always fails, and counts how often it was asked.
+/// Reads of the frequent clips and of the clips used last that always fail, and count how often each was asked.
 private actor FailingUsage: QuickAccessUsage {
     private(set) var calls = 0
+    private(set) var recentCalls = 0
 
     func frequent(minimumCount: Int64, since: Date, limit: Int) async throws -> [UsageSummary] {
         calls += 1
+        throw StoreError.closed
+    }
+
+    func recentlyUsed(limit: Int) async throws -> [UsageSummary] {
+        recentCalls += 1
         throw StoreError.closed
     }
 }
@@ -4999,9 +6732,16 @@ private actor RecordingUsage: QuickAccessUsage {
     }
 
     private(set) var calls: [Call] = []
+    /// The limit of each read of the clips used last.
+    private(set) var recentLimits: [Int] = []
 
     func frequent(minimumCount: Int64, since: Date, limit: Int) async throws -> [UsageSummary] {
         calls.append(Call(minimumCount: minimumCount, since: since, limit: limit))
+        return []
+    }
+
+    func recentlyUsed(limit: Int) async throws -> [UsageSummary] {
+        recentLimits.append(limit)
         return []
     }
 }
@@ -5024,6 +6764,10 @@ private actor HeldUsage: QuickAccessUsage {
 
     func reply(_ replies: [[UsageSummary]]) {
         self.replies = replies
+    }
+
+    func recentlyUsed(limit: Int) async throws -> [UsageSummary] {
+        []
     }
 
     func frequent(minimumCount: Int64, since: Date, limit: Int) async throws -> [UsageSummary] {
@@ -5172,4 +6916,28 @@ private final class ObservedChange: @unchecked Sendable {
     var happened: Bool { lock.withLock { changed } }
 
     func mark() { lock.withLock { changed = true } }
+}
+
+/// How many times something was asked for, from any thread.
+private final class AskedCount: @unchecked Sendable {
+    private let lock = NSLock()
+    private var asked = 0
+
+    func note() {
+        lock.withLock { asked += 1 }
+    }
+
+    var count: Int { lock.withLock { asked } }
+}
+
+/// The engine Settings › AI gives a task, which a test changes as a person would.
+@MainActor
+private final class ChosenForTask {
+    var engine: (any ChosenEngine)?
+}
+
+/// The engines With menus offer each task, which a test changes as a person would change Settings › AI.
+@MainActor
+private final class OfferedEngines {
+    var options: [DerivedTextOperation: [RequestEngineOption]] = [:]
 }

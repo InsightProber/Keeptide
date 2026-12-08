@@ -28,6 +28,8 @@ struct QuickAccessBandView: View {
         let copyText: (String) -> Void
         /// Where the translation's title is, in the band, as it is laid out: the language menu opens below it.
         var languageTitleMoved: (CGRect) -> Void = { _ in }
+        /// Where the result column's subtitle is, while it is the menu of engines: the menu opens below it.
+        var engineSubtitleMoved: (CGRect) -> Void = { _ in }
     }
 
     let layout: Layout
@@ -58,6 +60,9 @@ struct QuickAccessBandView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+        // The system asks to download the languages a translation needs in a sheet over the panel, which stays open
+        // while the sheet has the keys.
+        .languageDownload(state.languageDownload) { [state] in state.languageDownloadEnded($0) }
     }
 
     // MARK: Band
@@ -245,8 +250,11 @@ struct QuickAccessBandView: View {
         let applicationName = selectedRow?.sourceApp.flatMap(applicationNames.name(for:))
         if let ref = state.textColumnRef, let column = state.textColumn {
             QuickAccessSplitPreview(preview: state.preview, applicationName: applicationName, column: column, ref: ref,
-                                    isJustMade: state.isTextColumnJustMade, onCommand: actions.previewCommand,
-                                    onCopy: actions.copyText)
+                                    isJustMade: state.isTextColumnJustMade, keepsAnswer: state.keepsAnswer,
+                                    engine: state.textColumnEngine, usage: state.textColumnUsage,
+                                    onCommand: actions.previewCommand, onCopy: actions.copyText,
+                                    choosesEngine: state.offersEngineChoice(for: .extractText),
+                                    onEngineSubtitleMoved: actions.engineSubtitleMoved)
         } else if let ref = state.translationColumnRef, let column = state.translationColumn {
             let asked = column.askedLanguage.map(Locale.Language.init(identifier:)) ?? state.translationTarget
             QuickAccessTranslationSplit(original: state.translationOriginal, preview: state.preview,
@@ -254,8 +262,13 @@ struct QuickAccessBandView: View {
                                         target: state.translationTarget,
                                         nextTarget: state.translationTarget(after: asked), ref: ref,
                                         isJustMade: state.isTranslationColumnJustMade,
+                                        keepsAnswer: state.keepsAnswer, engine: state.translationColumnEngine,
+                                        titleEngine: state.translationColumnTitleEngine,
+                                        usage: state.translationColumnUsage,
                                         onCommand: actions.previewCommand, onCopy: actions.copyText,
-                                        onLanguageTitleMoved: actions.languageTitleMoved)
+                                        onLanguageTitleMoved: actions.languageTitleMoved,
+                                        choosesEngine: state.offersEngineChoice(for: .translate),
+                                        onEngineSubtitleMoved: actions.engineSubtitleMoved)
         } else {
             QuickAccessPreviewView(preview: state.preview,
                                    applicationName: applicationName,
@@ -678,7 +691,7 @@ final class QuickAccessGlowView: NSView {
     /// The two lights a crossfade passes between: the one shown, and the one going. One that has gone is hidden.
     private let lights = [QuickAccessGlowLight(), QuickAccessGlowLight()]
     private var shown = 0
-    /// Counts moves so each spring has its own key and adds to one still running.
+    /// Counts the moves of a light, so that each slide adds to those still running.
     private var moves = 0
     private let outline = CAShapeLayer()
 
@@ -708,7 +721,8 @@ final class QuickAccessGlowView: NSView {
     override func accessibilityChildren() -> [Any]? { [] }
 
     /// Shows `glow`, or no light for nil. The light behind another row, or in another colour, takes over from the last
-    /// one by a crossfade; the same light only moves, sliding with its card when motion is shown.
+    /// one by a crossfade; the same light only moves, sliding with its card where slides are shown, as when a click's
+    /// hold on the strip ends.
     func show(_ glow: QuickAccessGlow?) {
         guard glow != self.glow else { return }
         let previous = self.glow
@@ -719,6 +733,7 @@ final class QuickAccessGlowView: NSView {
             place(light)
             let shift = from - light.frame.midX
             if shift != 0, !light.isHidden, window?.isVisible == true, !reducesMotion(), let layer = light.layer {
+                // Each move adds to any still running, so the light never jumps.
                 moves += 1
                 layer.add(QuickAccessStripView.spring("position.x", from: shift), forKey: "glow.move.\(moves)")
             }
@@ -728,6 +743,7 @@ final class QuickAccessGlowView: NSView {
         fade(lights[shown], in: false, animated: fades)
         guard glow != nil else { return }
         shown = 1 - shown
+        // A light shown anew carries none of the slides it ran before.
         for key in lights[shown].layer?.animationKeys() ?? [] where key.hasPrefix("glow.move") {
             lights[shown].layer?.removeAnimation(forKey: key)
         }

@@ -125,6 +125,19 @@ final class StreamAccumulatorTests: XCTestCase {
         XCTAssertEqual(accumulator.text(), "Rewritten text")
     }
 
+    func testTheChannelsWhoseTagsClosedAreKnown() {
+        var accumulator = StreamAccumulator(taggedChannels: imageTranslation)
+        accumulator.apply(.delta("<text>Q4 planning</te"))
+        XCTAssertEqual(accumulator.closedChannels, [])
+        accumulator.apply(.delta("xt><translation>Q4 规"))
+        XCTAssertEqual(accumulator.closedChannels, [recognized])
+        // A response that starts over forgets them, and a tag cut off at the end isn't closed.
+        accumulator.apply(.replace("<text>New</tex"))
+        accumulator.finish()
+        XCTAssertEqual(accumulator.closedChannels, [])
+        XCTAssertEqual(accumulator.text(recognized), "New")
+    }
+
     func testReplaceRoutesTaggedOutputAgain() {
         var accumulator = StreamAccumulator(taggedChannels: imageTranslation)
         accumulator.apply(.delta("<text>Old</text><translation>旧"))

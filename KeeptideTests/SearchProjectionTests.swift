@@ -70,11 +70,11 @@ final class SearchProjectionTests: XCTestCase {
 
         let small = try await controller.perform { context in
             try StoredRecords.searchProjection(itemIDs: requested, maximumTextBytes: 1_000_000, identity: identity,
-                                               in: context)
+                                               textLinksSince: .distantPast, in: context)
         }
         let medium = try await controller.perform { context in
             try StoredRecords.searchProjection(itemIDs: requested, maximumTextBytes: 5_000_000, identity: identity,
-                                               in: context)
+                                               textLinksSince: .distantPast, in: context)
         }
 
         XCTAssertEqual(small.processed, 1)
@@ -230,7 +230,8 @@ final class SearchProjectionTests: XCTestCase {
         return try await controller.perform { context in
             context.reset()
             defer { context.reset() }
-            return try StoredRecords.searchProjection(itemIDs: ids, identity: identity, in: context)
+            return try StoredRecords.searchProjection(itemIDs: ids, identity: identity, textLinksSince: .distantPast,
+                                                      in: context)
         }
     }
 

@@ -77,10 +77,12 @@ struct DerivedText: Equatable, Sendable {
     let createdAt: Date
 }
 
-/// What a card says of a kept result: how whole it is, and the language it is in.
+/// What a card says of a kept result: how whole it is, the language it is in, and whether there is any text in it.
 struct DerivedTextSummary: Equatable, Sendable {
     let status: DerivedTextStatus
     let targetLanguage: String?
+    /// False for an image kept as having no text.
+    let hasText: Bool
 }
 
 /// The results kept beside items in the library's local store: one per item, facet and operation, so that a new result
@@ -95,7 +97,8 @@ final class DerivedTextStore: @unchecked Sendable {
     }
 
     /// Saves the final snapshot of a generation for `request`, once, as `snapshot.saveDecision` says: a whole result
-    /// replaces any earlier one, and a whole result with nothing in it leaves none; a result a person stopped, or one
+    /// replaces any earlier one, and a whole result with nothing in it replaces it with that: a recognition keeps that
+    /// the image has no text, with no text, and a translation keeps none; a result a person stopped, or one
     /// cut off, is kept only while the item has no whole result for this content, whatever language that result is in,
     /// so a new translation that does not finish leaves the earlier one; anything else is not kept. Nothing is kept or
     /// removed for an item that changed or went while it was generated, nor under another store generation than
@@ -105,12 +108,12 @@ final class DerivedTextStore: @unchecked Sendable {
     func save(_ snapshot: GenerationSnapshot, for request: DerivedTextRequest, channel: OutputChannel = .main,
               at now: Date = Date(), expecting expectedIdentity: StoreIdentity? = nil) async throws -> DerivedText? {
         let decision = snapshot.saveDecision
-        guard decision != .clear else {
+        if decision == .clear, request.operation != .extractText {
             try await clear(request.source, operation: request.operation, expecting: expectedIdentity)
             return nil
         }
         let text = snapshot.text(channel)
-        guard decision != .discard, !text.isEmpty else { return nil }
+        guard decision != .discard, decision == .clear || !text.isEmpty else { return nil }
         guard let info = snapshot.info, now.timeIntervalSinceReferenceDate.isFinite else {
             throw StoreError.invalidTransaction
         }
@@ -222,10 +225,37 @@ final class DerivedTextStore: @unchecked Sendable {
             for object in try context.fetch(request) where Self.isWritten(object, under: identity) {
                 guard let kept = try? Self.result(from: object), wanted.contains(kept.source), found[kept.source] == nil,
                       (try? Self.isCurrent(kept.source, in: context)) == true else { continue }
-                found[kept.source] = DerivedTextSummary(status: kept.status, targetLanguage: kept.targetLanguage)
+                found[kept.source] = DerivedTextSummary(status: kept.status, targetLanguage: kept.targetLanguage,
+                                                        hasText: !kept.text.isEmpty)
             }
             return found
         }
+    }
+
+    /// The library's images whose text was never recognized, newest first, as Recognize Existing Images… reads them:
+    /// each facet that shows an image, a clip or the snippet that keeps it, as each card shows its own text, unless it
+    /// has a recognition kept for exactly its content in this store generation, text or that there is none. The library
+    /// is read `batchSize` items at a time, each batch on its own, so that new copies are saved meanwhile; an item
+    /// copied again, or new, while it is read is left for a later count.
+    func imagesWithoutText(batchSize: Int = 200) async throws -> [ContentRef] {
+        let controller = controller
+        var found: [ContentRef] = []
+        var listed = Set<ContentRef>()
+        var cursor: StoredRecords.RecencyCursor?
+        repeat {
+            try Task.checkCancellation()
+            let after = cursor
+            let (page, next) = try await controller.perform { context in
+                context.reset()
+                defer { context.reset() }
+                let (images, next) = try StoredRecords.imageFacets(after: after, limit: batchSize, in: context)
+                let recognized = try Self.recognizedSources(of: images, under: controller.runtime.identity, in: context)
+                return (images.filter { !recognized.contains($0) }, next)
+            }
+            for ref in page where listed.insert(ref).inserted { found.append(ref) }
+            cursor = next
+        } while cursor != nil
+        return found
     }
 
     /// Settings' Clear Saved Results…: every result goes, and the items they came from stay as they are. Returns how
@@ -344,6 +374,33 @@ final class DerivedTextStore: @unchecked Sendable {
 
     // MARK: Rows
 
+    /// Which of `refs` have a recognition kept for exactly their content in this store generation, read without the
+    /// text itself.
+    private static func recognizedSources(of refs: [ContentRef], under identity: StoreIdentity,
+                                          in context: NSManagedObjectContext) throws -> Set<ContentRef> {
+        guard !refs.isEmpty else { return [] }
+        let wanted = Set(refs)
+        let request = NSFetchRequest<NSDictionary>(entityName: "DerivedText")
+        request.resultType = .dictionaryResultType
+        request.propertiesToFetch = ["itemID", "facet", "sourceVersion", "sourceDigest", "storeID", "storeGeneration"]
+        request.predicate = NSPredicate(format: "itemID IN %@ AND operation == %@",
+                                        Set(refs.map(\.itemID.rawValue)).map { $0 as NSUUID },
+                                        DerivedTextOperation.extractText.rawValue)
+        var found = Set<ContentRef>()
+        for row in try context.fetch(request) {
+            guard row["storeID"] as? UUID == identity.storeID,
+                  row["storeGeneration"] as? UUID == identity.generation,
+                  let itemID = row["itemID"] as? UUID,
+                  let facet = (row["facet"] as? String).flatMap(ContentFacet.init(rawValue:)),
+                  let version = row["sourceVersion"] as? UUID,
+                  let digest = row["sourceDigest"] as? Data else { continue }
+            let ref = ContentRef(itemID: ItemID(rawValue: itemID), facet: facet,
+                                 version: ContentVersion(rawValue: version), digest: digest)
+            if wanted.contains(ref) { found.insert(ref) }
+        }
+        return found
+    }
+
     /// Whether `source` is the item's current content: visible, and of the same version and digest.
     private static func isCurrent(_ source: ContentRef, in context: NSManagedObjectContext) throws -> Bool {
         do {
@@ -361,11 +418,12 @@ final class DerivedTextStore: @unchecked Sendable {
         return try context.fetch(request)
     }
 
-    /// Whether `object` is a whole result for exactly `source`, written in this store generation and readable.
+    /// Whether `object` is a whole result with text for exactly `source`, written in this store generation and
+    /// readable. That an image has no text is no whole result: text stopped part way takes its place.
     private static func isWholeResult(_ object: NSManagedObject, of source: ContentRef,
                                       under identity: StoreIdentity) -> Bool {
         guard isWritten(object, under: identity), let kept = try? result(from: object) else { return false }
-        return kept.status == .complete && kept.source == source
+        return kept.status == .complete && !kept.text.isEmpty && kept.source == source
     }
 
     private static func isWritten(_ object: NSManagedObject, under identity: StoreIdentity) -> Bool {

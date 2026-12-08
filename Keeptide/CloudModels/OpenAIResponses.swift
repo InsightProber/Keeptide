@@ -64,7 +64,9 @@ struct OpenAIResponsesSource: GenerationSource {
         switch request.input {
         case .text(let text): Content(type: "input_text", text: text)
         case .image(let data, let mediaType):
-            Content(type: "input_image", imageUrl: "data:\(mediaType);base64,\(data.base64EncodedString())")
+            // Read closely, for the small text an image is sent for.
+            Content(type: "input_image", imageUrl: "data:\(mediaType);base64,\(data.base64EncodedString())",
+                    detail: "high")
         }
     }
 
@@ -98,16 +100,20 @@ struct OpenAIResponsesSource: GenerationSource {
             return GenerationError(kind: .regionUnavailable, message: "OpenAI isn't available in your region.")
         }
         if code == "insufficient_quota" || code == "credit_balance_exhausted" {
-            return GenerationError(kind: .noCredit, message: "Your OpenAI account has no remaining credit.")
+            return GenerationError(kind: .noCredit, message: "Your OpenAI account has no remaining credit.",
+                                   accountPage: AccountPage(provider: .openAI, kind: .billing))
         }
         if code == "organization_spend_limit_exceeded" {
-            return GenerationError(kind: .noCredit, message: "Your OpenAI account reached its spending limit.")
+            return GenerationError(kind: .noCredit, message: "Your OpenAI account reached its spending limit.",
+                                   accountPage: AccountPage(provider: .openAI, kind: .spendingLimits))
         }
+        // A project's limits have no page of their own that OpenAI's documentation names.
         if code == "project_spend_limit_exceeded" {
             return GenerationError(kind: .noCredit, message: "Your OpenAI project reached its spending limit.")
         }
         if code == "organization_usage_limit_exceeded" {
-            return GenerationError(kind: .noCredit, message: "Your OpenAI account reached its usage limit.")
+            return GenerationError(kind: .noCredit, message: "Your OpenAI account reached its usage limit.",
+                                   accountPage: AccountPage(provider: .openAI, kind: .spendingLimits))
         }
         // Said by an HTTP error, or by an error in the stream once it has begun.
         if said.contains("must be verified") {
@@ -140,7 +146,7 @@ struct OpenAIResponsesSource: GenerationSource {
             }
         }
         if status == 429 || code == "rate_limit_exceeded" || code == "slow_down" {
-            return ProviderStream.rateLimited(retryAfter: retryAfter)
+            return ProviderStream.rateLimited(retryAfter: retryAfter, by: .openAI)
         }
         if status == 503 || code == "server_is_overloaded" {
             return GenerationError(kind: .overloaded, message: "OpenAI is busy right now. Try again.")
@@ -161,10 +167,10 @@ struct OpenAIResponsesSource: GenerationSource {
     private static func tooLargeForAMinute(_ request: ModelRequest) -> GenerationError {
         switch request.input {
         case .text:
-            GenerationError(kind: .inputTooLarge,
+            GenerationError(kind: .tooLargeForAccount,
                             message: "This text is too long for your OpenAI account's per-minute limit.")
         case .image:
-            GenerationError(kind: .inputTooLarge,
+            GenerationError(kind: .tooLargeForAccount,
                             message: "This image is too large for your OpenAI account's per-minute limit.")
         }
     }
@@ -295,6 +301,7 @@ private struct Content: Encodable {
     let type: String
     var text: String?
     var imageUrl: String?
+    var detail: String?
 }
 
 private struct Reasoning: Encodable {

@@ -1,4 +1,5 @@
 import AppKit
+import Carbon.HIToolbox
 import SwiftUI
 
 @MainActor
@@ -38,9 +39,19 @@ final class LibraryWindowController: NSWindowController {
         window.isReleasedWhenClosed = false
         window.toolbarStyle = .unified
         window.onCancel = { [weak commands] in commands?.cancelResultColumn(isCommandPeriod: $0) ?? false }
+        window.onCommandReturn = { [weak commands] in commands?.answerResultQuestionByDefault(isRepeat: $0) ?? false }
+        window.onFirstResponderChange = { LiveTextEditMenu.shared.refresh() }
         LibraryTranslateToMenu.shared.commands = commands
         LibraryTranslateToMenu.shared.isLibraryInFront = { [weak window] in
             window?.isKeyWindow == true || window?.isMainWindow == true
+        }
+        for lister in [LibraryEngineMenu.extractText, LibraryEngineMenu.translate] {
+            lister.commands = commands
+            lister.isLibraryInFront = { [weak window] in window?.isKeyWindow == true || window?.isMainWindow == true }
+        }
+        // The subtitle's menu of engines opens where the column says, in the view it gives.
+        commands.showEngineMenu = { engines, title, view, point, choose in
+            Self.engineMenu(title, engines, choose: choose).popUp(positioning: nil, at: point, in: view)
         }
         // The language menu opens where the column says, in the view it gives.
         commands.showLanguageMenu = { languages, view, point, choose in
@@ -141,7 +152,30 @@ final class LibraryWindowController: NSWindowController {
     @objc func removeFromCollection(_ sender: Any?) { commands.requestRemoveFromCollection() }
     @objc func extractText(_ sender: Any?) { commands.requestExtractText() }
     @objc func translateItem(_ sender: Any?) { commands.requestTranslation(into: nil) }
+    /// The result column's subtitle's menu: the engines its text may be made with, the one its requests go to checked
+    /// and one a request can't reach off, saying why, as the With menus list them.
+    static func engineMenu(_ title: String, _ engines: ActionMenu.Engines,
+                           choose: @escaping (EngineChoice) -> Void) -> NSMenu {
+        let menu = NSMenu(title: title)
+        menu.autoenablesItems = false
+        ActionMenu.addEngineItems(engines.options, current: engines.current, to: menu, choose: choose)
+        return menu
+    }
+
+    /// Extract Text With and Translate With: their submenus list the engines to choose for the selected item's request.
+    /// The items themselves send nothing; their actions are how the menu asks whether they show.
+    @objc func chooseTextEngine(_ sender: Any?) {}
+    @objc func chooseTranslationEngine(_ sender: Any?) {}
     @objc func copyResultText(_ sender: Any?) { commands.requestCopyResultText() }
+    /// The result column's question, answered from the Item menu: Send, or Don't Send, as Escape does. ⌘Return, which
+    /// answers as the column's default button does, is the window's.
+    @objc func sendResultRequest(_ sender: Any?) { commands.answerResultQuestion(true) }
+    @objc func cancelResultRequest(_ sender: Any?) { commands.answerResultQuestion(false) }
+    /// Turns the question's "Don't ask again" over from what it is.
+    @objc func toggleKeepResultAnswer(_ sender: Any?) {
+        guard let question = commands.resultColumnQuestion() else { return }
+        commands.keepResultAnswer(!question.keepsAnswer)
+    }
     @objc func saveResultTextAsSnippet(_ sender: Any?) { commands.requestSaveResultText() }
 
     /// ⇧⌘M: the collection menu, under the open item's title; a keyboard has no toolbar button to open it from.
@@ -288,10 +322,36 @@ extension LibraryWindowController: NSMenuItemValidation {
         return isEnabled && NSApp.keyWindow?.isQuickAccess != true
     }
 
+    /// The answers to the question the result column asks before a request goes to a cloud model, shown only while it
+    /// asks: Send to the provider, Don't Send, and "Don't ask again" checked as the column shows it, where it offers
+    /// one. They are off while an input method composes, and while a sheet over the window has the keys.
+    private func validateAnswer(_ menuItem: NSMenuItem) -> Bool {
+        let question = commands.itemContext.resultColumnIsOpen ? commands.resultColumnQuestion() : nil
+        let isKeep = menuItem.action == #selector(toggleKeepResultAnswer(_:))
+        menuItem.isHidden = question == nil || isKeep && question?.offersDontAskAgain != true
+        guard let question, !menuItem.isHidden else { return false }
+        let provider = question.provider.displayName
+        switch menuItem.action {
+        case #selector(sendResultRequest(_:)):
+            menuItem.title = "Send to \(provider)"
+        case #selector(cancelResultRequest(_:)):
+            menuItem.title = QuestionWords.dontSend
+        default:
+            menuItem.title = "Don't Ask Again for \(question.content == .text ? "Text" : "Images") Sent to \(provider)"
+            menuItem.state = question.keepsAnswer ? .on : .off
+        }
+        // Off while an input method composes, as Extract Text and Translate are, and while a sheet over the window, as
+        // New Collection's, has the keys: a shortcut given to an answer in System Settings › App Shortcuts mustn't
+        // answer for a key meant for either.
+        if let text = window?.firstResponder as? NSTextView, text.hasMarkedText() { return false }
+        if window?.attachedSheet != nil { return false }
+        return true
+    }
+
     private func validateCommand(_ menuItem: NSMenuItem) -> Bool {
         switch menuItem.action {
         case #selector(selectPreviousList(_:)), #selector(selectNextList(_:)), #selector(chooseList(_:)):
-            // ⌘[ and ⌘] indent in the body editor, and an input method owns the keys while it composes.
+            // ⌘[ and ⌘] indent in the body editor, and are off while an input method composes.
             if let text = window?.firstResponder as? NSTextView, !text.isFieldEditor || text.hasMarkedText() {
                 return false
             }
@@ -338,18 +398,32 @@ extension LibraryWindowController: NSMenuItemValidation {
             return commands.itemContext.deleted?.canRestore == true
         case #selector(deleteDeletedItemPermanently(_:)):
             return commands.itemContext.deleted != nil
-        case #selector(extractText(_:)):
-            // An input method keeps ⇧⌘T while it composes.
+        case #selector(extractText(_:)), #selector(translateItem(_:)):
+            // Where it can act, named for the cloud models a request would go to, saying why it can't go where it can't.
+            let isTranslate = menuItem.action == #selector(translateItem(_:))
+            let canAct = isTranslate ? commands.itemContext.canTranslate : commands.itemContext.canExtractText
+            let engines = canAct ? commands.engineMenuForSelection(isTranslate ? .translate : .extractText) : nil
+            let destination = engines?.destination ?? RequestDestination()
+            menuItem.title = ActionMenu.title(isTranslate ? "Translate" : "Extract Text", sendingTo: destination)
+            menuItem.toolTip = destination.unavailable
+            // Off while an input method composes: ⇧⌘T and ⌘T then do nothing.
             if let text = window?.firstResponder as? NSTextView, text.hasMarkedText() { return false }
-            return commands.itemContext.canExtractText
-        case #selector(translateItem(_:)):
-            // An input method keeps ⌘T while it composes.
+            return canAct
+        case #selector(chooseTextEngine(_:)), #selector(chooseTranslationEngine(_:)):
+            // Shown where an engine other than this Mac's may be chosen; off as Extract Text and Translate are.
+            let isTranslate = menuItem.action == #selector(chooseTranslationEngine(_:))
+            let engines = commands.engineMenuForSelection(isTranslate ? .translate : .extractText)
+            menuItem.isHidden = engines?.offersChoice != true
+            if menuItem.isHidden { return false }
             if let text = window?.firstResponder as? NSTextView, text.hasMarkedText() { return false }
-            return commands.itemContext.canTranslate
+            return isTranslate ? commands.itemContext.canTranslate : commands.itemContext.canExtractText
         case #selector(copyResultText(_:)), #selector(saveResultTextAsSnippet(_:)):
             let name = commands.resultColumnName()
             menuItem.title = menuItem.action == #selector(copyResultText(_:)) ? "Copy \(name)" : "Save \(name) as Snippet"
             return commands.itemContext.resultColumnIsOpen && commands.resultColumnHasText()
+        case #selector(sendResultRequest(_:)), #selector(cancelResultRequest(_:)),
+             #selector(toggleKeepResultAnswer(_:)):
+            return validateAnswer(menuItem)
         case #selector(moveToRecentlyDeleted(_:)):
             // In the editor ⌘⌫ deletes to the start of the line; items move only from the list or the sidebar.
             guard window?.firstResponder is NSTableView else { return false }
@@ -433,8 +507,23 @@ final class LibraryWindowCommands {
     @ObservationIgnored var resultColumnHasText: @MainActor () -> Bool = { false }
     /// What the result column calls its result, "Text" or "Translation", for the menus; the view sets it.
     @ObservationIgnored var resultColumnName: @MainActor () -> String = { "Text" }
+    /// The question the result column asks before a request goes to a cloud model; nil while it asks nothing.
+    @ObservationIgnored var resultColumnQuestion: @MainActor () -> ActionMenu.Question? = { nil }
+    /// Answers the column's question: sends the request, or doesn't.
+    @ObservationIgnored var answerResultQuestion: @MainActor (_ send: Bool) -> Void = { _ in }
+    /// Turns the question's "Don't ask again" on or off.
+    @ObservationIgnored var keepResultAnswer: @MainActor (_ keeps: Bool) -> Void = { _ in }
     /// The languages to translate the selected item into, as Item › Translate To lists them; the view sets it.
     @ObservationIgnored var languageMenuForSelection: @MainActor () -> TranslationLanguageMenu? = { nil }
+    /// What Item › Extract Text With and Translate With offer for the selected item, and where Extract Text and
+    /// Translate send it; a With menu shows only where there is more than this Mac's. The view sets it.
+    @ObservationIgnored var engineMenuForSelection: @MainActor (DerivedTextOperation) -> ActionMenu.Engines? = { _ in nil }
+    /// Extract Text With and Translate With: the selected item's text or translation, made with the engine chosen.
+    private(set) var engineRequest: LibraryEngineRequest?
+    /// Opens the menu of engines, titled as given, at a point in a view, and hands the engine chosen to `choose`; the
+    /// window controller sets it.
+    @ObservationIgnored var showEngineMenu: @MainActor (ActionMenu.Engines, String, NSView, NSPoint,
+                                                        @escaping (EngineChoice) -> Void) -> Void = { _, _, _, _, _ in }
     /// Opens the menu of languages to translate into at a point in a view, and hands the code chosen to `choose`; the
     /// window controller sets it.
     @ObservationIgnored var showLanguageMenu: @MainActor (TranslationLanguageMenu, NSView, NSPoint,
@@ -537,18 +626,40 @@ final class LibraryWindowCommands {
     func requestExtractText() { extractTextRequest &+= 1 }
 
     /// Escape closes the result column beside the detail while one shows, and ⌘. stops its recognition, never closing
-    /// it, so that one pressed just as the recognition ends isn't taken as Escape. Returns whether the column took it.
+    /// it, so that one pressed just as the recognition ends isn't taken as Escape. While the column asks before a
+    /// request goes to a cloud model, Escape answers Don't Send first. Returns whether the column took it.
     func cancelResultColumn(isCommandPeriod: Bool) -> Bool {
         guard itemContext.resultColumnIsOpen else { return false }
-        if isCommandPeriod { stopResultColumnRequest &+= 1 } else { closeResultColumnRequest &+= 1 }
+        if isCommandPeriod {
+            stopResultColumnRequest &+= 1
+        } else if resultColumnQuestion() != nil {
+            answerResultQuestion(false)
+        } else {
+            closeResultColumnRequest &+= 1
+        }
         return true
     }
 
     func requestCloseResultColumn() { closeResultColumnRequest &+= 1 }
+    /// ⌘Return while the result column asks: answers as its default button does, sending unless the text looks like it
+    /// holds a credential. Held down, it has answered already: its repeats answer nothing more, not even a question
+    /// asked meanwhile. Returns whether the column took it.
+    func answerResultQuestionByDefault(isRepeat: Bool = false) -> Bool {
+        guard itemContext.resultColumnIsOpen else { return false }
+        if isRepeat { return true }
+        guard let question = resultColumnQuestion() else { return false }
+        answerResultQuestion(question.sendIsDefault)
+        return true
+    }
     func noteShown() { shownGeneration &+= 1 }
 
     func requestTranslation(into code: String?) {
         translationRequest = LibraryTranslationRequest(code: code, generation: (translationRequest?.generation ?? 0) + 1)
+    }
+    /// `item` is the one selected as the With menu listed its engines: the request is for it alone.
+    func requestEngine(_ choice: EngineChoice, for operation: DerivedTextOperation, item: ItemID?) {
+        engineRequest = LibraryEngineRequest(operation: operation, choice: choice, item: item,
+                                             generation: (engineRequest?.generation ?? 0) + 1)
     }
     func requestCopyResultText() { copyResultTextRequest &+= 1 }
     func requestSaveResultText() { saveResultTextRequest &+= 1 }
@@ -597,10 +708,48 @@ struct LibraryItemContext: Equatable {
 
 /// The library's window, where Escape closes the result column beside the detail while one shows, and ⌘. stops its
 /// recognition without closing it. NSWindow takes them itself otherwise, and they never reach the window's
-/// controller.
+/// controller. ⌘C while an image's Live Text has the keys copies what is selected in it through Keeptide, or beeps with
+/// nothing selected.
 final class LibraryWindow: NSWindow {
     /// Takes Escape, or ⌘. when `isCommandPeriod`, for the result column; returns whether it took it.
     var onCancel: ((_ isCommandPeriod: Bool) -> Bool)?
+    /// Takes ⌘Return, or a repeat of it when `isRepeat`, for the result column while it asks before a request goes to a
+    /// cloud model; returns whether it took it.
+    var onCommandReturn: ((_ isRepeat: Bool) -> Bool)?
+    /// Says that the window's first responder changed, as the Edit menu's Copy follows where Copy would go.
+    var onFirstResponderChange: (() -> Void)?
+
+    override func makeFirstResponder(_ responder: NSResponder?) -> Bool {
+        let made = super.makeFirstResponder(responder)
+        onFirstResponderChange?()
+        NotificationCenter.default.post(name: LiveTextKeys.firstResponderDidChange, object: self)
+        return made
+    }
+
+    /// The window has key equivalents before its views and the menu bar: ⌘C sent to it while an image's Live Text has
+    /// the keys is taken here, so that it never reaches VisionKit, which writes the pasteboard itself. The image copies
+    /// what is selected in it through Keeptide, or beeps with nothing selected. Held down, it has acted already.
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if event.window === self, LiveTextKeys.isCopy(event), let source = LiveTextKeys.source(in: self) {
+            if !event.isARepeat { source.copyLiveTextSelection() }
+            return true
+        }
+        // ⌘Return answers the result column's question here, and nowhere else: no item in the menu bar has it. An input
+        // method keeps it while it composes.
+        if event.window === self, Self.isCommandReturn(event), (firstResponder as? NSTextView)?.hasMarkedText() != true,
+           onCommandReturn?(event.isARepeat) == true {
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
+    }
+
+    /// ⌘Return, or ⌘Enter on a keypad, with no other modifier.
+    private static func isCommandReturn(_ event: NSEvent) -> Bool {
+        guard event.type == .keyDown else { return false }
+        let modifiers = event.modifierFlags.intersection([.command, .option, .control, .shift])
+        return modifiers == .command
+            && (event.keyCode == UInt16(kVK_Return) || event.keyCode == UInt16(kVK_ANSI_KeypadEnter))
+    }
 
     override func cancelOperation(_ sender: Any?) {
         let key = Self.cancelKey(NSApp.currentEvent)
@@ -652,6 +801,62 @@ final class LibraryTranslateToMenu: NSObject, NSMenuDelegate {
             return
         }
         ActionMenu.addLanguageItems(languages, to: menu) { [weak commands] in commands?.requestTranslation(into: $0) }
+    }
+}
+
+struct LibraryEngineRequest: Equatable {
+    let operation: DerivedTextOperation
+    let choice: EngineChoice
+    /// The item selected as the menu listed the engines; one selected since doesn't get the request.
+    let item: ItemID?
+    let generation: Int
+
+    /// Whether the request is for the item `selection` holds: the one selected as the menu listed the engines.
+    func isFor(_ selection: LibrarySelectionState) -> Bool {
+        selection.refs.first?.itemID == item
+    }
+}
+
+/// Lists the engines to choose for the selected item's text or translation as Item › Extract Text With or Translate
+/// With opens, as quick access's With menus do.
+@MainActor
+final class LibraryEngineMenu: NSObject, NSMenuDelegate {
+    static let extractText = LibraryEngineMenu(.extractText)
+    static let translate = LibraryEngineMenu(.translate)
+    let operation: DerivedTextOperation
+    /// The library window's commands; the window controller sets them.
+    weak var commands: LibraryWindowCommands?
+    /// Whether the library window is in front, key or main; the window controller sets it.
+    var isLibraryInFront: @MainActor () -> Bool = { false }
+
+    init(_ operation: DerivedTextOperation) {
+        self.operation = operation
+    }
+
+    /// No engine has a key equivalent: AppKit needn't list them as it looks for one.
+    func menuHasKeyEquivalent(_ menu: NSMenu, for event: NSEvent,
+                              target: AutoreleasingUnsafeMutablePointer<AnyObject?>,
+                              action: UnsafeMutablePointer<Selector?>) -> Bool { false }
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        menu.removeAllItems()
+        menu.autoenablesItems = false
+        // Nothing to choose for an item that can't be made, nor where only this Mac is offered.
+        guard isLibraryInFront(), let commands,
+              operation == .translate ? commands.itemContext.canTranslate : commands.itemContext.canExtractText,
+              let engines = commands.engineMenuForSelection(operation), engines.offersChoice else {
+            let none = NSMenuItem(title: operation == .translate ? "No Item to Translate" : "No Image to Read",
+                                  action: nil, keyEquivalent: "")
+            none.isEnabled = false
+            menu.addItem(none)
+            return
+        }
+        let operation = operation
+        let item = commands.itemContext.selection.refs.first?.itemID
+        let prefix = operation == .translate ? "ItemMenu-TranslateWith" : "ItemMenu-ExtractTextWith"
+        ActionMenu.addEngineItems(engines.options, current: engines.current, to: menu, identifierPrefix: prefix) {
+            [weak commands] in commands?.requestEngine($0, for: operation, item: item)
+        }
     }
 }
 

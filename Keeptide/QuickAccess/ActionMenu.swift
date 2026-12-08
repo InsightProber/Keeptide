@@ -13,13 +13,28 @@ enum ActionMenuCommand: Equatable {
     case showTextInImage, extractText, copyText, saveTextAsSnippet, toggleKeepLineBreaks, stopTextRecognition
     /// A translation: shown beside its text, made again, or stopped. Copying and keeping it are the text's items.
     case showTranslation, translate, stopTranslation
+    /// The question a result column asks before a request goes to a cloud model: answering it, and turning its "Don't
+    /// ask again" on or off.
+    case answerQuestion(send: Bool), keepAnswer(Bool)
     /// Translate To: the language chosen, by its code, which the clip's translation is made in, and every one after.
     case translateInto(String)
+    /// After a request to a cloud model failed: Settings › AI, where a key is added again or another model chosen, or
+    /// this Mac, which makes it instead.
+    case openAISettings, useOnThisMac
+    /// After a provider turned a request away for the account's credit or spending limit: the account's page that sets
+    /// it right, in a browser.
+    case openAccountPage(AccountPage)
+    /// After a translation on this Mac found its languages not downloaded: the system's request to download them.
+    case downloadLanguages(TranslationPair)
+    /// Extract Text With and Translate With: the engine chosen to make the clip's text, or its translation, again.
+    case extractTextWith(EngineChoice), translateWith(EngineChoice)
 }
 
 /// ⌘K and a right-click: the actions for one clip. First what Return and ⇧Return do, named as the toolbar names them,
 /// and the copy that never pastes, where the panel offers them, or while the preview shows the text beside an image,
-/// what can be done with that text; then the preview, Extract Text, Translate and Translate To; then what keeps the
+/// what can be done with that text; then the preview, Extract Text, Translate and Translate To, where cloud models are
+/// offered with Extract Text With and Translate With after the items they choose for, and each item that makes a
+/// request saying which cloud model it goes to, where one does; then what keeps the
 /// clip: Save as Snippet, Save to Collection (Add to Collection on a snippet), Undo Save as Snippet while the save can
 /// still be undone, and the favorite mark; then the library's actions; then Enable Direct Paste… when the panel only
 /// copies for want of access; last what takes the clip away: Undo Move to Recently Deleted right after a move, Remove
@@ -50,10 +65,32 @@ enum ActionMenu {
             var hasText = false
             var keepsLineBreaks = true
             var canStop = false
-            /// No text was made yet, or making it failed: Extract Text, or Try Again, makes it.
+            /// No text was made yet, making it failed, or the image has none: Extract Text, or Try Again, makes it.
             var canExtract = false
             var failed = false
+            /// How long is left before trying again may help, as the provider asked; Try Again waits until then.
+            var tooSoon: Duration?
+            /// What sets right a request that failed, beside trying again.
+            var failureAction: FailureAction?
+            /// What the column asks before the image goes to a cloud model.
+            var question: Question?
         }
+
+        /// What Extract Text With offers, and where Extract Text sends the image.
+        var engines = Engines()
+    }
+
+    /// What a With menu offers for a task, and where the item that makes the request sends the clip.
+    struct Engines: Equatable {
+        /// This Mac's, then each cloud model a person may choose: a With menu shows only where there are others.
+        var options: [RequestEngineOption] = []
+        /// The engine the clip's requests go to, which the With menu checks.
+        var current: EngineChoice?
+        /// Where the item's request goes, which the item says.
+        var destination = RequestDestination()
+
+        /// Whether a With menu shows: there is more than this Mac's to choose.
+        var offersChoice: Bool { options.count > 1 }
     }
 
     /// What the menu offers for a translation. Every card has Translate and Translate To, which a text's and an
@@ -68,6 +105,8 @@ enum ActionMenu {
         var languages = TranslationLanguageMenu()
         /// The languages as they are when Translate To opens, which may have been read since the menu was made.
         var currentLanguages: (() -> TranslationLanguageMenu)?
+        /// What Translate With offers, and where Translate sends the text.
+        var engines = Engines()
 
         struct Column: Equatable {
             /// Return can take the translation: it is whole and kept.
@@ -79,7 +118,26 @@ enum ActionMenu {
             var canTranslate = false
             /// Translating failed or stopped: the item is Try Again.
             var failed = false
+            /// How long is left before trying again may help, as the provider asked; Try Again waits until then.
+            var tooSoon: Duration?
+            /// What sets right a request that failed, beside trying again.
+            var failureAction: FailureAction?
+            /// What the column asks before the text, or the image, goes to a cloud model.
+            var question: Question?
         }
+    }
+
+    /// What the menu offers while a result column asks before a request goes to a cloud model: Send, Don't Send and the
+    /// column's "Don't ask again", in place of what can be done with a result that isn't made yet.
+    struct Question: Equatable {
+        /// Where the request would go, and what it would send.
+        var provider: ProviderPreset.ID
+        var content: SentContent
+        /// Whether Send is the answer Return gives; for text that looks like it holds a credential, Don't Send is.
+        var sendIsDefault = true
+        /// Whether the question offers "Don't ask again", and whether it is on.
+        var offersDontAskAgain = false
+        var keepsAnswer = false
     }
 
     static let noCollectionsHelp = "Create a collection first."
@@ -134,7 +192,8 @@ enum ActionMenu {
         let menu = NSMenu(title: "Actions")
         menu.autoenablesItems = false
         if let column = textInImage.column {
-            addTextItems(column, actions: actions, isReviewing: isReviewing, to: menu, perform: perform)
+            addTextItems(column, engines: textInImage.engines, actions: actions, isReviewing: isReviewing, to: menu,
+                         perform: perform)
         } else if let column = translation.column {
             addTranslationItems(column, translation: translation, actions: actions, isReviewing: isReviewing,
                                 to: menu, perform: perform)
@@ -163,19 +222,31 @@ enum ActionMenu {
         preview.isEnabled = row != nil
         menu.addItem(preview)
         if textInImage.column == nil {
-            let extract = ActionMenuItem("Extract Text", key: "t", modifiers: [.command, .shift]) {
-                perform(.showTextInImage)
-            }
+            let destination = textInImage.isOffered ? textInImage.engines.destination : RequestDestination()
+            let extract = ActionMenuItem(title("Extract Text", sendingTo: destination), key: "t",
+                                         modifiers: [.command, .shift]) { perform(.showTextInImage) }
             extract.isEnabled = textInImage.isOffered && row != nil
-            if let row, row.kind != .image { extract.toolTip = noTextToExtractHelp }
+            let notOffered = row.flatMap { $0.kind != .image ? noTextToExtractHelp : nil }
+            extract.toolTip = notOffered ?? destination.unavailable
             menu.addItem(extract)
+            if let with = withItem("Extract Text With", textInImage.engines, isEnabled: extract.isEnabled,
+                                   toolTip: notOffered, choose: { perform(.extractTextWith($0)) }) {
+                menu.addItem(with)
+            }
         }
         if translation.column == nil {
-            let translate = ActionMenuItem("Translate", key: "t", modifiers: .command) { perform(.showTranslation) }
+            let destination = translation.isOffered ? translation.engines.destination : RequestDestination()
+            let translate = ActionMenuItem(title("Translate", sendingTo: destination), key: "t",
+                                           modifiers: .command) { perform(.showTranslation) }
             translate.isEnabled = translation.isOffered && row != nil && !isReviewing
-            if let row, !QuickAccessState.isTranslatable(row.kind) { translate.toolTip = noTextToTranslateHelp }
+            let notOffered = row.flatMap { QuickAccessState.isTranslatable($0.kind) ? nil : noTextToTranslateHelp }
+            translate.toolTip = notOffered ?? destination.unavailable
             menu.addItem(translate)
-            menu.addItem(translateTo(translation, isEnabled: translate.isEnabled, toolTip: translate.toolTip,
+            if let with = withItem("Translate With", translation.engines, isEnabled: translate.isEnabled,
+                                   toolTip: notOffered, choose: { perform(.translateWith($0)) }) {
+                menu.addItem(with)
+            }
+            menu.addItem(translateTo(translation, isEnabled: translate.isEnabled, toolTip: notOffered,
                                      perform: perform))
         }
         menu.addItem(.separator())
@@ -270,11 +341,16 @@ enum ActionMenu {
     }
 
     /// What can be done with the translation beside a text: take it as Return does, copy it beside a paste, keep it as
-    /// a snippet, stop making it, make it, or make it again after a failure, and make it in another language.
+    /// a snippet, stop making it, make it, or make it again after a failure, with another engine, and in another
+    /// language.
     private static func addTranslationItems(_ column: Translation.Column, translation: Translation,
                                             actions: QuickAccessActions, isReviewing: Bool, to menu: NSMenu,
                                             perform: @escaping (ActionMenuCommand) -> Void) {
-        let take = ActionMenuItem(actions.primaryTitle, key: "\r", modifiers: []) { perform(.primary) }
+        if let question = column.question { addQuestionItems(question, to: menu, perform: perform) }
+        // While the column asks, Return answers it.
+        let take = ActionMenuItem(actions.primaryTitle, key: column.question == nil ? "\r" : "", modifiers: []) {
+            perform(.primary)
+        }
         take.isEnabled = column.canTake && !isReviewing
         menu.addItem(take)
         if let title = actions.copyOnlyTitle {
@@ -290,12 +366,95 @@ enum ActionMenu {
         let stop = ActionMenuItem("Stop", key: ".", modifiers: .command) { perform(.stopTranslation) }
         stop.isEnabled = column.canStop
         menu.addItem(stop)
-        let translate = ActionMenuItem(column.failed ? "Try Again" : "Translate", key: "t", modifiers: .command) {
-            perform(.translate)
-        }
-        translate.isEnabled = column.canTranslate && !isReviewing
+        let translate = ActionMenuItem(column.failed ? tryAgain(column.tooSoon)
+                                           : title("Translate", sendingTo: translation.engines.destination),
+                                       key: "t", modifiers: .command) { perform(.translate) }
+        translate.isEnabled = column.canTranslate && column.tooSoon == nil && !isReviewing
+        translate.toolTip = translation.engines.destination.unavailable
         menu.addItem(translate)
+        if let action = column.failureAction {
+            menu.addItem(item(for: action, isEnabled: !isReviewing, perform: perform))
+        }
+        if let with = withItem("Translate With", translation.engines, isEnabled: !isReviewing, toolTip: nil,
+                               choose: { perform(.translateWith($0)) }) {
+            menu.addItem(with)
+        }
         menu.addItem(translateTo(translation, isEnabled: !isReviewing, toolTip: nil, perform: perform))
+    }
+
+    /// The column's question, first: its default answer, with Return's key, then the other, then "Don't ask again"
+    /// checked as the column shows it; then a separator.
+    private static func addQuestionItems(_ question: Question, to menu: NSMenu,
+                                         perform: @escaping (ActionMenuCommand) -> Void) {
+        let provider = question.provider.displayName
+        for sends in question.sendIsDefault ? [true, false] : [false, true] {
+            let title = sends ? "Send to \(provider)" : QuestionWords.dontSend
+            let item = ActionMenuItem(title, key: sends == question.sendIsDefault ? "\r" : "", modifiers: []) {
+                perform(.answerQuestion(send: sends))
+            }
+            item.identifier = NSUserInterfaceItemIdentifier(sends ? "QuickAccessSendItem"
+                                                                  : "QuickAccessCancelSendingItem")
+            menu.addItem(item)
+        }
+        if question.offersDontAskAgain {
+            let keeps = question.keepsAnswer
+            let kind = question.content == .text ? "Text" : "Images"
+            let item = ActionMenuItem("Don't Ask Again for \(kind) Sent to \(provider)", key: "", modifiers: []) {
+                perform(.keepAnswer(!keeps))
+            }
+            item.state = keeps ? .on : .off
+            item.identifier = NSUserInterfaceItemIdentifier("QuickAccessKeepAnswerItem")
+            menu.addItem(item)
+        }
+        menu.addItem(.separator())
+    }
+
+    /// What an item that makes a request is called: "Translate", or where it sends the clip to cloud models, with
+    /// them, in the order they get it: "Translate with Claude Haiku 5.5 and GPT-6 Luna".
+    static func title(_ action: String, sendingTo destination: RequestDestination) -> String {
+        destination.models.isEmpty ? action : "\(action) with \(destination.models.joined(separator: " and "))"
+    }
+
+    /// Try Again, or while the provider asked to wait, how long is left as the menu opens: "Try Again in 0:17".
+    static func tryAgain(_ tooSoon: Duration?) -> String {
+        tooSoon.map { "Try Again in \(RetryCountdown.clock($0))" } ?? "Try Again"
+    }
+
+    /// Extract Text With or Translate With: its submenu lists the engines a person may choose for the clip's request,
+    /// the one its requests go to checked, and those it can't go to disabled, saying why. Nil where only this Mac's is
+    /// offered.
+    private static func withItem(_ title: String, _ engines: Engines, isEnabled: Bool, toolTip: String?,
+                                 choose: @escaping (EngineChoice) -> Void) -> NSMenuItem? {
+        guard engines.offersChoice else { return nil }
+        let submenu = NSMenu(title: title)
+        submenu.autoenablesItems = false
+        addEngineItems(engines.options, current: engines.current, to: submenu, choose: choose)
+        let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+        item.submenu = submenu
+        item.isEnabled = isEnabled
+        item.toolTip = toolTip
+        return item
+    }
+
+    /// The engines a person may choose for a clip's request, as With menus and a result column's subtitle list them:
+    /// the one its requests go to checked, and those it can't go to disabled, saying why. Where the menu's items share
+    /// no action to be told apart by, as in the menu bar, `identifierPrefix` names each for assistive apps.
+    static func addEngineItems(_ options: [RequestEngineOption], current: EngineChoice?, to menu: NSMenu,
+                               identifierPrefix: String? = nil, choose: @escaping (EngineChoice) -> Void) {
+        for option in options {
+            let entry = ActionMenuItem(option.title, key: "", modifiers: []) { choose(option.choice) }
+            entry.isEnabled = option.help == nil
+            entry.toolTip = option.help
+            entry.state = option.choice == current ? .on : .off
+            if let identifierPrefix {
+                let name = switch option.choice {
+                case .onThisMac: "OnThisMac"
+                case .cloud(let provider): provider.displayName
+                }
+                entry.identifier = NSUserInterfaceItemIdentifier("\(identifierPrefix)-\(name)")
+            }
+            menu.addItem(entry)
+        }
     }
 
     /// Translate To: its submenu lists the languages translations can be made in, as the language menu does.
@@ -329,10 +488,15 @@ enum ActionMenu {
     }
 
     /// What can be done with the text beside an image: take it as Return does, copy it beside a paste, keep it as a
-    /// snippet, lay it out, stop making it, and make it, or make it again after a failure.
-    private static func addTextItems(_ column: TextInImage.Column, actions: QuickAccessActions, isReviewing: Bool,
-                                     to menu: NSMenu, perform: @escaping (ActionMenuCommand) -> Void) {
-        let take = ActionMenuItem(actions.primaryTitle, key: "\r", modifiers: []) { perform(.primary) }
+    /// snippet, lay it out, stop making it, and make it, or make it again after a failure or with another engine.
+    private static func addTextItems(_ column: TextInImage.Column, engines: Engines, actions: QuickAccessActions,
+                                     isReviewing: Bool, to menu: NSMenu,
+                                     perform: @escaping (ActionMenuCommand) -> Void) {
+        if let question = column.question { addQuestionItems(question, to: menu, perform: perform) }
+        // While the column asks, Return answers it.
+        let take = ActionMenuItem(actions.primaryTitle, key: column.question == nil ? "\r" : "", modifiers: []) {
+            perform(.primary)
+        }
         take.isEnabled = column.canTake && !isReviewing
         menu.addItem(take)
         if let title = actions.copyOnlyTitle {
@@ -351,10 +515,33 @@ enum ActionMenu {
         let stop = ActionMenuItem("Stop", key: ".", modifiers: .command) { perform(.stopTextRecognition) }
         stop.isEnabled = column.canStop
         menu.addItem(stop)
-        let extract = ActionMenuItem(column.failed ? "Try Again" : "Extract Text", key: "t",
-                                     modifiers: [.command, .shift]) { perform(.extractText) }
-        extract.isEnabled = column.canExtract
+        let extract = ActionMenuItem(column.failed ? tryAgain(column.tooSoon)
+                                         : title("Extract Text", sendingTo: engines.destination),
+                                     key: "t", modifiers: [.command, .shift]) { perform(.extractText) }
+        extract.isEnabled = column.canExtract && column.tooSoon == nil
+        extract.toolTip = engines.destination.unavailable
         menu.addItem(extract)
+        if let action = column.failureAction { menu.addItem(item(for: action, isEnabled: true, perform: perform)) }
+        if let with = withItem("Extract Text With", engines, isEnabled: true, toolTip: nil,
+                               choose: { perform(.extractTextWith($0)) }) {
+            menu.addItem(with)
+        }
+    }
+
+    /// The item for what sets right a request that failed, after Try Again.
+    private static func item(for action: FailureAction, isEnabled: Bool,
+                             perform: @escaping (ActionMenuCommand) -> Void) -> NSMenuItem {
+        let item = ActionMenuItem(action.title, key: "", modifiers: []) {
+            switch action {
+            case .openAISettings: perform(.openAISettings)
+            case .useOnThisMac: perform(.useOnThisMac)
+            case .openAccountPage(let page): perform(.openAccountPage(page))
+            case .downloadLanguages(let pair): perform(.downloadLanguages(pair))
+            }
+        }
+        item.toolTip = action.help
+        item.isEnabled = isEnabled
+        return item
     }
 
     /// The collections a clip or snippet can go in, in the sidebar's order, each with a dot in its colour. A

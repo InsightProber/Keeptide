@@ -279,6 +279,27 @@ extension LocalUsageStore {
         }
     }
 
+    /// Clips (the history facet) by their last use, the latest first, then by item id ascending. At most `limit`, which
+    /// must be 0...1000; a limit outside that throws `StoreError.invalidTransaction`.
+    func recentlyUsed(limit: Int) async throws -> [UsageSummary] {
+        guard (0...1000).contains(limit) else { throw StoreError.invalidTransaction }
+        // Core Data reads a fetch limit of 0 as no limit.
+        guard limit > 0 else { return [] }
+
+        return try await controller.perform { context in
+            let request = NSFetchRequest<NSDictionary>(entityName: "UsageSummary")
+            request.resultType = .dictionaryResultType
+            request.propertiesToFetch = Self.summaryProperties
+            request.predicate = NSPredicate(format: "facet == %@", ContentFacet.history.rawValue)
+            request.sortDescriptors = [
+                NSSortDescriptor(key: "lastUsedAt", ascending: false),
+                NSSortDescriptor(key: "itemID", ascending: true)
+            ]
+            request.fetchLimit = limit
+            return try context.fetch(request).map(Self.summary)
+        }
+    }
+
     /// A single aggregate query, so callers can skip reading unchanged summaries.
     func summaryFingerprint() async throws -> UsageSummaryFingerprint {
         try await controller.perform { context in

@@ -81,7 +81,7 @@ final class GenerationJob {
             of: GenerationSnapshot.self, bufferingPolicy: .bufferingNewest(1))
         let source = source
         let options = options
-        let task = Task.detached(priority: priority == .user ? .userInitiated : .utility) {
+        let task = Task.detached(priority: priority > .automatic ? .userInitiated : .utility) {
             let last = await GenerationJob.produce(source: source, options: options, clock: clock) {
                 continuation.yield($0)
             }
@@ -279,6 +279,7 @@ final class GenerationJob {
         }
         return GenerationSnapshot(
             phase: phase, info: accumulator.info, texts: accumulator.texts, usage: accumulator.usage,
-            progress: progress, separationFailed: accumulator.separationFailed)
+            progress: progress, separationFailed: accumulator.separationFailed,
+            closedChannels: accumulator.closedChannels)
     }
 }

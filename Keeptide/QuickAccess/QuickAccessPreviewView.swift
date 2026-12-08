@@ -14,6 +14,10 @@ struct QuickAccessPreviewView: View {
     var isLoadingOriginal = false
     var previewMessage: String? = nil
     var onRequestOriginal: (() -> Void)? = nil
+    /// Where set, an image carries Live Text, and text selected in it is copied with this: in the Library only.
+    var copyLiveText: (@MainActor (String) -> Void)? = nil
+    /// The line pointed at in the Extract Text column, marked on an image with Live Text.
+    var liveTextLine: PointedLine? = nil
     /// Whether the preview lies straight on quick access's tray, with no background of its own, and its scrollers
     /// stop short of the tray's round corners. In the Library it lies on a text background.
     var isOnTray = false
@@ -41,7 +45,8 @@ struct QuickAccessPreviewView: View {
             case .image(let image, let pixelSize)?:
                 VStack(spacing: 8) {
                     ImagePreview(image: image, pixelSize: pixelSize, accessibilityLabel: imageLabel,
-                                 isLoadingOriginal: isLoadingOriginal, onRequestOriginal: onRequestOriginal)
+                                 isLoadingOriginal: isLoadingOriginal, onRequestOriginal: onRequestOriginal,
+                                 copyLiveText: copyLiveText, liveTextLine: liveTextLine)
                     if let previewMessage {
                         Text(verbatim: previewMessage).font(.caption).foregroundStyle(.secondary)
                     }

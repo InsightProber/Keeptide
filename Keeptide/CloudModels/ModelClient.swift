@@ -11,6 +11,9 @@ final class ModelClient: Sendable {
     static let chunkSize = 16 * 1024
 
     private let hosts: Set<String>
+    /// Whether stand-ins answer in place of the network, as in tests: one that declined a request would let it reach
+    /// the network, so a test's stand-in answers every one.
+    private let isStandIn: Bool
     private let refusal: RedirectRefusal
     private let session: URLSession
 
@@ -18,6 +21,7 @@ final class ModelClient: Sendable {
     /// tests, answer every request in place of the network.
     init(hosts: Set<String> = ModelClient.providerHosts, protocolClasses: [AnyClass] = []) {
         self.hosts = Set(hosts.map { $0.lowercased() })
+        isStandIn = !protocolClasses.isEmpty
         let configuration = URLSessionConfiguration.ephemeral
         // Nothing sent or received is kept on this Mac.
         configuration.urlCache = nil
@@ -52,14 +56,17 @@ final class ModelClient: Sendable {
 
     /// Sends `request`, and returns the answer once its headers arrive, with its body to read as it streams in. An
     /// address it doesn't connect to is refused before anything is sent, and a redirect is the answer rather than
-    /// followed. Cancelling the task that waits for the answer cancels the request.
+    /// followed. Cancelling the task that waits for the answer cancels the request, and a task already cancelled sends
+    /// nothing. In a Debug build that runs tests, a client without stand-ins stops the process instead of sending.
     func send(_ request: CloudRequest) async throws -> CloudResponse {
+        if !isStandIn { TestRun.refuse("a model service") }
         guard allows(request.url) else { throw CloudError.notAllowed }
         let host = request.url.host(percentEncoded: false)?.lowercased() ?? ""
         var urlRequest = URLRequest(url: request.url)
         urlRequest.httpMethod = request.method.rawValue
         urlRequest.httpBody = request.body
         for (name, value) in request.headers { urlRequest.setValue(value, forHTTPHeaderField: name) }
+        try Task.checkCancellation()
         let bytes: URLSession.AsyncBytes
         let response: URLResponse
         do {

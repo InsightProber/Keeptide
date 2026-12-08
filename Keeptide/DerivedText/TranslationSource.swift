@@ -94,7 +94,8 @@ struct TranslationSource: GenerationSource {
         }
         try Task.checkCancellation()
         guard original.count <= Self.characterLimit else {
-            throw GenerationError(kind: .inputTooLarge, message: "This text is too long to translate on this Mac.")
+            throw GenerationError(kind: .textTooLongForThisMac,
+                                  message: "This text is too long to translate on this Mac.")
         }
         let paragraphs = StreamAccumulator.paragraphs(of: original)
         guard !paragraphs.isEmpty else { return }

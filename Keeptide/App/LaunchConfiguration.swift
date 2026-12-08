@@ -30,6 +30,22 @@ struct LaunchConfiguration: Sendable {
     /// A signed, opt-in Debug run of the real queue shortcut against the native system-test host. It is valid only
     /// with its own capture-test session and the explicit shortcut-trial flag, so it never opens the user's library.
     let shouldStartPhysicalQueueQA: Bool
+    /// `--synthetic-cloud-models`: cloud model providers are synthetic stand-ins, so that UI tests can add, check and
+    /// remove keys, and send requests, without a provider. Debug builds and UI tests only.
+    let usesSyntheticCloudModels: Bool
+
+    /// Whether this launch is for tests or for checking direct paste by hand, which leave Launch at Login, the
+    /// keychain, the cloud model providers and the pages of links alone.
+    var isForTestsOrManualQA: Bool {
+        shouldUseEphemeralApplicationState || captureTestSessionID != nil || shouldStartManualPasteQA
+    }
+
+    /// Where this launch keeps API keys and how it lists models: in the Mac's keychain and from the providers, for a
+    /// person's launch; in memory and from none for tests or a manual check, or from synthetic providers when a Debug
+    /// build's UI test asks for them.
+    var cloudServices: CloudServices {
+        isForTestsOrManualQA ? .inMemory(syntheticProviders: usesSyntheticCloudModels) : .system
+    }
 
     init(arguments: [String], environment: [String: String]) {
         let isUITesting = arguments.contains("--ui-testing")
@@ -58,6 +74,7 @@ struct LaunchConfiguration: Sendable {
         usesFakeLinkPreviews = isUITesting && captureTestSessionID != nil
             && arguments.contains("--fake-link-previews")
         shouldStartManualPasteQA = arguments.contains("--manual-paste-qa") && !isUITesting && !isRunningTests
+        usesSyntheticCloudModels = isUITesting && arguments.contains("--synthetic-cloud-models")
         #else
         captureTestSessionID = nil
         shouldCleanupCaptureTestSession = false
@@ -68,6 +85,7 @@ struct LaunchConfiguration: Sendable {
         shouldStartManualPasteQA = false
         shouldStartPhysicalQueueQA = false
         let isolatesPhysicalQueueQARequest = false
+        usesSyntheticCloudModels = false
         #endif
         shouldForceOnboarding = captureTestSessionID != nil && arguments.contains("--show-onboarding")
         shouldUseEphemeralApplicationState = captureTestSessionID == nil
@@ -82,9 +100,7 @@ struct LaunchConfiguration: Sendable {
     /// none for any other test, test session or manual check; the web for the app itself.
     var linkPreviewSource: LinkPreviewSource {
         if usesFakeLinkPreviews { return .synthetic }
-        let isTestOrCheck = shouldUseEphemeralApplicationState || captureTestSessionID != nil
-            || shouldStartManualPasteQA
-        return isTestOrCheck ? .off : .web
+        return isForTestsOrManualQA ? .off : .web
     }
 
     /// Whether XCTest runs in the process `environment` belongs to, as in the app that hosts the unit tests.

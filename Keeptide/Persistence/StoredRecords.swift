@@ -205,18 +205,20 @@ enum StoredRecords {
         itemObject.setValue(memoObject, forKey: "memo")
     }
 
-    static func summaries(limit: Int, in context: NSManagedObjectContext) throws -> [ItemSummary] {
-        try summaries(limit: limit, requiringHistory: false, in: context)
+    /// `textLinksSince` is when text that is one web address began to count as a link: a text link copied before it
+    /// stays text. The app passes its library's, which no caller may leave out; the distant past counts every one.
+    static func summaries(limit: Int, textLinksSince: Date, in context: NSManagedObjectContext) throws -> [ItemSummary] {
+        try summaries(limit: limit, textLinksSince: textLinksSince, requiringHistory: false, in: context)
     }
 
     /// Recent history counts only items with a current history facet. Memo-only and malformed rows do not consume
     /// the limit while the fetch walks the copy-time index.
-    static func historySummaries(limit: Int, in context: NSManagedObjectContext) throws -> [ItemSummary] {
-        try summaries(limit: limit, requiringHistory: true, in: context)
+    static func historySummaries(limit: Int, textLinksSince: Date, in context: NSManagedObjectContext) throws -> [ItemSummary] {
+        try summaries(limit: limit, textLinksSince: textLinksSince, requiringHistory: true, in: context)
     }
 
     private static func summaries(
-        limit: Int, requiringHistory: Bool, in context: NSManagedObjectContext
+        limit: Int, textLinksSince: Date, requiringHistory: Bool, in context: NSManagedObjectContext
     ) throws -> [ItemSummary] {
         guard limit >= 0 else { throw StoreError.invalidTransaction }
         guard limit > 0 else { return [] }
@@ -245,9 +247,16 @@ enum StoredRecords {
             let manifests = try captureManifests(
                 captureIDs: Set(projection.items.compactMap { $0["captureID"] as? UUID }), in: context
             )
-            for row in projection.items where summaries.count < limit {
-                guard let summary = summary(row, projection: projection, manifests: manifests) else { continue }
-                if requiringHistory, summary.history == nil { continue }
+            // Only the rows listed have their text read to tell a link: the last batch can hold more than are listed.
+            let listed = projection.items.filter {
+                guard let item = summary($0, projection: projection, manifests: manifests, linkTexts: [:]) else { return false }
+                return !requiringHistory || item.history != nil
+            }.prefix(limit - summaries.count)
+            let captures = textLinkCaptures(Array(listed), since: textLinksSince)
+            let linkTexts = try linkTexts(manifests: manifests.filter { captures.contains($0.key) }, in: context)
+            for row in listed {
+                guard let summary = summary(row, projection: projection, manifests: manifests,
+                                            linkTexts: linkTexts) else { continue }
                 summaries.append(summary)
             }
             guard rows.count == batchSize else { break }
@@ -256,9 +265,60 @@ enum StoredRecords {
         return summaries
     }
 
+    /// Where a walk through the library, newest first, has got to: the moment the last item it read was copied, and
+    /// the items copied at that moment that it has read.
+    struct RecencyCursor: Sendable {
+        let lastCopiedAt: Date
+        let itemIDs: Set<UUID>
+    }
+
+    /// A page of the library's current images, up to `limit` items after `cursor`, newest first as the recent list has
+    /// them: the facets of each image item that show the image, its clip first, then the snippet that keeps the
+    /// clip's content. Returns where the next page starts, nil once the library ends. A page starts where the last one
+    /// ended rather than after a number of items, so that each costs about the same, and an item copied again
+    /// meanwhile moves ahead of the walk without another being missed.
+    static func imageFacets(after cursor: RecencyCursor?, limit: Int,
+                            in context: NSManagedObjectContext) throws -> (images: [ContentRef], next: RecencyCursor?) {
+        let predicate = cursor.map {
+            NSPredicate(format: "deletedAt == nil AND (lastCopiedAt < %@ OR (lastCopiedAt == %@ AND NOT (id IN %@)))",
+                        $0.lastCopiedAt as NSDate, $0.lastCopiedAt as NSDate, $0.itemIDs.map { $0 as NSUUID })
+        } ?? NSPredicate(format: "deletedAt == nil")
+        let request = dictionaryRequest(
+            entity: "LibraryItem",
+            properties: itemMetadataProperties,
+            predicate: predicate,
+            sortDescriptors: [
+                NSSortDescriptor(key: "lastCopiedAt", ascending: false),
+                NSSortDescriptor(key: "id", ascending: true)
+            ]
+        )
+        request.fetchLimit = limit
+        let rows = try context.fetch(request)
+        guard !rows.isEmpty else { return ([], nil) }
+        let projection = try readProjection(items: rows, strict: false, in: context)
+        let manifests = try captureManifests(
+            captureIDs: Set(projection.items.compactMap { $0["captureID"] as? UUID }), in: context
+        )
+        var images: [ContentRef] = []
+        for row in projection.items {
+            // An image is told by its types alone, so no text is read to tell a link.
+            guard let summary = summary(row, projection: projection, manifests: manifests, linkTexts: [:]),
+                  summary.kind == .image, let captureID = row["captureID"] as? UUID else { continue }
+            // A snippet shows the image while it keeps the clip's content, whose version is the clip's capture.
+            let snippet = summary.memo.flatMap { $0.version.rawValue == captureID ? $0 : nil }
+            images += [summary.history, snippet].compactMap { $0 }
+        }
+        // The next page starts after the moment the last item was copied, and after the items copied then read so far.
+        guard rows.count == limit, let last = rows.last?["lastCopiedAt"] as? Date else { return (images, nil) }
+        var read = Set(rows.compactMap { $0["lastCopiedAt"] as? Date == last ? $0["id"] as? UUID : nil })
+        if let cursor, cursor.lastCopiedAt == last { read.formUnion(cursor.itemIDs) }
+        return (images, RecencyCursor(lastCopiedAt: last, itemIDs: read))
+    }
+
     /// The summaries of `itemIDs`, in the order asked and each item once. An item that is unknown, deleted, or has
     /// neither a history nor a memo facet to show is left out, as it is from `summaries(limit:in:)`.
-    static func summaries(itemIDs: [ItemID], in context: NSManagedObjectContext) throws -> [ItemSummary] {
+    static func summaries(itemIDs: [ItemID], textLinksSince: Date,
+                          in context: NSManagedObjectContext) throws -> [ItemSummary] {
         var seen = Set<ItemID>()
         let asked = itemIDs.filter { seen.insert($0).inserted }
         var found: [ItemID: ItemSummary] = [:]
@@ -274,8 +334,11 @@ enum StoredRecords {
             let manifests = try captureManifests(
                 captureIDs: Set(projection.items.compactMap { $0["captureID"] as? UUID }), in: context
             )
+            let captures = textLinkCaptures(projection.items, since: textLinksSince)
+            let linkTexts = try linkTexts(manifests: manifests.filter { captures.contains($0.key) }, in: context)
             for row in projection.items {
-                guard let summary = summary(row, projection: projection, manifests: manifests) else { continue }
+                guard let summary = summary(row, projection: projection, manifests: manifests,
+                                            linkTexts: linkTexts) else { continue }
                 found[summary.itemID] = summary
             }
         }
@@ -570,16 +633,18 @@ enum StoredRecords {
 extension StoredRecords {
     /// Visible facets of the requested items as raw Sendable values. Items with
     /// no visible facet are omitted; callers remove their index documents.
-    static func searchProjection(itemIDs: [ItemID], identity: StoreIdentity,
+    static func searchProjection(itemIDs: [ItemID], identity: StoreIdentity, textLinksSince: Date,
                                  in context: NSManagedObjectContext) throws -> [SearchProjectionInput] {
-        try searchProjection(itemIDs: itemIDs, maximumTextBytes: .max, identity: identity, in: context).inputs
+        try searchProjection(itemIDs: itemIDs, maximumTextBytes: .max, identity: identity,
+                             textLinksSince: textLinksSince, in: context).inputs
     }
 
     /// Projects the longest prefix of `itemIDs` whose text payloads fit
     /// `maximumTextBytes`, so one batch never holds unbounded bytes. The first
     /// visible item is always included, so callers always make progress.
     static func searchProjection(
-        itemIDs: [ItemID], maximumTextBytes: Int64, identity: StoreIdentity, in context: NSManagedObjectContext
+        itemIDs: [ItemID], maximumTextBytes: Int64, identity: StoreIdentity, textLinksSince: Date,
+        in context: NSManagedObjectContext
     ) throws -> SearchProjectionBatch {
         var rows: [NSDictionary] = []
         for ids in batches(itemIDs.map(\.rawValue)) {
@@ -658,6 +723,7 @@ extension StoredRecords {
                 lastCopiedAt: entry.item.lastCopiedAt, history: entry.history, memo: memo,
                 captureID: entry.item.captureID, representationTypes: manifest?.entries.map(\.typeIdentifier) ?? [],
                 hasLocalReference: manifest?.entries.contains { $0.storage == .localReference } ?? false,
+                itemCount: manifest?.itemCount ?? 0, textLinksSince: textLinksSince,
                 textRepresentations: entry.item.captureID.flatMap { texts[$0] } ?? [],
                 recognizedText: entry.history.flatMap { recognized[$0] }
             )
@@ -734,6 +800,51 @@ extension StoredRecords {
             }
         }
         return manifests
+    }
+
+    /// The captures of `rows` copied at or after `since`: only their text can count as a link.
+    private static func textLinkCaptures(_ rows: [NSDictionary], since: Date) -> Set<UUID> {
+        Set(rows.compactMap { row in
+            guard let item = try? validatedItemMetadata(row), item.lastCopiedAt >= since else { return nil }
+            return item.captureID
+        })
+    }
+
+    /// For each capture of text, the text of its one plain-text representation that tells whether it is a link, as
+    /// `ContentKind.linkTextCandidate` names it: a small one, read in a batch and checked against its manifest, as the
+    /// index checks it; nothing else is read.
+    private static func linkTexts(
+        manifests: [UUID: CaptureManifest], in context: NSManagedObjectContext
+    ) throws -> [UUID: String] {
+        let wanted = manifests.compactMapValues { manifest -> ManifestEntry? in
+            guard ContentKind.classify(typeIdentifiers: manifest.entries.map(\.typeIdentifier),
+                                       hasLocalReference: manifest.entries.contains { $0.storage == .localReference })
+                    == .text else { return nil }
+            return ContentKind.linkTextCandidate(searchTextEntries(manifest), itemCount: manifest.itemCount,
+                                                 place: \.representationIndex, type: \.typeIdentifier,
+                                                 byteCount: \.byteCount)
+        }
+        guard !wanted.isEmpty else { return [:] }
+        let types = Array(Set(wanted.values.map(\.typeIdentifier)))
+        var texts: [UUID: String] = [:]
+        for ids in batches(Array(wanted.keys)) {
+            for row in try context.fetch(dictionaryRequest(
+                entity: "CaptureRepresentation",
+                properties: ["snapshotID", "itemIndex", "representationIndex", "bytes"],
+                predicate: NSPredicate(format: "snapshotID IN %@ AND storage == %@ AND typeIdentifier IN %@",
+                                       ids, RepresentationStorage.portable.rawValue, types)
+            )) {
+                guard let id = row["snapshotID"] as? UUID, let entry = wanted[id],
+                      row["itemIndex"] as? Int64 == Int64(entry.itemIndex),
+                      row["representationIndex"] as? Int64 == Int64(entry.representationIndex),
+                      let bytes = row["bytes"] as? Data,
+                      let text = ContentKind.linkText(bytes, typeIdentifier: entry.typeIdentifier,
+                                                      byteCount: entry.byteCount, digest: entry.digest)
+                else { continue }
+                texts[id] = text
+            }
+        }
+        return texts
     }
 
     /// Bytes of portable text representations only; image and file payloads are
@@ -878,8 +989,10 @@ private extension StoredRecords {
         )
     }
 
+    /// `linkTexts` holds, by capture, the text that tells whether a capture of text is one web address, and so a link.
     static func summary(
-        _ row: NSDictionary, projection: ReadProjection, manifests: [UUID: CaptureManifest]
+        _ row: NSDictionary, projection: ReadProjection, manifests: [UUID: CaptureManifest],
+        linkTexts: [UUID: String]
     ) -> ItemSummary? {
         guard let item = try? validatedItemMetadata(row),
               item.deletedAt == nil,
@@ -903,7 +1016,8 @@ private extension StoredRecords {
             memo: memo,
             kind: ContentKind.classify(
                 typeIdentifiers: manifest?.entries.map(\.typeIdentifier) ?? [],
-                hasLocalReference: manifest?.entries.contains { $0.storage == .localReference } ?? false
+                hasLocalReference: manifest?.entries.contains { $0.storage == .localReference } ?? false,
+                linkText: item.captureID.flatMap { linkTexts[$0] }
             ),
             sourceApp: row["sourceApp"] as? String
         )
