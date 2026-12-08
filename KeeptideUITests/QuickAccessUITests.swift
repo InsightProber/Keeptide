@@ -163,7 +163,7 @@ final class QuickAccessUITests: XCTestCase {
         let preview = app.descendants(matching: .any)["QuickAccessPreview"]
         let closePreview = app.buttons["CloseQuickAccessPreview"]
 
-        chooseMoreAction("Show Preview", in: app, through: host)
+        openPreview(in: app, through: host)
 
         XCTAssertTrue(preview.waitForExistence(timeout: 5), app.debugDescription)
         XCTAssertTrue(closePreview.waitForExistence(timeout: 5), app.debugDescription)
@@ -175,7 +175,7 @@ final class QuickAccessUITests: XCTestCase {
         XCTAssertEqual(preview.frame.midX, strip.frame.midX, accuracy: 2, app.debugDescription)
         XCTAssertTrue(preview.frame.intersects(strip.frame), app.debugDescription)
 
-        clickInPanel(closePreview.frame, through: host)
+        clickPreviewClose(in: app, through: host)
 
         XCTAssertTrue(preview.waitForNonExistence(timeout: 5), app.debugDescription)
         XCTAssertTrue(panel.exists, app.debugDescription)
@@ -191,44 +191,35 @@ final class QuickAccessUITests: XCTestCase {
         let strip = stripElement(in: app)
         let originalStrip = strip.frame
         let originalCard = clip.frame
-        let originalSelection = selectedClip(in: frames)?.label
-        chooseMoreAction("Show Preview", in: app, through: host)
+        XCTAssertTrue(clip.isSelected)
+        openPreview(in: app, through: host)
         let plainPreview = app.descendants(matching: .any)["QuickAccessPreview"]
         XCTAssertTrue(plainPreview.waitForExistence(timeout: 5), app.debugDescription)
         let close = app.buttons["CloseQuickAccessPreview"]
         XCTAssertTrue(waitUntilHittable(close))
-        let plainPreviewFrame = plainPreview.frame
-        let previewCorner = close.frame.origin
-        clickInPanel(close.frame, through: host)
-        XCTAssertTrue(plainPreview.waitForNonExistence(timeout: 5), app.debugDescription)
-        XCTAssertEqual(strip.frame, originalStrip)
-
-        chooseMoreAction("Translate", in: app, through: host)
-        let translation = app.descendants(matching: .any)["QuickAccessTranslation"].firstMatch
-        XCTAssertTrue(translation.waitForExistence(timeout: 8), app.debugDescription)
-        XCTAssertTrue(plainPreview.waitForExistence(timeout: 5), app.debugDescription)
-        XCTAssertEqual(strip.frame, originalStrip)
-        XCTAssertEqual(plainPreview.frame, plainPreviewFrame)
-        XCTAssertEqual(close.frame.minX, previewCorner.x, accuracy: 1)
-        XCTAssertEqual(close.frame.minY, previewCorner.y, accuracy: 1)
-        XCTAssertTrue(translation.frame.intersects(originalStrip))
-        let screenshot = XCTAttachment(screenshot: app.dialogs["KeeptideQuickAccessPanel"].screenshot())
-        screenshot.name = "Translation overlay"
-        screenshot.lifetime = .keepAlways
-        add(screenshot)
-
+        let panel = app.dialogs["KeeptideQuickAccessPanel"]
+        let previewPanelFrame = panel.frame
         let previewSegment = app.buttons["QuickAccessPreviewSegment.Preview"]
         XCTAssertTrue(previewSegment.waitForExistence(timeout: 5), app.debugDescription)
+        let previewSegmentFrame = previewSegment.frame
+        let translate = app.buttons["QuickAccessPreviewSegment.Translation"]
+        XCTAssertTrue(translate.waitForExistence(timeout: 5), app.debugDescription)
+        clickInPanel(translate.frame, through: host)
+        let translation = app.descendants(matching: .any)["QuickAccessTranslation"].firstMatch
+        XCTAssertTrue(translation.waitForExistence(timeout: 8), app.debugDescription)
+        XCTAssertEqual(strip.frame, originalStrip)
+        XCTAssertEqual(panel.frame, previewPanelFrame)
+        XCTAssertEqual(previewSegment.frame, previewSegmentFrame)
+        XCTAssertTrue(translation.frame.intersects(originalStrip))
+
         clickInPanel(previewSegment.frame, through: host)
         XCTAssertTrue(translation.waitForNonExistence(timeout: 5))
         XCTAssertTrue(close.exists)
-        clickInPanel(close.frame, through: host)
+        clickPreviewClose(in: app, through: host)
         XCTAssertTrue(close.waitForNonExistence(timeout: 5))
         XCTAssertEqual(strip.frame, originalStrip)
         XCTAssertEqual(clip.frame, originalCard)
-        if let originalSelection {
-            XCTAssertEqual(selectedClip(in: frames)?.label, originalSelection)
-        }
+        XCTAssertTrue(clip.isSelected)
     }
 
     func testClickingTheBandDismissesPreviewWithoutActivatingTheControlBeneathIt() throws {
@@ -240,7 +231,7 @@ final class QuickAccessUITests: XCTestCase {
         let query = app.searchFields["Quick access query"]
         let selectedBeforePreview = selectedClip(in: frames)?.label
 
-        chooseMoreAction("Show Preview", in: app, through: host)
+        openPreview(in: app, through: host)
         XCTAssertTrue(preview.waitForExistence(timeout: 5), app.debugDescription)
 
         // The list switch at the band's top left is exposed beside the preview. The first click belongs to the preview
@@ -414,7 +405,7 @@ final class QuickAccessUITests: XCTestCase {
         XCTAssertTrue(clip("Synthetic alpha note", in: frames).waitForExistence(timeout: 5), app.debugDescription)
     }
 
-    func testExtractTextMenuShowsTheTextInTheImageBesideItsPreview() throws {
+    func testTextSegmentShowsTheTextInTheImageBesideItsPreview() throws {
         let (app, host) = openPanelWithHostInFront(fakesTextRecognition: true)
         let frames = try openPanel(app)
         XCTAssertTrue(clip("Synthetic alpha note", in: frames).waitForExistence(timeout: 5), app.debugDescription)
@@ -427,7 +418,10 @@ final class QuickAccessUITests: XCTestCase {
 
         let strip = stripElement(in: app)
         let originalStrip = strip.frame
-        chooseMoreAction("Extract Text", in: app, through: host)
+        openPreview(in: app, through: host)
+        let showText = app.buttons["QuickAccessPreviewSegment.Text"]
+        XCTAssertTrue(showText.waitForExistence(timeout: 5), app.debugDescription)
+        clickInPanel(showText.frame, through: host)
 
         let column = app.descendants(matching: .any)["QuickAccessTextInImage"]
         XCTAssertTrue(column.waitForExistence(timeout: 8), app.debugDescription)
@@ -652,18 +646,32 @@ final class QuickAccessUITests: XCTestCase {
             .click()
     }
 
+    /// macOS can expose the whole tray as the Close button's accessibility frame. Click its visible X, in the
+    /// leading space of the header just before the first segment, while keeping the original app active.
+    private func clickPreviewClose(in app: XCUIApplication, through host: XCUIApplication) {
+        let close = app.buttons["CloseQuickAccessPreview"].frame
+        let firstSegment = app.buttons["QuickAccessPreviewSegment.Preview"].frame
+        let x = (close.minX + firstSegment.minX) / 2
+        clickInPanel(CGRect(x: x, y: firstSegment.midY, width: 0, height: 0), through: host)
+    }
+
     /// Opens the native compact action menu with a pointer event from the synthetic source app, then chooses one of
     /// its items the same way. Unlike XCUI keyboard injection, this does not activate Keeptide and make its
     /// nonactivating panel resign key before the command arrives.
-    private func chooseMoreAction(_ title: String, in app: XCUIApplication, through host: XCUIApplication,
+    private func openPreview(in app: XCUIApplication, through host: XCUIApplication,
                                   file: StaticString = #filePath, line: UInt = #line) {
         let more = app.buttons["QuickAccessMoreButton"]
         XCTAssertTrue(more.waitForExistence(timeout: 5), app.debugDescription, file: file, line: line)
         clickInPanel(more.frame, through: host)
-        let action = app.menuItems.matching(NSPredicate(
-            format: "label == %@ OR label BEGINSWITH %@", title, "\(title) with "
-        )).firstMatch
-        XCTAssertTrue(action.waitForExistence(timeout: 5), app.debugDescription, file: file, line: line)
+        let submenu = app.menuItems["QuickAccessMoreActions"]
+        XCTAssertTrue(submenu.waitForExistence(timeout: 5), app.debugDescription, file: file, line: line)
+        let hostWindow = host.windows.firstMatch
+        hostWindow.coordinate(withNormalizedOffset: .zero)
+            .withOffset(CGVector(dx: submenu.frame.midX - hostWindow.frame.minX,
+                                 dy: submenu.frame.midY - hostWindow.frame.minY))
+            .hover()
+        let action = submenu.menuItems["Show Preview"]
+        XCTAssertTrue(waitUntilHittable(action), app.debugDescription, file: file, line: line)
         clickInPanel(action.frame, through: host)
     }
 

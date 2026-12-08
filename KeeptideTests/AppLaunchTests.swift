@@ -2388,11 +2388,14 @@ final class AppLaunchTests: XCTestCase {
         window.contentView?.layoutSubtreeIfNeeded()
         let stationaryBand = window.convertToScreen(try bandRect(in: window))
 
+        let translation = "合成中文译文。"
         panel.perform(.showTranslation)
         try await startedTranslation(translator, 0).send(.started(GenerationInfo(engine: "On this Mac")),
-                                                        .delta("合成中文译文。"), .finished(.completed))
-        try await SearchTestSupport.waitUntil { panel.state.translationColumnResult != nil }
-        window.contentView?.layoutSubtreeIfNeeded()
+                                                        .delta(translation), .finished(.completed))
+        try await SearchTestSupport.waitUntil {
+            window.contentView?.layoutSubtreeIfNeeded()
+            return self.views(StreamingTextDisplay.self, in: window.contentView).contains { $0.shownText == translation }
+        }
 
         let translatedBand = window.convertToScreen(try bandRect(in: window))
         assertFrame(translatedBand, places: stationaryBand)
